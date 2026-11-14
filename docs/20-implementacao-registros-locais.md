@@ -1,8 +1,20 @@
-# 20 — Implementação dos registros locais — 04/11/2026
+# 20 — Implementação dos registros locais — atualização em 14/11/2026
+
+## Atualização da persistência — 14/11/2026
+
+Comandos comuns agora gravam somente registros inseridos, alterados ou removidos, mais a nova revisão de auditoria e a chave de idempotência, dentro de uma única transação. A sessão só publica o novo estado depois do commit. Criação inicial e restauração continuam usando substituição integral atômica do livro.
+
+A inicialização do SQLite aplica migrations numeradas em ordem, cada uma em `BEGIN IMMEDIATE`/`COMMIT`; falha causa rollback da migration em andamento e conserva a última versão completa. O schema atual continua na versão 1. Mudanças futuras devem acrescentar uma migration imutável e incluir transformação dos payloads/dados quando o modelo exigir; versões futuras continuam sendo recusadas por versões antigas do app.
+
+A criação do perfil sem conta/saldo de abertura e os lançamentos sem conta individual são mudanças de comportamento sobre os campos persistidos. Reservas gerais omitem o vínculo `accountId`, cuja coluna gerada já aceita `NULL` no schema v1. Não há alteração de tabela ou payload obrigatório, portanto não exigem migration; o `user_version` continua em 1.
+
+Verificação em 14/11/2026: 106 testes Node e 43 de interface passaram; typecheck e lint passaram. Os builds Android de debug x86_64 e release ARM64+x86_64 passaram. O release instalou e abriu no emulador, incluindo a tela de criação sem conta/saldo de abertura. O manifesto do APK não solicita `INTERNET` nem `ACCESS_LOCAL_NETWORK`; nenhum perfil ou dado financeiro foi criado. A prova nativa no emulador confirmou SQLCipher, recusa sem chave/com chave incorreta, reabertura, restauração para banco com outra chave e rejeição de backup adulterado; o KDF de backup levou cerca de 1 segundo.
+
+O teste inicial confirmou incompatibilidade entre `react-native-quick-crypto` e Nitro 0.31.10: headers C++ gerados referenciavam `PropNameIDCache`, ausente nessa versão. O pin 0.33.0 resolveu a compilação; revisar as mudanças de dependências nativas antes de uso pessoal. A instalação npm reportou 31 vulnerabilidades baixas/moderadas (1 baixa, 30 moderadas); nenhuma correção automática foi aplicada.
 
 ## Estado da entrega
 
-Implementação para revisão e validação com dados fictícios. O app é offline, sem backend, acesso bancário ou execução de pagamentos externos. A interface de produto abre apenas o perfil local protegido; dados sintéticos ficam restritos a verificações isoladas. O perfil novo começa sem movimentos ou categorias e pede os dados da conta informados pelo usuário; a criação também pode ativar a biometria Android no SecureStore, mantendo a senha local como alternativa. A entrega não é um APK homologado nem autorização para inserir dados reais.
+Implementação para revisão e validação com dados fictícios. O app é offline, sem backend, acesso bancário ou execução de pagamentos externos; o release Android também remove a permissão `INTERNET`. A interface de produto abre apenas o perfil local protegido. Um perfil novo não pede conta nem saldo inicial: o livro começa sem movimentos, e os saldos são derivados dos eventos manuais; conta individual é opcional. A criação também pode ativar a biometria Android no SecureStore, mantendo a senha local como alternativa. A entrega não é um APK homologado nem autorização para inserir dados reais.
 
 As três novas documentações foram consideradas junto às regras vigentes; os arquivos originais foram preservados. O [relatório 19](19-revisao-consistencia.md) documenta a primeira etapa e suas pendências históricas. Este documento descreve a implementação posterior.
 
@@ -17,7 +29,7 @@ As três novas documentações foram consideradas junto às regras vigentes; os 
 | Área | Implementação e invariantes |
 |---|---|
 | Início e lista | Mês atual + próximo; filtro inicial no atual; negativos; retroatividade e transporte de pendências. Histórico com saldo somente desde abertura conhecida. Data do fato, vencimento, previsão e liquidação separados; horas opcionais preservadas. |
-| Contas e disponível | Caixa digital/físico, elegibilidade, transferências internas sem inflar receita/despesa, reservas sem dinheiro novo e aviso de insuficiência. Margem, fuso e horizonte até próxima receita ou 30/90 dias configuráveis. |
+| Contas e disponível | Eventos no caixa geral ou em contas digitais/físicas opcionais; transferências internas sem inflar receita/despesa; reservas gerais ou por conta sem dinheiro novo e aviso de insuficiência. Margem, fuso e horizonte até próxima receita ou 30/90 dias configuráveis. |
 | Operações e parcelas | Rateio inteiro determinístico; pagamentos parciais/antecipados/atrasados e correção com motivo. Vencimento original preservado; previsão-base não é substituída pelo realizado. |
 | Cartão e faturas | Compra gera obrigação, liquidação afeta conta uma vez. Crédito no cartão não é renda bancária e só pode liquidar a partir de seu recebimento. A fatura é agrupada pelo mês do vencimento informado; não há inferência de ciclos bancários/feriados. |
 | Reembolso e cancelamento | Crédito vinculado ao original; limites incluem pedidos pendentes ativos. Receber é ação explícita; retirar pedido pendente conserva compra/pagamento. Dispensa exige confirmação; quatro parcelas pagas continuam quando oito são dispensadas. |
@@ -31,11 +43,11 @@ As três novas documentações foram consideradas junto às regras vigentes; os 
 
 ## Persistência e segurança implementadas para validação
 
-`FinanceStore` aplica e valida comandos imutáveis, grava a transação e só então publica o estado. `BookRepository` mantém tabelas locais com payload validado, FKs, constraints monetárias, auditoria/requisições e revisão otimista. A migração inicial v1 é atômica e repetível; schema futuro é recusado. Não há migração automática da planilha real ou de outro aplicativo.
+`FinanceStore` aplica e valida comandos imutáveis, grava a transação e só então publica o estado. `BookRepository` mantém tabelas locais com payload validado, FKs, constraints monetárias, auditoria/requisições e revisão otimista. Comandos comuns fazem gravação incremental; criação e restauração usam substituição integral transacional. Migrations versionadas são aplicadas uma por vez e atomicamente; atualmente há apenas a migration inicial v1. Não há migração automática da planilha real ou de outro aplicativo.
 
 O abridor nativo exige `PRAGMA cipher_version` antes de chave, schema e dados; não existe fallback para SQLite comum. Cada sessão abre uma conexão nova. O único valor interpolado no PRAGMA de chave é a representação hexadecimal estritamente validada de 32 bytes aleatórios; valores do usuário usam parâmetros. Erros desse caminho não expõem argumentos SQL.
 
-A chave aleatória do banco é envelopada por senha; a biometria protege material de chave pelo SecureStore com autenticação do SO. Bloquear fecha a conexão e descarta a sessão; proteção de captura é requerida antes de exibir o conteúdo. Arrays temporários são limpos quando possível, sem alegar apagamento garantido de strings/heap JavaScript. Nova abertura após criação interrompida conserva material protegido e não inventa os saldos cuja transação falhou.
+A chave aleatória do banco é envelopada por senha; a biometria protege material de chave pelo SecureStore com autenticação do SO. Bloquear fecha a conexão e descarta a sessão; proteção de captura é requerida antes de exibir o conteúdo. Arrays temporários são limpos quando possível, sem alegar apagamento garantido de strings/heap JavaScript. Para a criação inicial, o app grava primeiro uma cópia AEAD cifrada com a chave aleatória em armazenamento privado do aparelho. Se a gravação do livro for interrompida, o próximo desbloqueio valida essa cópia e conclui o commit; se não houver livro nem cópia, falha fechado sem criar um saldo vazio. A cópia temporária é removida após o commit, com nova tentativa em acessos futuros se a remoção falhar.
 
 Backup lógico completo usa o provedor nativo OpenSSL de `react-native-quick-crypto`, AES-256-GCM e scrypt. O perfil de protótipo é N=131072/r=8/p=1, limite de memória 256 MiB; precisa de medição em aparelho e revisão. Formato, finalidade, versão e perfil são autenticados/validados; arquivos e payloads têm limite. A senha de recuperação é independente da chave do aparelho. Importação valida antes de confirmar substituição transacional. Seletores podem bloquear a sessão; o host exige novamente a senha antes de mostrar/restaurar o conteúdo selecionado. Compartilhamento usa arquivos temporários e tentativa de remoção ao terminar.
 
@@ -47,11 +59,24 @@ O navegador não abre perfis protegidos. O caminho normal no aparelho é criar o
 - `mobile/src/domain/book*.ts`, `exact.ts`, `recurrences.ts`, `movements.ts` e `projections.ts`: comandos, invariantes e cálculos.
 - `mobile/src/application/financeStore.ts` e `movementCsv.ts`: coordenação e intercâmbio.
 - `mobile/src/persistence/bookRepository.ts`: schema, transações, conflitos e gate SQLCipher.
+- `mobile/src/platform/pendingBook.ts`: recuperação cifrada se a criação do perfil for interrompida antes do primeiro commit.
 - `mobile/src/security/envelope.ts` e `src/platform/vault.native.ts`, `nativeCrypto.ts`, `nativeProof.native.ts`: envelope, proteção de chave e prova em aparelho.
 - `mobile/tests/`: regras, SQLite, backup, importação e interface; `.maestro/`: jornadas físicas preparadas.
 - `mobile/app.json`, `package.json`/lockfile: módulos/plugins nativos e ferramentas para revisão humana. AGENTS.md, CI, scripts de instalação e políticas de segurança não foram alterados.
 
-## Evidências executadas
+## Evidências verificadas em 14/11/2026
+
+| Verificação | Resultado e limite |
+|---|---|
+| `npm run test:unit` e `npm run test:ui` | 149 passaram: 106 Node e 43 interface, incluindo livro sem abertura presumida, lançamentos sem conta, reserva geral e projeção diária. |
+| `npm run typecheck` e `npm run lint` | Passaram. |
+| `./gradlew -PreactNativeArchitectures=x86_64 assembleDebug` | Passou com Expo development client 58.0.20; Metro carregou o app e a prova nativa. |
+| `./gradlew -PreactNativeArchitectures=arm64-v8a,x86_64 assembleRelease` | Passou com bundle embutido; instalado e aberto no AVD x86_64. O APK contém ARM64 e x86_64 para uso local em telefone compatível. Assinatura local usa o debug keystore, não serve para distribuição. |
+| Manifesto do APK release | Conferido com `aapt`: não solicita `INTERNET` nem `ACCESS_LOCAL_NETWORK`. |
+| Prova nativa de SQLCipher/backup | Passou no emulador: runtime SQLCipher, sem chave, chave incorreta, reabertura, backup em banco com chave diferente e adulteração. KDF levou ~1 segundo. Nenhum segredo financeiro foi usado. |
+| Testes manuais | Biometria cancelada/alterada, interrupção, captura/seletor de apps, compartilhamento e recuperação em aparelho físico ainda pendentes. Maestro também não está instalado. |
+
+## Evidências da implementação anterior — 04/11/2026
 
 | Verificação | Resultado e limite |
 |---|---|
@@ -67,11 +92,11 @@ Foram aplicadas correções de dependências compatíveis com `npm audit fix --i
 
 ## Verificações ainda obrigatórias
 
-Neste ambiente há Android Studio e seu JBR, mas não Android SDK configurado, dispositivo/emulador ou Maestro. **Não foi compilado APK nem executada a POC em aparelho.** Isso impede comprovar o SQLCipher do binário, OpenSSL/JSI, biometria/Keystore e o ciclo real de bloqueio/arquivos.
+A validação atual foi em emulador x86_64, não em telefone físico. O APK inclui ABI ARM64 e x86_64, mas comportamento de Keystore/biometria, interrupções, proteção visual e recuperação precisam ser conferidos no aparelho real. A assinatura usa o debug keystore e deve ser trocada por uma chave pessoal protegida para instalação duradoura em telefone.
 
 O botão de prova nativa usa bancos sintéticos isolados e segredos gerados em execução; verifica runtime SQLCipher, recusa sem chave/com chave diferente, reabertura, backup para outra chave e rejeição de adulteração. O fluxo Maestro correspondente está preparado, sem senha fixa. Ainda executar manualmente biometria cancelada/alterada, bloqueio e captura/seletor de apps, interrupção durante gravação/restauração, compartilhamento cancelado, recuperação após reinstalação e backup em **outro aparelho**. A restauração em segundo banco na mesma prova não substitui esse último caso.
 
-Antes de dados reais ou distribuição: revisar segurança, dependências/plugins, migração inicial, pagamentos e cancelamentos em lote com uma pessoa, conforme AGENTS.md e docs/17; medir tempo/memória do KDF em aparelho e resolver os problemas que essa validação revelar. Não há certificação independente ou revisão humana concluída nesta entrega.
+Antes de dados reais: revisar segurança, dependências/plugins, permissões remanescentes no manifesto (`SYSTEM_ALERT_WINDOW`, `DETECT_SCREEN_CAPTURE` e permissões de mídia legadas), migração inicial, pagamentos e cancelamentos em lote com uma pessoa, conforme AGENTS.md e docs/17; medir tempo/memória do KDF em aparelho e resolver os problemas que essa validação revelar. Não há certificação independente ou revisão humana concluída nesta entrega.
 
 ## Referências de API usadas
 

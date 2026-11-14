@@ -52,7 +52,7 @@ export function historicalMonthSummary(book: FinanceBook, month: FinanceBook['op
 
 export function eligibleMovements(book: FinanceBook, movements: readonly Movement[]): Movement[] {
   const ids = new Set(book.accounts.filter((entry) => entry.kind === 'cash' && entry.eligible).map((entry) => entry.id));
-  return movements.filter((entry) => entry.accountId && ids.has(entry.accountId));
+  return movements.filter((entry) => entry.accountId ? ids.has(entry.accountId) : entry.flowKind !== 'investment');
 }
 
 export function eligibleOpeningBalance(book: FinanceBook, movements: readonly Movement[], month: FinanceBook['openingMonth']): number {
@@ -161,9 +161,7 @@ function movementFrom(
 
 /** One cash stream for every screen. Purchases, payments and invoices are never summed twice. */
 export function bookMovements(book: FinanceBook, through: CivilDate, includeVirtual = true): Movement[] {
-  const records: Movement[] = book.movements.map((movement) => ({ ...movement,
-    accountId: movement.accountId ?? book.accounts.find((entry) => entry.kind === 'cash' && entry.moneyType === movement.moneyType)?.id,
-  }));
+  const records: Movement[] = book.movements.map((movement) => ({ ...movement }));
   const projectedCredits = new Map(book.cards.map((card) => [card.id, cardCreditMinor(book, card.id)]));
   for (const obligation of book.obligations.slice().sort((a, b) => a.dueOn.localeCompare(b.dueOn) || a.id.localeCompare(b.id))) {
     const operation = book.operations.find((entry) => entry.id === obligation.operationId)!;
@@ -261,7 +259,7 @@ export function accountBalance(book: FinanceBook, accountId: string, asOf: Civil
 }
 
 export function protectedMinor(book: FinanceBook, eligibleOnly = false): number {
-  return sumMinor(book.reserves.filter((reserve) => !eligibleOnly || accountFor(book, reserve.accountId).eligible).map((entry) => entry.amountMinor));
+  return sumMinor(book.reserves.filter((reserve) => !eligibleOnly || !reserve.accountId || accountFor(book, reserve.accountId).eligible).map((entry) => entry.amountMinor));
 }
 
 export function reserveAvailability(book: FinanceBook, accountId: string, asOf: CivilDate) {
@@ -273,7 +271,7 @@ export function reserveAvailability(book: FinanceBook, accountId: string, asOf: 
 export function dailyCashForecast(book: FinanceBook, asOf: CivilDate, through: CivilDate, conservative: boolean) {
   validateCivilDate(asOf, 'Início'); validateCivilDate(through, 'Fim');
   if (through < asOf || through > addDays(asOf, 366)) throw new RangeError('Escolha um horizonte de até 366 dias.');
-  let projected = sumMinor(book.accounts.filter((entry) => entry.kind === 'cash').map((entry) => accountBalance(book, entry.id, asOf)));
+  let projected = financialPosition(book, asOf).cashMinor;
   const settledCashMinor = projected;
   const flows = new Map<CivilDate, number[]>();
   for (const record of bookMovements(book, through)) {
@@ -339,7 +337,12 @@ export function productionSummary(book: FinanceBook, projectId: string) {
 }
 
 export function financialPosition(book: FinanceBook, asOf: CivilDate) {
-  const cashMinor = sumMinor(book.accounts.filter((entry) => entry.kind === 'cash').map((entry) => accountBalance(book, entry.id, asOf)));
+  const accountCashMinor = sumMinor(book.accounts.filter((entry) => entry.kind === 'cash').map((entry) => accountBalance(book, entry.id, asOf)));
+  const unassignedCashMinor = sumMinor(bookMovements(book, asOf, false)
+    .filter((entry) => !entry.accountId && entry.flowKind !== 'investment' && entry.flowKind !== 'transfer'
+      && entry.nature === 'realized' && entry.settledOn !== null && entry.settledOn <= asOf)
+    .map((entry) => entry.direction === 'income' ? entry.amountMinor : -entry.amountMinor));
+  const cashMinor = sumMinor([accountCashMinor, unassignedCashMinor]);
   const investmentMinor = sumMinor([
     ...book.accounts.filter((entry) => entry.kind === 'investment').map((entry) => accountBalance(book, entry.id, asOf)),
     ...book.assets.map((asset) => assetPosition(book, asset.id).marketMinor),

@@ -1,8 +1,8 @@
 import type { AuditChange, CommandContext, FinanceBook, FinanceCommand, OperationInput } from './book.ts';
-import { accountBalance, assetPosition, invoiceSummary, operationPaidMinor, paidMinor, remainingMinor, stockPosition, sumMinor } from './bookSelectors.ts';
+import { accountBalance, assetPosition, financialPosition, invoiceSummary, operationPaidMinor, paidMinor, remainingMinor, stockPosition, sumMinor } from './bookSelectors.ts';
 import { addMonths, expandRecurrence, validateRecurrence } from './recurrences.ts';
 import { allocateMinor, integer } from './exact.ts';
-import { monthAtOffset, monthOf, validateCivilDate, validateMovement, validateOptionalTime, type CivilDate } from './movements.ts';
+import { monthAtOffset, monthOf, validateCivilDate, validateMovement, validateOptionalTime, type CivilDate, type Movement } from './movements.ts';
 
 export const BOOK_TABLES = ['movements', 'accounts', 'categories', 'projects', 'cards', 'preferences', 'operations', 'obligations',
   'settlements', 'refunds', 'transfers', 'reserves', 'plans', 'budgets', 'recurrenceRules',
@@ -40,6 +40,15 @@ function operationReferences(book: FinanceBook, operation: { accountId: string; 
   if (operation.projectId !== null) reference(book.projects, operation.projectId, 'Projeto');
   if (operation.categoryId !== null) reference(book.categories, operation.categoryId, 'Categoria');
   if (operation.cardId) reference(book.cards, operation.cardId, 'Cartão');
+}
+
+function includeUnassignedCashMonth(book: FinanceBook, movement: Movement): void {
+  if (book.accounts.length > 0 || movement.accountId) return;
+  const cashDate = movement.settledOn ?? movement.plannedSettlementOn;
+  if (cashDate) {
+    const movementMonth = monthOf(cashDate);
+    if (movementMonth < book.openingMonth) book.openingMonth = movementMonth;
+  }
 }
 
 function createOperation(book: FinanceBook, input: OperationInput, context: CommandContext): void {
@@ -251,7 +260,7 @@ export function validateBook(book: FinanceBook): void {
   }
   for (const reserve of book.reserves) {
     required(reserve.name, 'nome da reserva'); nonnegative(reserve.amountMinor, 'Reserva');
-    if (reference(book.accounts, reserve.accountId, 'Conta').kind !== 'cash') throw new TypeError('Reserva exige conta de caixa.');
+    if (reserve.accountId !== undefined && reference(book.accounts, reserve.accountId, 'Conta').kind !== 'cash') throw new TypeError('Reserva exige conta de caixa.');
   }
   for (const plan of book.plans) {
     required(plan.title, 'título da aquisição');
@@ -355,9 +364,10 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
         validateMovement(movement);
         if (movement.nature === 'realized') actualDate(movement.settledOn!, context);
         if (movement.occurredOn) actualDate(movement.occurredOn, context);
-        if (!movement.accountId || reference(next.accounts, movement.accountId, 'Conta').kind !== 'cash') throw new TypeError('Informe uma conta de caixa em cada registro.');
+        if (movement.accountId && reference(next.accounts, movement.accountId, 'Conta').kind !== 'cash') throw new TypeError('A conta selecionada precisa ser uma conta de caixa.');
         if (next.operations.some((entry) => entry.id === movement.id)) throw new TypeError('Identificador pertence a uma operação existente.');
         fresh(next.movements, movement);
+        includeUnassignedCashMonth(next, movement);
       }
       break;
     }
@@ -366,10 +376,12 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       if (command.movement.nature === 'realized') actualDate(command.movement.settledOn!, context);
       if (command.movement.occurredOn) actualDate(command.movement.occurredOn, context);
       if (next.operations.some((entry) => entry.id === command.movement.id)) throw new TypeError('Edite a operação de origem.');
-      const account = command.movement.accountId ? reference(next.accounts, command.movement.accountId, 'Conta')
-        : next.accounts.find((entry) => entry.kind === 'cash' && entry.moneyType === command.movement.moneyType);
-      if (!account || account.kind !== 'cash' || account.moneyType !== command.movement.moneyType) throw new TypeError('Cadastre ou selecione uma conta de caixa compatível.');
-      put(next.movements, { ...command.movement, accountId: account.id });
+      if (command.movement.accountId) {
+        const account = reference(next.accounts, command.movement.accountId, 'Conta');
+        if (account.kind !== 'cash' || account.moneyType !== command.movement.moneyType) throw new TypeError('A conta selecionada precisa corresponder ao tipo de dinheiro.');
+      }
+      put(next.movements, { ...command.movement });
+      includeUnassignedCashMonth(next, command.movement);
       break;
     }
     case 'save-account': {
@@ -467,7 +479,11 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       const previousReserve = next.reserves.find((entry) => entry.id === command.reserve.id && entry.accountId === command.reserve.accountId);
       const previousTotal = sumMinor([other, previousReserve?.amountMinor ?? 0]);
       const nextTotal = sumMinor([other, command.reserve.amountMinor]);
-      if (nextTotal > previousTotal && nextTotal > Math.max(0, accountBalance(next, command.reserve.accountId, context.today))) throw new RangeError('Reserva maior que o saldo disponível nessa conta.');
+      const cashBalance = command.reserve.accountId
+        ? accountBalance(next, command.reserve.accountId, context.today)
+        : financialPosition(next, context.today).cashMinor;
+      if (nextTotal > previousTotal && nextTotal > Math.max(0, cashBalance)) throw new RangeError(command.reserve.accountId
+        ? 'Reserva maior que o saldo disponível nessa conta.' : 'Reserva maior que o saldo de caixa registrado.');
       put(next.reserves, command.reserve); break;
     }
     case 'save-plan': {
@@ -627,6 +643,7 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       .map((id) => ({ table, id, before: before.get(id) ?? null, after: after.get(id) ?? null }));
   });
   if (book.cushionMinor !== next.cushionMinor) changes.push({ table: 'settings', id: 'cushion', before: book.cushionMinor, after: next.cushionMinor });
+  if (book.openingMonth !== next.openingMonth) changes.push({ table: 'settings', id: 'ledger-start', before: book.openingMonth, after: next.openingMonth });
   next.audit.push({ requestId: context.requestId, recordedAt: context.recordedAt, kind: command.kind, reason: context.reason ?? '', changes });
   next.requests.push({ id: context.requestId, content });
   return next;

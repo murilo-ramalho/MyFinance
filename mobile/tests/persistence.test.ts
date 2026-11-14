@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:crypto';
 import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,8 @@ import { createDemoBook } from '../src/demo/demoData.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
 import { accountBalance } from '../src/domain/bookSelectors.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
+import { SCRYPT_PROFILE, type CryptoProvider } from '../src/security/envelope.ts';
+import { loadOrRecoverInitialBook, stageInitialBook, type PendingBookStorage } from '../src/platform/pendingBook.ts';
 
 function adapter(database: DatabaseSync): BookDatabase {
   return {
@@ -21,6 +23,68 @@ function adapter(database: DatabaseSync): BookDatabase {
   };
 }
 const context = { requestId: 'save-reserve', today: '2026-10-25' as const, recordedAt: '2026-10-25T15:00:00.000Z' };
+const nodeCrypto: CryptoProvider = {
+  randomBytes: (length) => randomBytes(length),
+  deriveKey: (password, salt) => new Promise((resolve, reject) => scrypt(password, salt, 32, SCRYPT_PROFILE,
+    (error, key) => error ? reject(error) : resolve(key))),
+  encode: (text) => Buffer.from(text, 'utf8'), decode: (bytes) => Buffer.from(bytes).toString('utf8'),
+  seal: (key, iv, data, aad) => {
+    const cipher = createCipheriv('aes-256-gcm', key, iv); cipher.setAAD(aad);
+    return { data: Buffer.concat([cipher.update(data), cipher.final()]), tag: cipher.getAuthTag() };
+  },
+  open: (key, iv, data, aad, tag) => {
+    const decipher = createDecipheriv('aes-256-gcm', key, iv); decipher.setAAD(aad); decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]);
+  },
+};
+
+function pendingStorage(): PendingBookStorage {
+  let contents: string | null = null;
+  return {
+    get exists() { return contents !== null; },
+    read: async () => { if (contents === null) throw new Error('Pending file missing.'); return contents; },
+    write: (value) => { contents = value; },
+    delete: () => { contents = null; },
+  };
+}
+
+function runtimeKey(): string { return randomBytes(32).toString('hex'); }
+
+test('an interrupted profile creation restores its encrypted pending book before opening the session', async () => {
+  const repository = new BookRepository(adapter(new DatabaseSync(':memory:')));
+  const pending = pendingStorage();
+  const book = createDemoBook('2026-10', '2026-10-25');
+  const key = runtimeKey();
+  try {
+    repository.initialize();
+    await stageInitialBook(book, key, pending, nodeCrypto);
+    assert.equal(repository.load(), null);
+    assert.deepEqual(await loadOrRecoverInitialBook(repository, pending, key, nodeCrypto), book);
+    assert.deepEqual(repository.load(), book);
+    assert.equal(pending.exists, false);
+  } finally { repository.close(); }
+});
+
+test('a missing initial book and pending copy fail closed without inventing an empty balance', async () => {
+  const repository = new BookRepository(adapter(new DatabaseSync(':memory:')));
+  try {
+    repository.initialize();
+    await assert.rejects(loadOrRecoverInitialBook(repository, pendingStorage(), runtimeKey(), nodeCrypto), /nenhum saldo vazio será inventado/);
+    assert.equal(repository.load(), null);
+  } finally { repository.close(); }
+});
+
+test('a committed initial book wins over stale pending ciphertext and retries cleanup', async () => {
+  const repository = new BookRepository(adapter(new DatabaseSync(':memory:')));
+  const pending = pendingStorage();
+  const book = createDemoBook('2026-10', '2026-10-25');
+  try {
+    repository.initialize(); repository.save(book, null);
+    pending.write('stale ciphertext');
+    assert.deepEqual(await loadOrRecoverInitialBook(repository, pending, runtimeKey(), nodeCrypto), book);
+    assert.equal(pending.exists, false);
+  } finally { repository.close(); }
+});
 
 test('real SQLite schema initializes idempotently and round-trips all demo data and audit', () => {
   const database = new DatabaseSync(':memory:');
@@ -76,6 +140,42 @@ test('a real SQLite failure halfway through replacement rolls back records, meta
     const changed = applyFinanceCommand(book, { kind: 'save-reserve', reserve: { ...book.reserves[0], amountMinor: 20000 } }, context);
     assert.throws(() => repository.save(changed, 0));
     assert.deepEqual(repository.load(), book);
+  } finally { repository.close(); }
+});
+
+test('command commits update changed rows without rewriting unrelated tables', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const book = createDemoBook('2026-10', '2026-10-25');
+    repository.save(book, null);
+    database.exec(`CREATE TRIGGER reject_account_rewrite BEFORE DELETE ON accounts
+      BEGIN SELECT RAISE(ABORT, 'unrelated account rewrite'); END;
+      CREATE TRIGGER reject_account_update BEFORE UPDATE ON accounts
+      BEGIN SELECT RAISE(ABORT, 'unrelated account update'); END`);
+    const movement = { ...book.movements[0], title: 'Salário corrigido' };
+    const store = new FinanceStore(book, (next, revision, previous) => repository.commit(next, previous, revision));
+    store.execute({ kind: 'save-movement', movement }, context);
+    assert.deepEqual(repository.load(), store.snapshot());
+    assert.equal(repository.load()!.movements[0].title, 'Salário corrigido');
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit').get()!.total, 1);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests').get()!.total, 1);
+  } finally { repository.close(); }
+});
+
+test('incremental command failure rolls back changed rows and appended history', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const book = createDemoBook('2026-10', '2026-10-25');
+    repository.save(book, null);
+    database.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON book_audit BEGIN SELECT RAISE(ABORT, 'synthetic audit failure'); END");
+    const changed = applyFinanceCommand(book, { kind: 'save-reserve', reserve: { ...book.reserves[0], amountMinor: 65000 } }, context);
+    assert.throws(() => repository.commit(changed, book, 0));
+    assert.deepEqual(repository.load(), book);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests').get()!.total, 0);
   } finally { repository.close(); }
 });
 

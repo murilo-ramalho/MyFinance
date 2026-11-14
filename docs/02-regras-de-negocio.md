@@ -47,8 +47,8 @@
 
 ## 2.5 Cálculo de saldo e previsibilidade
 
-- **RN-040:** Para conta de caixa `c`: `saldo(c, d) = saldo_abertura(c) + soma(movimentos_liquidados_em_c_ate_d)`. Abertura deve ter data e evidência, e correções retroativas mantêm cadeia auditável.
-- **RN-041:** Saldo consolidado de caixa = soma dos saldos das contas de caixa selecionadas; excluir transferências internas em agregações de **fluxos de receitas e despesas**.
+- **RN-040:** Para uma conta de caixa individual `c`: `saldo(c, d) = saldo_abertura(c) + soma(movimentos_liquidados_em_c_ate_d)`. Abertura deve ter data e evidência, e correções retroativas mantêm cadeia auditável. O perfil local não cria conta nem informa abertura automaticamente.
+- **RN-041:** Saldo consolidado = saldos das contas de caixa selecionadas + movimentações de caixa sem conta individual. Contas são opcionais; eventos sem conta continuam identificados por tipo de dinheiro e entram uma única vez no consolidado. Excluir transferências internas em agregações de **fluxos de receitas e despesas**.
 - **RN-042:** Para mês `m`: `saldo_final(m)=saldo_inicial(m)+entradas_caixa(m)-saidas_caixa(m)` e `saldo_inicial(m+1)=saldo_final(m)`. Pode ser negativo.
 - **RN-043:** Projetar **diariamente**, aplicando entradas e saídas previstas por data; mostrar menor saldo diário além do final mensal. Se não houver hora conhecida, agregar os fluxos da mesma data civil antes de medir o mínimo, sem inventar ordem intradiária. Um mês positivo pode ter insuficiência intermediária.
 - **RN-044:** Recalcular futuro ao corrigir passado: uma despesa liquidada de R$ 250 em setembro reduz o fechamento de setembro, outubro, hoje e projeções futuras em R$ 250, salvo compensações explícitas.
@@ -58,6 +58,8 @@
 - **RN-048:** Uma projeção com entradas não confirmadas deve ser identificada; oferecer visão **conservadora** (ignora receitas incertas) e **esperada** (considera cenários explicitados) sem confundir ambas.
 - **RN-049:** Se projeção mínima < 0, exibir valor e primeira data de insuficiência e persistência da situação; jamais truncar para zero.
 - **RN-050:** Arredondamentos monetários em operações de divisão são determinísticos, com regra documentada (por padrão, metade para o par em estatísticas; rateios preservam soma inteira). Não fazer soma usando binary float.
+- **RN-113:** Criar o perfil local exige autenticação, mas não conta financeira nem saldo informado. O livro vazio tem saldo zero; saldos consolidados vêm apenas de entradas e saídas efetivamente registradas, mais previsões identificadas separadamente. Sem histórico suficiente, o saldo de períodos anteriores é desconhecido; não inventar abertura nem consultar terceiros. Contas individuais são opcionais para separar localizações do dinheiro.
+- **RN-114:** Reserva pode proteger dinheiro de uma conta de caixa ou do caixa geral sem conta individual. É uma destinação sobre o saldo existente, não entrada, saída ou patrimônio adicional; seu valor não pode crescer acima do caixa efetivamente registrado disponível na data do ajuste. Reduções permanecem possíveis após insuficiência.
 
 ### Exemplo de gasto seguro (simplificado)
 
@@ -88,7 +90,7 @@ Saldo elegível inicial = R$ 3.500; saídas previstas/contratadas até próximo 
 1. `Σ parcelas = total contratado` após juros e rateio.
 2. `Σ transferências internas no consolidado = 0` (sem tarifa).
 3. `saldo_inicial_mes_seguinte = saldo_final_mes_anterior`.
-4. `saldo_conta_atual = saldo_abertura + Σ liquidações até hoje`.
+4. `saldo_conta_atual = saldo_abertura + Σ liquidações até hoje` para conta individual; o livro geral soma as liquidações registradas, sem exigir conta.
 5. `Σ alocação_envelopes ≤ saldo elegível alocável` por política configurada, com estado de insuficiência explícito se saldo cair depois.
 6. `previsto ≠ realizado`: conciliar, não duplicar.
 7. Toda operação composta é atômica; edição retroativa preserva auditabilidade.

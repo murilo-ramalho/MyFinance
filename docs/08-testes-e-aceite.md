@@ -95,21 +95,21 @@ Escrever teste de comportamento antes ou junto da regra crítica; evitar mocks q
 
 A especificação inclui fixtures sintéticas verificáveis em `docs/18-cenarios-de-aceite.json`.
 
-## Cobertura implementada — 04/11/2026
+## Cobertura implementada — 14/11/2026
 
-- **97 testes Node:** dinheiro/datas/projeções, comandos de negócio, armazenamento, SQLite real com dados sintéticos, backup autenticado com provedor Node e CSV. Executar `npm run test:unit`.
-- **36 testes de interface:** navegação, criação/edição, histórico, custos manuais, parcelas/pagamento parcial, reembolso pendente/recebido, transferências, aquisições, recorrências, horários, horizonte, falha de persistência e ciclo de bloqueio. Executar `npm run test:ui`.
-- **5 fluxos Maestro preparados:** navegação, criação/edição, validação, visões e prova nativa isolada. Não executados: faltam SDK, dispositivo/emulador e Maestro.
+- **106 testes Node:** dinheiro/datas/projeções, comandos de negócio, armazenamento, SQLite real com dados sintéticos, backup autenticado com provedor Node e CSV. Inclui commit incremental, rollback de falha, recuperação cifrada do livro inicial interrompido, entradas/saídas sem conta individual e reserva/projeção diária pelo caixa geral. Executar `npm run test:unit`.
+- **43 testes de interface:** navegação, criação/edição, histórico, custos manuais, parcelas/pagamento parcial, reembolso pendente/recebido, transferências, aquisições, recorrências, horários, horizonte, falha de persistência, ciclo de bloqueio e início sem conta/saldo de abertura. Executar `npm run test:ui`.
+- **5 fluxos Maestro preparados:** navegação, criação/edição, validação, visões e prova nativa isolada. Maestro não estava instalado e não foi executado; a prova nativa foi aberta manualmente no emulador Android x86_64.
 
-`financeBook.test.ts` cobre parcelas com divisão exata, antecipação/atraso, crédito no cartão versus dinheiro, limites de reembolso, cancelamento 4 pagas/8 dispensadas, reservas, simulação sem mutação, aquisições, estoque sem novo pagamento, custo produtivo informado, investimentos, ferramentas, orçamentos e recorrências/exceções. Horas desconhecidas não criam ordenação intradiária; se todos os pagamentos do dia têm hora observada, o mínimo considera esses horários.
+`financeBook.test.ts` cobre parcelas com divisão exata, antecipação/atraso, crédito no cartão versus dinheiro, limites de reembolso, cancelamento 4 pagas/8 dispensadas, reservas por conta e gerais, caixa diário iniciado por saldo sem conta, simulação sem mutação, aquisições, estoque sem novo pagamento, custo produtivo informado, investimentos, ferramentas, orçamentos, recorrências/exceções e saldo de eventos sem conta individual. Horas desconhecidas não criam ordenação intradiária; se todos os pagamentos do dia têm hora observada, o mínimo considera esses horários.
 
-`persistence.test.ts` verifica inicialização/migração inicial idempotente, fechamento/reabertura em arquivo temporário, FKs e centavos inteiros, rollback por erro SQL injetado no meio da gravação, conflitos de revisão e estado da aplicação preservado na falha. O gate recusa o SQLite comum antes de enviar chave ou criar tabelas. SQLite sem cifra é usado **somente no laboratório sintético**, nunca como fallback no app.
+`persistence.test.ts` verifica inicialização/migração inicial idempotente, fechamento/reabertura em arquivo temporário, FKs e centavos inteiros, rollback na substituição e na gravação incremental, conflitos de revisão, estado da aplicação após falha e recuperação de um livro inicial cifrado deixado antes do primeiro commit. O gate recusa o SQLite comum antes de enviar chave ou criar tabelas. SQLite sem cifra é usado **somente no laboratório sintético**, nunca como fallback no app.
 
 `backup.test.ts` verifica recuperação com senha independente, vínculos/histórico, senha errada, adulteração/truncamento, versão/perfil KDF/purpose incompatíveis e validação de schema. O provedor é Node; não comprova o OpenSSL/Keystore no aparelho. `csv.test.ts` cobre fórmulas tratadas como texto, IDs fortes, vendas distintas de mesmo dia/valor, campos citados e recusa de referências inválidas/fluxos compostos.
 
 `movementStore.test.ts` conserva regressões do armazenamento legado em memória. A aplicação atual usa `FinanceStore`, com persistência síncrona transacional antes de publicar o novo estado. Revisões preservam antes/depois, previsão-base e idempotência.
 
-Também executar `npm run typecheck`, `npm run lint` e exportações Metro Android/web. A configuração Android gerada deve conter `expo.sqlite.useSQLCipher=true`; isso não equivale a testar o binário. Não há teste físico concluído de senha/biometria, mudança de biometria, interrupção, proteção visual ou recuperação em novo aparelho.
+Também executar `npm run typecheck`, `npm run lint` e exportações Metro Android/web. A configuração Android gerada deve conter `expo.sqlite.useSQLCipher=true`; isso não equivale a testar o binário. A prova no emulador passou para SQLCipher, chave, reabertura e backup; biometria cancelada/alterada, interrupção, proteção visual, recuperação após reinstalação e outro aparelho continuam pendentes.
 
 A matriz de entrega, evidências e pendências obrigatórias está em [20 — Implementação dos registros locais](20-implementacao-registros-locais.md). A regra de custo foi ajustada à decisão do usuário: consumo só altera quantidade; custo produtivo é informado diretamente e não causa pagamento.
 

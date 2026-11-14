@@ -15,7 +15,10 @@
       "bundler": "metro"
     },
     "android": {
-      "package": "com.myfinance.mobiletest"
+      "package": "com.myfinance.mobiletest",
+      "blockedPermissions": [
+        "android.permission.INTERNET"
+      ]
     }
   }
 }

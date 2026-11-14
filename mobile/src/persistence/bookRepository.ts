@@ -30,6 +30,37 @@ const MONEY_FIELDS: Partial<Record<typeof BOOK_TABLES[number], string>> = {
   budgets: 'amountMinor', stockLots: 'costMinor', productionCosts: 'amountMinor', trades: 'amountMinor',
 };
 
+function createSchemaV1(database: BookDatabase): void {
+  database.execSync(`CREATE TABLE book_meta (
+    id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL CHECK(version = 1),
+    opening_month TEXT NOT NULL, cushion_minor INTEGER NOT NULL CHECK(cushion_minor >= 0),
+    baseline_json TEXT NOT NULL CHECK(json_valid(baseline_json)), revision INTEGER NOT NULL CHECK(revision >= 0)
+  )`);
+  // Identifiers and JSON paths below come exclusively from this fixed schema, never user input.
+  for (const table of BOOK_TABLES) {
+    const relations = Object.entries(RELATIONS[table] ?? {}).map(([field, target]) =>
+      `${field} TEXT GENERATED ALWAYS AS (json_extract(payload, '$.${field}')) STORED REFERENCES ${target}(id) DEFERRABLE INITIALLY DEFERRED`);
+    const money = MONEY_FIELDS[table];
+    const constraints = money ? [`CHECK(json_extract(payload, '$.${money}') IS NULL OR
+      (typeof(json_extract(payload, '$.${money}')) = 'integer' AND json_extract(payload, '$.${money}') BETWEEN 0 AND 9007199254740991))`] : [];
+    database.execSync(`CREATE TABLE ${table} (id TEXT PRIMARY KEY NOT NULL,
+      payload TEXT NOT NULL CHECK(json_valid(payload)) CHECK(json_extract(payload, '$.id') = id)
+      ${[...relations, ...constraints].map((entry) => `, ${entry}`).join('')})`);
+  }
+  database.execSync(`CREATE TABLE book_requests (id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL);
+    CREATE TABLE book_audit (request_id TEXT PRIMARY KEY NOT NULL REFERENCES book_requests(id) DEFERRABLE INITIALLY DEFERRED,
+      payload TEXT NOT NULL CHECK(json_valid(payload)))`);
+}
+
+/** Add new, numbered, transactional migrations here; never rewrite an existing migration. */
+const SCHEMA_MIGRATIONS: readonly { version: number; apply(database: BookDatabase): void }[] = [
+  { version: 1, apply: createSchemaV1 },
+];
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 /** Relational schema and transactions are testable in memory; the native opener enforces SQLCipher first. */
 export class BookRepository {
   private readonly database: BookDatabase;
@@ -38,35 +69,23 @@ export class BookRepository {
   initialize(): void {
     this.database.execSync('PRAGMA foreign_keys = ON');
     if (this.database.getFirstSync<{ foreign_keys: number }>('PRAGMA foreign_keys')?.foreign_keys !== 1) throw new Error('Chaves estrangeiras indisponíveis.');
-    const version = this.database.getFirstSync<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
-    if (version > 1) throw new Error('O banco foi criado por uma versão mais recente do aplicativo.');
-    if (version === 1) return;
-    this.database.execSync('BEGIN IMMEDIATE');
-    try {
-      this.database.execSync(`CREATE TABLE book_meta (
-        id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL CHECK(version = 1),
-        opening_month TEXT NOT NULL, cushion_minor INTEGER NOT NULL CHECK(cushion_minor >= 0),
-        baseline_json TEXT NOT NULL CHECK(json_valid(baseline_json)), revision INTEGER NOT NULL CHECK(revision >= 0)
-      )`);
-      // Identifiers and JSON paths below come exclusively from this fixed schema, never user input.
-      for (const table of BOOK_TABLES) {
-        const relations = Object.entries(RELATIONS[table] ?? {}).map(([field, target]) =>
-          `${field} TEXT GENERATED ALWAYS AS (json_extract(payload, '$.${field}')) STORED REFERENCES ${target}(id) DEFERRABLE INITIALLY DEFERRED`);
-        const money = MONEY_FIELDS[table];
-        const constraints = money ? [`CHECK(json_extract(payload, '$.${money}') IS NULL OR
-          (typeof(json_extract(payload, '$.${money}')) = 'integer' AND json_extract(payload, '$.${money}') BETWEEN 0 AND 9007199254740991))`] : [];
-        this.database.execSync(`CREATE TABLE ${table} (id TEXT PRIMARY KEY NOT NULL,
-          payload TEXT NOT NULL CHECK(json_valid(payload)) CHECK(json_extract(payload, '$.id') = id)
-          ${[...relations, ...constraints].map((entry) => `, ${entry}`).join('')})`);
+    let version = this.database.getFirstSync<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
+    const latestVersion = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;
+    if (!Number.isSafeInteger(version) || version < 0) throw new Error('Versão do banco inválida.');
+    if (version > latestVersion) throw new Error('O banco foi criado por uma versão mais recente do aplicativo.');
+    for (const migration of SCHEMA_MIGRATIONS) {
+      if (migration.version <= version) continue;
+      if (migration.version !== version + 1) throw new Error('Sequência de migrations incompleta.');
+      this.database.execSync('BEGIN IMMEDIATE');
+      try {
+        migration.apply(this.database);
+        this.database.execSync(`PRAGMA user_version = ${migration.version}`);
+        this.database.execSync('COMMIT');
+        version = migration.version;
+      } catch (error) {
+        this.database.execSync('ROLLBACK');
+        throw error;
       }
-      this.database.execSync(`CREATE TABLE book_requests (id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL);
-        CREATE TABLE book_audit (request_id TEXT PRIMARY KEY NOT NULL REFERENCES book_requests(id) DEFERRABLE INITIALLY DEFERRED,
-          payload TEXT NOT NULL CHECK(json_valid(payload)));
-        PRAGMA user_version = 1;`);
-      this.database.execSync('COMMIT');
-    } catch (error) {
-      this.database.execSync('ROLLBACK');
-      throw error;
     }
   }
 
@@ -112,6 +131,51 @@ export class BookRepository {
         VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version=excluded.version, opening_month=excluded.opening_month,
         cushion_minor=excluded.cushion_minor, baseline_json=excluded.baseline_json, revision=excluded.revision`,
       book.version, book.openingMonth, book.cushionMinor, JSON.stringify(book.baselineMovements), book.audit.length);
+      this.database.execSync('COMMIT');
+    } catch (error) {
+      this.database.execSync('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Commit one command by writing only changed rows and appending its audit/idempotency records. */
+  commit(book: FinanceBook, previous: FinanceBook, expectedRevision: number): void {
+    validateBook(previous);
+    validateBook(book);
+    if (expectedRevision !== previous.audit.length
+      || book.audit.length !== previous.audit.length + 1
+      || book.requests.length !== previous.requests.length + 1
+      || !sameJson(book.audit.slice(0, previous.audit.length), previous.audit)
+      || !sameJson(book.requests.slice(0, previous.requests.length), previous.requests)
+      || book.audit.at(-1)?.requestId !== book.requests.at(-1)?.id) {
+      throw new Error('A gravação incremental exige uma única revisão nova e histórico anterior intacto.');
+    }
+
+    this.database.execSync('BEGIN IMMEDIATE');
+    try {
+      const current = this.database.getFirstSync<{ revision: number }>('SELECT revision FROM book_meta WHERE id = 1');
+      if (current?.revision !== expectedRevision) throw new Error('Os dados foram alterados. Reabra a sessão antes de gravar.');
+      for (const table of BOOK_TABLES) {
+        const afterIds = new Set(book[table].map((entry) => entry.id));
+        for (const entry of previous[table]) if (!afterIds.has(entry.id)) {
+          this.database.runSync(`DELETE FROM ${table} WHERE id = ?`, entry.id);
+        }
+      }
+      for (const table of BOOK_TABLES) {
+        const beforePayloads = new Map<string, string>();
+        for (const entry of previous[table]) beforePayloads.set(entry.id, JSON.stringify(entry));
+        for (const entry of book[table]) {
+          if (beforePayloads.get(entry.id) === JSON.stringify(entry)) continue;
+          this.database.runSync(`INSERT INTO ${table} (id, payload) VALUES (?, ?)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload`, entry.id, JSON.stringify(entry));
+        }
+      }
+      const request = book.requests.at(-1)!;
+      const audit = book.audit.at(-1)!;
+      this.database.runSync('INSERT INTO book_requests (id, content) VALUES (?, ?)', request.id, request.content);
+      this.database.runSync('INSERT INTO book_audit (request_id, payload) VALUES (?, ?)', audit.requestId, JSON.stringify(audit));
+      this.database.runSync(`UPDATE book_meta SET version = ?, opening_month = ?, cushion_minor = ?, baseline_json = ?, revision = ? WHERE id = 1`,
+        book.version, book.openingMonth, book.cushionMinor, JSON.stringify(book.baselineMovements), book.audit.length);
       this.database.execSync('COMMIT');
     } catch (error) {
       this.database.execSync('ROLLBACK');

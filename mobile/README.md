@@ -4,7 +4,7 @@ Aplicativo de registros financeiros manuais, offline e sem backend ou integraç�
 
 ## Registros locais
 
-O aplicativo não inicia com movimentos, contas ou categorias de exemplo. Ao criar um perfil, informe uma conta real, o tipo e o saldo de abertura na data-base indicada. O livro começa sem movimentos e categorias; os dados sintéticos existem apenas em verificações isoladas.
+O aplicativo não inicia com movimentos, contas ou categorias de exemplo. Criar o perfil local pede apenas os dados de acesso; não exige conta financeira, conta abstrata nem saldo de abertura. O livro começa vazio com saldo zero, e o saldo passa a refletir entradas e saídas registradas manualmente. Contas individuais podem ser adicionadas depois para separar onde o dinheiro fica. Os dados sintéticos existem apenas em verificações isoladas.
 
 Os registros ficam em um cofre local protegido em build nativo próprio com SQLCipher, senha, biometria opcional e backup cifrado. Não funciona no Expo Go nem usa SQLite sem cifra como alternativa. O aplicativo bloqueia a sessão ao sair do primeiro plano.
 
@@ -42,11 +42,11 @@ npm run bundle:android
 npm run bundle:web
 ```
 
-São 99 testes Node de domínio/aplicação/persistência/backup/CSV e 42 testes de interface (141 no total). A suíte usa SQLite real apenas com dados sintéticos para testar schema, FKs e transações; a criptografia de testes usa o provedor Node, e a interface simula os serviços nativos. Nenhum desses testes substitui a prova do provedor nativo.
+São 106 testes Node de domínio/aplicação/persistência/backup/CSV e 43 testes de interface (149 no total). Todos passaram em 14/11/2026. A suíte usa SQLite real apenas com dados sintéticos para testar schema, FKs e transações; a criptografia de testes usa o provedor Node, e a interface simula os serviços nativos. Há cobertura do livro vazio, movimentos sem conta, reservas no caixa geral e saldo/projeção diária calculados a partir desses eventos.
 
-O fluxo `.maestro/native-security-proof.yaml` verifica o armazenamento com bancos sintéticos isolados em build de desenvolvimento. `npm run test:e2e` exige Maestro, SDK e APK instalado; **não executado neste ambiente**. Não executar esse fluxo em um perfil com dados que se deseja conservar.
+O fluxo `.maestro/native-security-proof.yaml` verifica o armazenamento com bancos sintéticos isolados em build de desenvolvimento. A prova nativa foi executada manualmente no emulador Android; Maestro não está instalado e `npm run test:e2e` não foi executado. Não executar esse fluxo em um perfil com dados que se deseja conservar.
 
-Em build de desenvolvimento, **Verificar proteção do aparelho** testa SQLCipher, recusa sem chave/com chave errada, reabertura, restauração com outra chave e adulteração do backup. Biometria, interrupções, seletor de apps, compartilhamento e recuperação em outro aparelho exigem verificação manual adicional.
+Em build de desenvolvimento, **Verificar proteção do aparelho** passou no emulador: runtime SQLCipher, recusa sem chave/com chave errada, reabertura, restauração com outra chave e adulteração do backup. Biometria, interrupções, seletor de apps, compartilhamento e recuperação em outro aparelho exigem verificação manual adicional.
 
 ## Dados e recuperação
 
@@ -64,6 +64,6 @@ O modelo versionado é `.env.example`. Os arquivos locais `.env.development` e `
 
 Chaves SQLCipher são geradas aleatoriamente por perfil no aparelho e protegidas por senha/biometria; senhas de recuperação são fornecidas pelo usuário. Elas não pertencem aos arquivos de ambiente. Valores `EXPO_PUBLIC_*` são incorporados ao aplicativo e não servem para guardar segredos. A configuração de produção não substitui os gates de segurança e validação nativa.
 
-Após `npm audit fix --ignore-scripts`, a árvore tem **33 avisos: 1 baixo e 32 moderados**, sem alto/crítico, principalmente cadeias de ferramentas Expo/Metro/Jest. Não foi usado `--force` nem downgrade de framework. Revisar os avisos e a compatibilidade nativa antes da distribuição; ver detalhes e pendências em [docs/20](../docs/20-implementacao-registros-locais.md).
+Na instalação npm de 14/11, a árvore reportou **31 avisos: 1 baixo e 30 moderados**, sem alto/crítico. Não foi aplicada correção automática. Revisar os avisos e a compatibilidade nativa antes de uso pessoal; ver detalhes e pendências em [docs/20](../docs/20-implementacao-registros-locais.md).
 
-Neste ambiente o Android SDK, dispositivo/emulador e Maestro não estão disponíveis. Android Studio/JBR existem, mas não foi gerado APK nem executada a POC física. As exportações Android/web verificam JavaScript, não compilação nativa.
+Nesta sessão o APK release ARM64+x86_64 foi compilado e aberto no AVD Android x86_64; o manifesto não solicita Internet nem rede local. Ainda declara permissões adicionais de módulos Expo (`SYSTEM_ALERT_WINDOW`, `DETECT_SCREEN_CAPTURE` e mídia legada), que devem ser revisadas antes de registrar dados reais. Não foi testado em telefone físico e Maestro não está instalado. O APK usa assinatura de debug e não serve para distribuição. A prova nativa no emulador não substitui biometria, interrupções, bloqueio visual ou recuperação em outro aparelho.

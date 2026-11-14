@@ -7,9 +7,9 @@ A proposta abaixo define **entidades e relacionamentos**, não o SQL definitivo.
 | Entidade | Campos-chave (resumo) | Observação |
 |---|---|---|
 | `local_profile` | id, username, created_at | Um perfil local na v1; credencial **não** em texto puro |
-| `account` | id, type, name, currency, opening_balance_minor, opening_on, liquidity | Banco, físico, corretora, cartão-passivo; diferenças de semântica |
+| `account` | id, type, name, currency, opening_balance_minor, opening_on, liquidity | Opcional para separar localizações e patrimônio; não é requisito do perfil local nem de movimentações gerais |
 | `envelope` | id, name, protection_policy, target_minor | Reserva lógica, não saldo financeiro novo |
-| `envelope_allocation` | id, envelope_id, account_id, amount_minor, occurred_on | Vincula dinheiro de conta a finalidade; não altera caixa |
+| `envelope_allocation` | id, envelope_id, account_id?, amount_minor, occurred_on | Vincula dinheiro de conta ou do caixa geral a uma finalidade; não altera caixa |
 | `record` | id, kind, title, occurred_on, source, status, created_at, updated_at | Fato/compromisso/intenção de negócio, sem misturar liquidação |
 | `record_revision` | id, record_id, changed_at, change_kind, before_json, after_json | Auditoria local de correção/anulação; dados seguem criptografados |
 | `record_line` | id, record_id, item_id?, quantity_decimal, unit, unit_price_minor, total_minor | Itens com soma fechando o total |
@@ -55,6 +55,8 @@ Evitar duas tabelas independentes de “gasto” e “pagamento” que produzam 
 **Reserva:** `envelope_allocation` afeta indicador livre, mas não muda saldo real da conta.
 
 **Orçamento:** `budget` só informa expectativa; projeção de consumo variável deve ter política explícita para não duplicar compromissos detalhados já existentes.
+
+**Livro geral sem conta:** movimentações manuais podem ter `account_id` ausente e são somadas uma vez ao caixa consolidado conforme o tipo digital/físico. Livro novo não recebe valor de abertura. A conta individual é necessária somente quando o usuário deseja uma visão por localização; saldo de períodos anteriores ao primeiro evento registrado permanece desconhecido.
 
 ## Recalcular projeções
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { emptyBook, type CommandContext, type FinanceBook, type FinanceCommand, type OperationInput } from '../src/domain/book.ts';
 import { applyFinanceCommand, validateBook } from '../src/domain/bookCommands.ts';
-import { accountBalance, acquisitionSimulationPreview, assetPosition, bookMovements, budgetSummary, dailyCashForecast, forecastHorizon, historicalMonthSummary, invoiceSummary, monthEnd, productionSummary, protectedMinor, remainingMinor, simulateAcquisition, stockPosition, toolCostPerUse } from '../src/domain/bookSelectors.ts';
+import { accountBalance, acquisitionSimulationPreview, assetPosition, bookMovements, budgetSummary, dailyCashForecast, eligibleMovements, financialPosition, forecastHorizon, historicalMonthSummary, invoiceSummary, monthEnd, productionSummary, protectedMinor, remainingMinor, simulateAcquisition, stockPosition, toolCostPerUse } from '../src/domain/bookSelectors.ts';
 import { allocateMinor, formatQuantity, parseQuantity, roundRatio } from '../src/domain/exact.ts';
 import { expandRecurrence, type RecurrenceRule } from '../src/domain/recurrences.ts';
 import { summarizeMonth } from '../src/domain/movements.ts';
@@ -22,6 +22,46 @@ const context = (id: string): CommandContext => ({ requestId: id, recordedAt: '2
 function apply(book: FinanceBook, command: FinanceCommand, id = `r-${book.audit.length}`): FinanceBook {
   return applyFinanceCommand(book, command, context(id));
 }
+
+test('an accountless ledger derives historical cash and future projections only from recorded events', () => {
+  let book = emptyBook('2026-11');
+  const cashMovement = (id: string, direction: 'income' | 'expense', amountMinor: number, nature: 'realized' | 'forecast', date: '2026-10-05' | '2026-10-20' | '2026-11-15') => ({
+    id, title: id, currency: 'BRL' as const, direction, moneyType: 'digital' as const, amountMinor, nature,
+    cardId: null, projectId: null, categoryId: null, accountId: undefined,
+    occurredOn: nature === 'realized' ? date : null, expectedOn: date,
+    settledOn: nature === 'realized' ? date : null, plannedSettlementOn: nature === 'forecast' ? date : null,
+  });
+  book = apply(book, { kind: 'save-movement', movement: cashMovement('income', 'income', 10000, 'realized', '2026-10-05') }, 'income');
+  book = apply(book, { kind: 'save-movement', movement: cashMovement('expense', 'expense', 2500, 'realized', '2026-10-20') }, 'expense');
+  book = apply(book, { kind: 'save-movement', movement: cashMovement('future', 'expense', 3000, 'forecast', '2026-11-15') }, 'future');
+
+  const records = bookMovements(book, '2026-11-30');
+  assert.equal(book.openingMonth, '2026-10');
+  assert.equal(book.accounts.length, 0);
+  assert.equal(records.every((entry) => entry.accountId === undefined), true);
+  assert.equal(historicalMonthSummary(book, '2026-10')?.closingBalanceMinor, 7500);
+  assert.equal(financialPosition(book, '2026-10-20').cashMinor, 7500);
+  assert.equal(eligibleMovements(book, records).length, 3);
+  assert.equal(records.find((entry) => entry.id === 'future')?.plannedSettlementOn, '2026-11-15');
+});
+
+test('a general reserve protects unassigned cash and daily forecasts start from its recorded balance', () => {
+  let book = emptyBook('2026-11');
+  const income = { id: 'income', title: 'Entrada manual', currency: 'BRL' as const, direction: 'income' as const,
+    moneyType: 'digital' as const, amountMinor: 10000, nature: 'realized' as const, cardId: null, projectId: null,
+    categoryId: null, occurredOn: '2026-10-05' as const, expectedOn: '2026-10-05' as const,
+    settledOn: '2026-10-05' as const, plannedSettlementOn: null };
+  book = apply(book, { kind: 'save-movement', movement: income }, 'general-income');
+  book = apply(book, { kind: 'save-reserve', reserve: { id: 'savings', name: 'Guardar', amountMinor: 2500 } }, 'general-reserve');
+
+  const daily = dailyCashForecast(book, '2026-10-25', '2026-10-25', true)[0];
+  assert.equal(book.accounts.length, 0);
+  assert.equal(financialPosition(book, '2026-10-25').cashMinor, 10000);
+  assert.equal(protectedMinor(book, true), 2500);
+  assert.equal(daily.settledCashMinor, 10000);
+  assert.equal(daily.freeMinor, 7500);
+  assert.throws(() => apply(book, { kind: 'save-reserve', reserve: { id: 'too-much', name: 'Excesso', amountMinor: 10001 } }, 'over-reserve'));
+});
 function operation(id = 'purchase', overrides: Partial<OperationInput> = {}): OperationInput {
   return { id, title: id, direction: 'expense', amountMinor: 10000, nature: 'commitment', occurredOn: '2026-10-20',
     expectedOn: null, accountId: 'bank', categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-10',

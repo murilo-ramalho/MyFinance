@@ -35,7 +35,7 @@ export interface Refund {
 export interface Transfer {
   id: string; fromAccountId: string; toAccountId: string; amountMinor: number; occurredOn: CivilDate;
 }
-export interface Reserve { id: string; name: string; accountId: string; amountMinor: number }
+export interface Reserve { id: string; name: string; accountId?: string; amountMinor: number }
 export interface AcquisitionPlan {
   id: string; title: string; currency: 'BRL'; estimatedMinor: number | null; targetMinor: number | null;
   notes: string; projectId: string | null; convertedOperationId: string | null;

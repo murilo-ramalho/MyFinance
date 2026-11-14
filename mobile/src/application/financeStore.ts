@@ -7,9 +7,9 @@ import type { SaveMovementCommand } from './movementStore.ts';
 /** Local demo session. Durable sessions commit through the SQLCipher repository before publishing state. */
 export class FinanceStore {
   private book: FinanceBook;
-  private readonly persist?: (book: FinanceBook, expectedRevision: number) => void;
+  private readonly persist?: (book: FinanceBook, expectedRevision: number, previous: FinanceBook) => void;
 
-  constructor(book: FinanceBook, persist?: (book: FinanceBook, expectedRevision: number) => void) {
+  constructor(book: FinanceBook, persist?: (book: FinanceBook, expectedRevision: number, previous: FinanceBook) => void) {
     validateBook(book);
     this.book = JSON.parse(JSON.stringify(book)) as FinanceBook;
     this.persist = persist;
@@ -22,7 +22,7 @@ export class FinanceStore {
   execute(command: FinanceCommand, context: CommandContext): void {
     const next = applyFinanceCommand(this.book, command, context);
     assertBookAmounts(next, context.today);
-    if (next !== this.book) this.persist?.(next, this.book.audit.length);
+    if (next !== this.book) this.persist?.(next, this.book.audit.length, this.book);
     this.book = next;
   }
 

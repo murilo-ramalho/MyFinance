@@ -4,6 +4,8 @@
 
 O registro é **simples**; as visualizações são derivadas dos mesmos dados. A planilha real orienta campos e visões, mas não será replicada como cinco fontes de lançamentos. A lista de movimentações é uma tela de primeira classe, acessível diretamente na barra principal. Cartão, projeto e tipo de dinheiro são recortes do mesmo movimento. A tela inicial apresenta por padrão o **mês civil atual seguido do próximo**, em sequência; navegação permite meses passados e futuros.
 
+O perfil local é somente o cofre de autenticação: não exige conta bancária, conta abstrata ou saldo de abertura. Um livro novo começa vazio; o saldo total é derivado dos eventos de entrada/saída registrados manualmente. Cada evento pode ficar sem conta individual e ainda ser classificado como digital ou físico. Reservas podem proteger uma parte do caixa geral sem conta; elas não criam entrada, saída ou patrimônio adicional. O período de histórico se amplia até o mês do evento de caixa mais antigo registrado; antes do começo do histórico conhecido, o saldo não é informado. Previsões seguem marcadas como previsões e não viram liquidações automaticamente.
+
 ## Tela «Movimentações» — contrato de UX
 
 - **Filtro inicial:** mês atual no fuso de planejamento do perfil, **todas as situações** (realizadas, pendentes confirmadas e previstas). A preferência de outras filtragens pode ser guardada explicitamente, sem remover o botão **Restaurar padrão**.

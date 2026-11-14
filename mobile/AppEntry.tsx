@@ -3,7 +3,6 @@ import { AppState, Modal, Platform, Pressable, SafeAreaView, ScrollView, StyleSh
 import App from './App';
 import { emptyBook, type FinanceBook } from './src/domain/book';
 import { monthOf } from './src/domain/movements';
-import { parseBrlToMinor } from './src/domain/money';
 import { deviceToday } from './src/platform/deviceDate';
 import type { VaultSession } from './src/platform/vaultTypes';
 import { RecordEditor, type EditorDefinition } from './src/ui/RecordEditor';
@@ -64,12 +63,9 @@ export default function AppEntry() {
     return openEditor({ title: fromBackup ? 'Criar perfil a partir de backup' : 'Criar perfil local',
     note: fromBackup
       ? 'Escolha uma senha local com pelo menos 12 caracteres. O backup será validado antes de criar o perfil; você pode ativar a biometria do Android.'
-      : 'Escolha uma senha com pelo menos 12 caracteres, informe o saldo real na data-base e escolha se quer ativar a biometria do Android.',
+      : 'Escolha uma senha com pelo menos 12 caracteres. O livro começa vazio, sem conta financeira ou saldo de abertura; os saldos serão calculados pelos eventos que você registrar.',
     fields: [{ key: 'username', label: 'Seu nome' }, { key: 'password', label: 'Nova senha local', secret: true }, { key: 'confirm', label: 'Confirmar nova senha local', secret: true },
       ...(fromBackup ? [{ key: 'recovery', label: 'Senha de recuperação do backup', secret: true }] : [
-        { key: 'accountName', label: 'Nome da conta principal' },
-        { key: 'moneyType', label: 'Tipo da conta principal', choices: [{ value: 'digital', label: 'Digital / bancária' }, { value: 'physical', label: 'Dinheiro físico' }] },
-        { key: 'opening', label: 'Saldo de abertura', hint: `Data-base: 01/${openingDate.slice(5, 7)}/${openingDate.slice(0, 4)}. Use o saldo real dessa data. Não importe novamente movimentos já refletidos nele.` },
       ]),
       { key: 'biometrics', label: 'Biometria do Android (digital se disponível)', value: 'yes', choices: [{ value: 'yes', label: 'Ativar' }, { value: 'no', label: 'Agora não' }] },
     ], submit: async (values) => {
@@ -77,17 +73,7 @@ export default function AppEntry() {
       const platform = await import('./src/platform/vault');
       let book: FinanceBook;
       if (fromBackup) { const candidate = await platform.readBackupFile(values.recovery); if (!candidate) return; book = candidate; }
-      else {
-        if (!values.accountName.trim()) throw new Error('Informe o nome da conta principal.');
-        if (values.moneyType !== 'digital' && values.moneyType !== 'physical') throw new Error('Escolha o tipo da conta principal.');
-        const text = values.opening.trim(); const sign = text.startsWith('-') ? -1 : 1;
-        const parsed = /^(?:0|0,0{1,2})$/.test(text) ? 0 : parseBrlToMinor(sign < 0 ? text.slice(1) : text);
-        if (parsed === null) throw new Error('Informe um saldo de abertura válido.');
-        book = emptyBook(openingMonth);
-        book.accounts = [
-          { id: 'primary-cash-account', name: values.accountName.trim(), currency: 'BRL', kind: 'cash', moneyType: values.moneyType as 'digital' | 'physical', openingOn: `${openingMonth}-01`, openingMinor: parsed * sign, eligible: true },
-        ];
-      }
+      else book = emptyBook(openingMonth);
       const active = await platform.createVault(values.username, values.password, book);
       let biometricsUnavailable = false;
       if (values.biometrics === 'yes') {

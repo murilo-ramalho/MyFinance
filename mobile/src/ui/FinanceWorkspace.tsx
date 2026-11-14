@@ -261,10 +261,9 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
         const request = id('account'); open({ title: 'Conta local', fields: [{ key: 'name', label: 'Nome da conta' },
           { key: 'kind', label: 'Tipo de conta', value: 'cash', choices: [{ value: 'cash', label: 'Caixa para pagamentos' }, { value: 'investment', label: 'Dinheiro em corretora' }] },
           { key: 'medium', label: 'Meio', value: 'digital', choices: [{ value: 'digital', label: 'Digital' }, { value: 'physical', label: 'Físico' }] },
-          { key: 'opening', label: `Saldo de abertura em 01/${book.openingMonth.slice(5)}/${book.openingMonth.slice(0, 4)}`, value: '0,00', hint: 'Aceita saldo negativo. Informe a abertura, não o saldo de hoje.' },
           { key: 'eligible', label: 'Usar no disponível para gastar', value: 'yes', choices: [{ value: 'yes', label: 'Sim' }, { value: 'no', label: 'Não' }] }],
           submit: (values) => execute({ kind: 'save-account', account: { id: request, name: values.name.trim(), currency: 'BRL', kind: values.kind as 'cash' | 'investment', moneyType: values.medium as 'digital' | 'physical',
-            openingOn: `${book.openingMonth}-01`, openingMinor: amount(values.opening, true, true), eligible: values.kind === 'cash' && values.eligible === 'yes' } }, request) });
+            openingOn: `${book.openingMonth}-01`, openingMinor: 0, eligible: values.kind === 'cash' && values.eligible === 'yes' } }, request) });
       }} />
       <Action label="Registrar transferência" onPress={() => {
         const request = id('transfer'); open({ title: 'Transferência entre suas contas', note: 'Apenas registra uma transferência já feita. Não é receita nem despesa.',
@@ -272,19 +271,20 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
           submit: (values) => execute({ kind: 'transfer', transfer: { id: request, fromAccountId: values.from, toAccountId: values.to, amountMinor: amount(values.amount), occurredOn: date(values.date)! } }, request) });
       }} />
       <Action label="Nova reserva" onPress={() => {
-        const request = id('reserve'); open({ title: 'Destinar dinheiro à reserva', note: 'A reserva continua dentro da conta e não gera pagamento.',
-          fields: [{ key: 'name', label: 'Nome da reserva' }, accountField(), { key: 'amount', label: 'Valor reservado' }],
-          submit: (values) => execute({ kind: 'save-reserve', reserve: { id: request, name: values.name.trim(), accountId: values.account, amountMinor: amount(values.amount, true) } }, request) });
+        const request = id('reserve'); open({ title: 'Destinar dinheiro à reserva', note: 'A reserva protege parte do caixa sem criar pagamento. Você pode guardar no caixa geral ou vinculá-la a uma conta.',
+          fields: [{ key: 'name', label: 'Nome da reserva' }, { key: 'account', label: 'Conta individual (opcional)', value: 'general', choices: [
+            { value: 'general', label: 'Caixa geral' }, ...accounts.map((account) => ({ value: account.id, label: account.name }))] }, { key: 'amount', label: 'Valor reservado' }],
+          submit: (values) => execute({ kind: 'save-reserve', reserve: { id: request, name: values.name.trim(), accountId: values.account === 'general' ? undefined : values.account, amountMinor: amount(values.amount, true) } }, request) });
       }} />
       {book.accounts.map((account) => <Card key={account.id} title={account.name}>
         <Text>Saldo registrado: {formatBrl(accountBalance(book, account.id, today))}</Text>
         <Text style={ws.note}>{account.kind === 'investment' ? 'Fora do caixa para gastar' : account.eligible ? 'Incluída no disponível' : 'Fora do disponível para gastar'}</Text>
         {reserveAvailability(book, account.id, today).insufficient ? <Text style={ws.note}>O saldo registrado não cobre as reservas destinadas a esta conta.</Text> : null}
         <Action label={`Editar conta ${account.name}`} onPress={() => { const request = id('edit-account'); open({ title: 'Editar conta', fields: [{ key: 'name', label: 'Nome da conta', value: account.name },
-          { key: 'opening', label: 'Saldo de abertura', value: inputMoney(account.openingMinor) }, { key: 'eligible', label: 'Usar no disponível', value: account.eligible ? 'yes' : 'no', choices: [{ value: 'yes', label: 'Sim' }, { value: 'no', label: 'Não' }] }],
-          submit: (values) => execute({ kind: 'save-account', account: { ...account, name: values.name.trim(), openingMinor: amount(values.opening, true, true), eligible: account.kind === 'cash' && values.eligible === 'yes' } }, request) }); }} />
+          { key: 'eligible', label: 'Usar no disponível', value: account.eligible ? 'yes' : 'no', choices: [{ value: 'yes', label: 'Sim' }, { value: 'no', label: 'Não' }] }],
+          submit: (values) => execute({ kind: 'save-account', account: { ...account, name: values.name.trim(), eligible: account.kind === 'cash' && values.eligible === 'yes' } }, request) }); }} />
       </Card>)}
-      {book.reserves.map((reserve) => <Card key={reserve.id} title={reserve.name}><Text>{formatBrl(reserve.amountMinor)} protegidos na conta</Text>
+      {book.reserves.map((reserve) => <Card key={reserve.id} title={reserve.name}><Text>{formatBrl(reserve.amountMinor)} protegidos {reserve.accountId ? `na conta ${book.accounts.find((account) => account.id === reserve.accountId)?.name ?? ''}` : 'no caixa geral'}</Text>
         <Action label={`Ajustar reserva ${reserve.name}`} onPress={() => { const request = id('edit-reserve'); open({ title: 'Ajustar reserva', fields: [{ key: 'amount', label: 'Novo valor reservado', value: inputMoney(reserve.amountMinor), hint: 'Use zero para liberar toda a reserva.' }], submit: (values) => execute({ kind: 'save-reserve', reserve: { ...reserve, amountMinor: amount(values.amount, true) } }, request) }); }} />
       </Card>)}
       <Text style={ws.note}>Total protegido: {formatBrl(protectedMinor(book))}</Text>

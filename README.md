@@ -1,6 +1,6 @@
 # myFinance — Gestão financeira pessoal local (v2.0)
 
-> **Documentação:** revisada em 04/11/2026. **Estado:** implementação local para validação, com demonstração em memória e modo nativo SQLCipher, autenticação e backup cifrado. Usar dados fictícios até concluir a POC em aparelho e a revisão humana de segurança, migrações e pagamentos.
+> **Documentação:** revisada em 14/11/2026. **Estado:** implementação local para validação, com demonstração em memória e modo nativo SQLCipher, autenticação e backup cifrado. Usar dados fictícios até concluir revisão humana de segurança, migrações e pagamentos e as verificações pendentes em telefone físico.
 
 **Objetivo:** saber quanto pode realmente gastar, isolando reservas e investimentos, mantendo previsão de custos/receitas, saldos diários e mensais, patrimônio e custos/rendimentos por projeto. Aplicativo mobile **offline-first**, **sem backend/API**, monólito modular em camadas sem rigidez excessiva, SQLite com SQLCipher e backup criptografado portátil.
 
@@ -13,7 +13,8 @@
 5. **Ações:** pagamento parcial/antecipado/atrasado, estorno/reembolso total ou parcial, reembolso a receber, adiar, dispensar obrigação e cancelar previsão. Fato original pago não desaparece.
 6. **Séries de recorrência:** calendário limitado (ex.: dia 2 até jan/2027), quantidade, indefinido, intervalo desde execução/condição, ocorrência excepcional e alterações «esta», «esta e próximas», «todas pendentes» ou «regra inteira»; preservar pagamentos anteriores.
 7. **Projetos e renda:** receita esporádica, impressão 3D, custo produtivo informado manualmente sem novo pagamento, quantidades de estoque, ferramentas, investimentos, rentabilidade e relatórios curtos. A planilha é amostra de regras, não layout obrigatório.
-8. **Segurança:** nome/senha local ou biometria ligada à chave criptográfica; SQLCipher verificado em build nativo; backup portátil cifrado; segurança de agentes auditada.
+8. **Livro sem abertura presumida:** criar o perfil local não pede conta financeira nem saldo de abertura. O saldo nasce dos eventos registrados; contas individuais podem ser acrescentadas depois para separar localizações.
+9. **Segurança:** nome/senha local ou biometria ligada à chave criptográfica; SQLCipher verificado em build nativo; backup portátil cifrado; segurança de agentes auditada.
 
 ## Documentos
 

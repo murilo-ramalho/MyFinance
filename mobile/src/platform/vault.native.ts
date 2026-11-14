@@ -4,13 +4,15 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
 import { File, Paths } from 'expo-file-system';
 import { FinanceStore } from '../application/financeStore';
-import { emptyBook, type FinanceBook } from '../domain/book';
+import type { FinanceBook } from '../domain/book';
+import { validateBook } from '../domain/bookCommands';
 import { monthAtOffset, monthOf } from '../domain/movements';
 import { deviceToday } from './deviceDate';
 import { assertBookAmounts, bookTimeZone } from '../domain/bookSelectors';
 import { openCipherRepository } from '../persistence/bookRepository';
 import { decryptBook, decryptEnvelope, encryptBook, encryptEnvelope, fromHex, MAX_ENVELOPE_CHARACTERS, toHex } from '../security/envelope';
 import { nativeCrypto } from './nativeCrypto';
+import { loadOrRecoverInitialBook, stageInitialBook, type PendingBookStorage } from './pendingBook';
 import type { VaultSession } from './vaultTypes';
 
 const PROFILE = 'myfinance.profile.v1';
@@ -25,8 +27,30 @@ function parseMaterial(payload: string): Material {
   return material;
 }
 
-function openSession(material: Material): VaultSession {
-  const key = fromHex(material.key);
+function pendingInitialBookStorage(): PendingBookStorage {
+  const file = new File(Paths.document, 'myfinance-initial-book.pending.mfb');
+  return {
+    get exists() { return file.exists; },
+    read: () => file.text(),
+    write: (contents) => file.write(contents),
+    delete: () => { if (file.exists) file.delete(); },
+  };
+}
+
+function verifyCipherBeforeProfileWrite(key: Uint8Array): void {
+  const name = `myfinance-capability-${toHex(nativeCrypto.randomBytes(8))}.db`;
+  let repository: ReturnType<typeof openCipherRepository> | null = null;
+  try {
+    repository = openCipherRepository(() => SQLite.openDatabaseSync(name, { useNewConnection: true }), key);
+  } finally {
+    try { repository?.close(); }
+    finally { try { SQLite.deleteDatabaseSync(name); } catch { /* The probe contains no financial data. */ } }
+  }
+}
+
+async function openSession(material: Material): Promise<VaultSession> {
+  const keyHex = material.key;
+  const key = fromHex(keyHex);
   const username = material.username;
   const openingMonth = material.openingMonth;
   material.key = '';
@@ -37,15 +61,12 @@ function openSession(material: Material): VaultSession {
   const assertLive = () => { if (!live) throw new Error('A sessão foi bloqueada.'); };
   let book: FinanceBook;
   try {
-    const loaded = repository.load();
-    book = loaded ?? emptyBook(openingMonth);
+    book = await loadOrRecoverInitialBook(repository, pendingInitialBookStorage(), keyHex, nativeCrypto);
+    if (book.openingMonth !== openingMonth) throw new Error('O mês de abertura do perfil não corresponde ao livro salvo.');
     if (book.openingMonth > monthOf(deviceToday(bookTimeZone(book)))) throw new Error('A abertura desse livro está no futuro. Confira a data do aparelho.');
-    // Interrupted first-time creation can leave a wrapped key and no committed book.
-    // Resume with an explicitly empty book, never inventing the failed opening balances.
-    if (!loaded) repository.save(book, null);
     assertBookAmounts(book, deviceToday(bookTimeZone(book)));
   } catch (error) { repository.close(); key.fill(0); throw error; }
-  const store = new FinanceStore(book, (next, revision) => { assertLive(); repository.save(next, revision); });
+  const store = new FinanceStore(book, (next, revision, previous) => { assertLive(); repository.commit(next, previous, revision); });
   return {
     username, store,
     lock: () => { if (live) { live = false; try { repository.close(); } finally { key.fill(0); } } },
@@ -96,15 +117,21 @@ export async function createVault(username: string, password: string, book: Fina
   if (!username.trim()) throw new Error('Informe seu nome.');
   if (await hasVault()) throw new Error('Já existe um perfil local. Desbloqueie ou restaure um backup.');
   if (book.openingMonth > monthOf(deviceToday(bookTimeZone(book)))) throw new Error('A abertura do livro não pode estar no futuro.');
+  validateBook(book);
+  assertBookAmounts(book, deviceToday(bookTimeZone(book)));
   const key = nativeCrypto.randomBytes(32);
   const material = { key: toHex(key), username: username.trim(), openingMonth: book.openingMonth };
+  const pending = pendingInitialBookStorage();
   let repository: ReturnType<typeof openCipherRepository> | null = null;
   try {
-    // Capability check happens before any credentials or financial records are saved.
-    repository = openCipherRepository(() => SQLite.openDatabaseSync('myfinance-local-v1.db', { useNewConnection: true }), key);
+    // Probe a temporary database first; a crash before profile persistence must not orphan the real database.
+    verifyCipherBeforeProfileWrite(key);
+    await stageInitialBook(book, material.key, pending, nativeCrypto);
     const wrapped = await encryptEnvelope(JSON.stringify(material), 'device-key', password, nativeCrypto);
-    await SecureStore.setItemAsync(PROFILE, wrapped, STORE_OPTIONS);
     await SecureStore.deleteItemAsync(BIOMETRIC, STORE_OPTIONS);
+    await SecureStore.setItemAsync(PROFILE, wrapped, STORE_OPTIONS);
+    // The encrypted pending copy survives a crash/failure until the book transaction commits.
+    repository = openCipherRepository(() => SQLite.openDatabaseSync('myfinance-local-v1.db', { useNewConnection: true }), key);
     repository.save(book, null);
   } finally { repository?.close(); key.fill(0); }
   return openSession(material);

@@ -1,5 +1,5 @@
 module.exports = {
-  preset: 'jest-expo',
+  preset: './node_modules/jest-expo/jest-preset.js',
   testMatch: ['<rootDir>/tests/ui/**/*.test.tsx'],
   clearMocks: true,
   // First-render Babel work for React Native's lazy modules can exceed five seconds on a cold cache.

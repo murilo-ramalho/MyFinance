@@ -87,7 +87,7 @@ function movementPaymentLabel(movement: Movement, cards: readonly CreditCard[]):
   if (movement.cardId !== null) {
     return `Crédito · ${movementLabel(movement.cardId, cards) ?? 'Cartão'}`;
   }
-  if (movement.direction === 'expense' && movement.moneyType === 'digital') return 'Débito';
+  if (movement.accountId && movement.direction === 'expense' && movement.moneyType === 'digital') return 'Débito';
   return moneyTypeLabel(movement.moneyType);
 }
 
@@ -574,10 +574,14 @@ export default function App({ store, onSettings }: {
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
         >
-          {screen === 'home' && !book.accounts.some((account) => account.kind === 'cash') ? (
-            <View style={styles.emptyCard}><Text style={styles.emptyTitle}>Seu livro está vazio</Text><Text style={styles.emptyText}>Cadastre uma conta e informe o saldo de abertura para começar. Nenhum saldo bancário foi presumido.</Text><Pressable accessibilityRole="button" onPress={() => setScreen('workspace')} style={styles.primaryButton}><Text style={styles.primaryButtonText}>Organizar contas</Text></Pressable></View>
-          ) : screen === 'home' ? (
+          {screen === 'home' ? (
             <>
+              {book.movements.length === 0 && book.accounts.length === 0 ? (
+                <View style={styles.emptyCard}>
+                  <Text style={styles.emptyTitle}>Seu histórico está vazio</Text>
+                  <Text style={styles.emptyText}>Saldo atual: {formatBrl(0)}. Registre entradas e saídas para formar seu histórico; depois você pode separar valores em reservas sem cadastrar uma conta nem informar saldo de abertura.</Text>
+                </View>
+              ) : null}
               <Text style={styles.pageTitle}>Resumo</Text>
               <MonthCard summary={currentSummary} isCurrent />
               <MonthCard summary={followingSummary} isCurrent={false} />
@@ -1030,7 +1034,7 @@ function MovementForm({
       setNature(movement.nature);
       setCardId(movement.cardId);
       setProjectId(movement.projectId);
-      setAccountId(movement.accountId ?? accounts.find((account) => account.kind === 'cash' && account.moneyType === movement.moneyType)?.id);
+      setAccountId(movement.accountId);
       setCategoryId(movement.categoryId ?? null);
       setOccurredTime(movement.occurredTime ?? ''); setSettledTime(movement.settledTime ?? '');
       setDetailsExpanded(true);
@@ -1087,8 +1091,8 @@ function MovementForm({
       nature,
       cardId,
       projectId,
-      accountId: accountId && accounts.find((account) => account.id === accountId)?.moneyType === moneyType
-        ? accountId : accounts.find((account) => account.kind === 'cash' && account.moneyType === moneyType)?.id,
+      accountId: accountId && accounts.find((account) => account.id === accountId && account.kind === 'cash' && account.moneyType === moneyType)
+        ? accountId : undefined,
       categoryId,
       occurredTime: occurredTime.trim() || null,
       settledTime: settledTime.trim() || null,
@@ -1110,7 +1114,7 @@ function MovementForm({
   const selectedCategory = categories.find((category) => category.id === categoryId);
   const detailsSummary = [
     moneyType === 'digital' ? 'Digital' : 'Físico',
-    `Conta: ${selectedAccount?.name ?? 'não selecionada'}`,
+    selectedAccount ? `Conta: ${selectedAccount.name}` : null,
     selectedCard ? `Crédito · ${selectedCard.name}` : direction === 'expense' ? moneyType === 'digital' ? 'Débito' : 'Em espécie' : null,
     selectedProject ? `Projeto: ${selectedProject.name}` : null,
     selectedCategory ? `Categoria: ${selectedCategory.name}` : null,
@@ -1253,11 +1257,14 @@ function MovementForm({
                     <Text style={styles.formFootnote}>Investimentos são patrimônio e não entram como caixa neste formulário.</Text>
                   </Field>
 
-                  <Field label="Conta">
-                    <View style={styles.formChipRow}>{accounts.filter((account) => account.kind === 'cash' && account.moneyType === moneyType).map((account) => (
-                      <FilterChip key={account.id} label={account.name} selected={accountId === account.id} testID={`movement-account-${account.id}`} onPress={() => setAccountId(account.id)} />
-                    ))}</View>
-                  </Field>
+                  {accounts.some((account) => account.kind === 'cash' && account.moneyType === moneyType) ? <Field label="Conta individual (opcional)">
+                    <View style={styles.formChipRow}>
+                      <FilterChip label="Sem conta individual" selected={!accountId} testID="movement-account-none" onPress={() => setAccountId(undefined)} />
+                      {accounts.filter((account) => account.kind === 'cash' && account.moneyType === moneyType).map((account) => (
+                        <FilterChip key={account.id} label={account.name} selected={accountId === account.id} testID={`movement-account-${account.id}`} onPress={() => setAccountId(account.id)} />
+                      ))}
+                    </View>
+                  </Field> : null}
 
                   {direction === 'expense' ? <Field label="Forma de pagamento">
                     <View style={styles.formChipRow}>

@@ -27,14 +27,11 @@ describe('protected-session host', () => {
   async function enterNewProfile(biometrics: 'yes' | 'no' = 'yes') {
     await waitFor(() => expect(screen.getByLabelText('Criar perfil local')).toBeTruthy());
     await press('Criar perfil local');
-    expect(screen.getByLabelText('Nome da conta principal').props.value).toBe('');
-    expect(screen.getByLabelText('Saldo de abertura').props.value).toBe('');
+    expect(screen.queryByLabelText('Nome da conta principal')).toBeNull();
+    expect(screen.queryByLabelText('Saldo de abertura')).toBeNull();
     await enter('Seu nome', 'Ana');
     await enter('Nova senha local', 'Senha forte 123!');
     await enter('Confirmar nova senha local', 'Senha forte 123!');
-    await enter('Nome da conta principal', 'Conta corrente');
-    await press('Tipo da conta principal: Digital / bancária');
-    await enter('Saldo de abertura', '2450,00');
     if (biometrics === 'no') await press('Biometria do Android (digital se disponível): Agora não');
     await fireEvent.press(screen.getByTestId('record-editor-save'));
   }
@@ -57,7 +54,7 @@ describe('protected-session host', () => {
     expect(mockHasVault).toHaveBeenCalled();
   });
 
-  test('new profiles save the user account and offer Android biometric unlock', async () => {
+  test('new profiles create an empty ledger without financial accounts or opening balance', async () => {
     mockHasVault.mockResolvedValue(false);
     const localStore = new FinanceStore(emptyBook('2026-10'));
     const enableBiometrics = jest.fn().mockResolvedValue(undefined);
@@ -68,10 +65,7 @@ describe('protected-session host', () => {
     const created = mockCreateVault.mock.calls[0][2];
     expect(created.movements).toHaveLength(0);
     expect(created.categories).toHaveLength(0);
-    expect(created.accounts).toEqual([{
-      id: 'primary-cash-account', name: 'Conta corrente', currency: 'BRL', kind: 'cash', moneyType: 'digital',
-      openingOn: '2026-10-01', openingMinor: 245000, eligible: true,
-    }]);
+    expect(created.accounts).toEqual([]);
     expect(enableBiometrics).toHaveBeenCalledTimes(1);
   });
 
@@ -85,7 +79,8 @@ describe('protected-session host', () => {
 
     expect(enableBiometrics).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('alert').props.children).toContain('a senha local continua funcionando');
-    expect(screen.getByText('Seu livro está vazio')).toBeTruthy();
+    expect(screen.getByText('Seu histórico está vazio')).toBeTruthy();
+    expect(screen.getByText('Saldo atual: R$ 0,00. Registre entradas e saídas para formar seu histórico; depois você pode separar valores em reservas sem cadastrar uma conta nem informar saldo de abertura.')).toBeTruthy();
   });
 
   test('the user can skip biometric setup and keep password access', async () => {
@@ -96,7 +91,8 @@ describe('protected-session host', () => {
     await enterNewProfile('no');
 
     expect(enableBiometrics).not.toHaveBeenCalled();
-    expect(screen.getByText('Seu livro está vazio')).toBeTruthy();
+    expect(screen.getByText('Seu histórico está vazio')).toBeTruthy();
+    expect(screen.getByText('Saldo atual: R$ 0,00. Registre entradas e saídas para formar seu histórico; depois você pode separar valores em reservas sem cadastrar uma conta nem informar saldo de abertura.')).toBeTruthy();
   });
 
   test('protected content appears after provider authorization and is unmounted when backgrounded', async () => {
