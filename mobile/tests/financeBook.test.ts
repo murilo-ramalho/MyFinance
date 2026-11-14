@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { emptyBook, type CommandContext, type FinanceBook, type FinanceCommand, type OperationInput } from '../src/domain/book.ts';
+import { categoriesWithDefaults, emptyBook, type CommandContext, type FinanceBook, type FinanceCommand, type OperationInput } from '../src/domain/book.ts';
 import { applyFinanceCommand, validateBook } from '../src/domain/bookCommands.ts';
 import { accountBalance, acquisitionSimulationPreview, assetPosition, bookMovements, budgetSummary, dailyCashForecast, eligibleMovements, financialPosition, forecastHorizon, historicalMonthSummary, invoiceSummary, monthEnd, productionSummary, protectedMinor, remainingMinor, simulateAcquisition, stockPosition, toolCostPerUse } from '../src/domain/bookSelectors.ts';
 import { allocateMinor, formatQuantity, parseQuantity, roundRatio } from '../src/domain/exact.ts';
 import { expandRecurrence, type RecurrenceRule } from '../src/domain/recurrences.ts';
-import { summarizeMonth } from '../src/domain/movements.ts';
+import { currentCashByType, summarizeMonth } from '../src/domain/movements.ts';
 
 function initial(): FinanceBook {
   const book = emptyBook('2026-10');
@@ -18,6 +18,50 @@ function initial(): FinanceBook {
   book.cards = [{ id: 'card', name: 'Cartão' }];
   return book;
 }
+
+test('default category types add the requested classifications without replacing user category IDs', () => {
+  const categories = categoriesWithDefaults([
+    { id: 'legacy-unexpected', name: 'Imprevisto' },
+    { id: 'my-custom-category', name: 'Cuidados pessoais', type: 'custom' },
+  ]);
+  assert.equal(categories.length, 6);
+  assert.equal(categories.find((entry) => entry.id === 'legacy-unexpected')?.type, 'unexpected');
+  assert.equal(categories.find((entry) => entry.id === 'my-custom-category')?.name, 'Cuidados pessoais');
+  assert.deepEqual(categories.filter((entry) => entry.type !== 'custom').map((entry) => entry.type),
+    ['unexpected', 'project', 'leisure', 'recurring', 'extra']);
+});
+
+test('profile display name is validated, persisted as an audited preference, and can be reset', () => {
+  let book = initial();
+  book = apply(book, { kind: 'set-profile-name', name: '  Ana Souza  ' }, 'profile-name');
+  assert.equal(book.preferences.find((entry) => entry.id === 'profile-name')?.value, 'Ana Souza');
+  assert.equal(book.audit.at(-1)?.changes[0]?.table, 'preferences');
+  assert.throws(() => apply(book, { kind: 'set-profile-name', name: 'x'.repeat(51) }, 'invalid-profile-name'), /50/);
+  assert.throws(() => apply(book, { kind: 'set-profile-name', name: 'Ana\nSouza' }, 'invalid-profile-control'), /50/);
+  book = apply(book, { kind: 'set-profile-name', name: '' }, 'reset-profile-name');
+  assert.equal(book.preferences.find((entry) => entry.id === 'profile-name')?.value, '');
+});
+
+test('Pix and physical cash keep distinct labels while both contribute once to total cash', () => {
+  let book = initial();
+  book.categories = categoriesWithDefaults(book.categories);
+  const projectCategory = book.categories.find((entry) => entry.type === 'project')!;
+  book = apply(book, { kind: 'save-movement', movement: {
+    id: 'pix-expense', title: 'Compra Pix', currency: 'BRL', direction: 'expense', moneyType: 'digital', paymentMethod: 'pix',
+    amountMinor: 1000, nature: 'realized', cardId: null, projectId: null, accountId: 'bank', categoryId: projectCategory.id,
+    occurredOn: '2026-10-20', expectedOn: '2026-10-20', settledOn: '2026-10-20', plannedSettlementOn: null,
+  } }, 'pix-expense');
+  book = apply(book, { kind: 'save-movement', movement: {
+    id: 'cash-income', title: 'Dinheiro recebido', currency: 'BRL', direction: 'income', moneyType: 'physical', paymentMethod: 'physical-cash',
+    amountMinor: 2500, nature: 'realized', cardId: null, projectId: null, accountId: 'wallet', categoryId: null,
+    occurredOn: '2026-10-21', expectedOn: '2026-10-21', settledOn: '2026-10-21', plannedSettlementOn: null,
+  } }, 'cash-income');
+
+  const movements = bookMovements(book, '2026-10-31');
+  assert.deepEqual(currentCashByType(movements, '2026-10', '2026-10-25', { digital: 500000, physical: 0 }),
+    { digital: 499000, physical: 2500 });
+  assert.equal(financialPosition(book, '2026-10-25').cashMinor, 501500);
+});
 const context = (id: string): CommandContext => ({ requestId: id, recordedAt: '2026-12-20T15:00:00.000Z', today: '2026-12-20' });
 function apply(book: FinanceBook, command: FinanceCommand, id = `r-${book.audit.length}`): FinanceBook {
   return applyFinanceCommand(book, command, context(id));

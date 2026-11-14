@@ -6,6 +6,7 @@ export type YearMonth = `${number}-${number}`;
 export type MovementDirection = 'income' | 'expense';
 export type MovementNature = 'realized' | 'commitment' | 'forecast';
 export type MovementMoneyType = 'digital' | 'physical';
+export type MovementPaymentMethod = 'debit' | 'pix' | 'transfer' | 'physical-cash' | 'credit-card' | 'digital-other';
 export type SafeSpendScenario = 'conservative' | 'expected';
 
 export interface Movement {
@@ -15,6 +16,8 @@ export interface Movement {
   direction: MovementDirection;
   /** Medium that supplies the cash flow; investment assets use a separate model. */
   moneyType: MovementMoneyType;
+  /** Payment/receipt label. Optional only for older encrypted books and CSV files. */
+  paymentMethod?: MovementPaymentMethod;
   amountMinor: number;
   nature: MovementNature;
   /** Demo card/project labels; these do not create extra cash flows. */
@@ -135,6 +138,32 @@ export function displayTimeOf(movement: Movement): string | null {
 
 export function cashDateOf(movement: Movement): CivilDate | null {
   return movement.settledOn ?? movement.plannedSettlementOn;
+}
+
+export function paymentMethodForMovement(movement: Pick<Movement, 'direction' | 'moneyType' | 'cardId' | 'paymentMethod'>): MovementPaymentMethod {
+  if (movement.paymentMethod) return movement.paymentMethod;
+  if (movement.cardId) return 'credit-card';
+  if (movement.moneyType === 'physical') return 'physical-cash';
+  return movement.direction === 'expense' ? 'debit' : 'digital-other';
+}
+
+export function moneyTypeForPaymentMethod(method: MovementPaymentMethod): MovementMoneyType {
+  return method === 'physical-cash' ? 'physical' : 'digital';
+}
+
+export function paymentMethodLabel(method: MovementPaymentMethod): string {
+  switch (method) {
+    case 'debit': return 'Débito';
+    case 'pix': return 'Pix';
+    case 'transfer': return 'Transferência';
+    case 'physical-cash': return 'Dinheiro físico';
+    case 'credit-card': return 'Crédito';
+    case 'digital-other': return 'Outro digital';
+  }
+}
+
+export function isMovementPaymentMethod(value: unknown): value is MovementPaymentMethod {
+  return ['debit', 'pix', 'transfer', 'physical-cash', 'credit-card', 'digital-other'].includes(value as string);
 }
 
 export function validateCivilDate(date: CivilDate, label: string): void {
@@ -319,6 +348,13 @@ export function validateMovement(movement: Movement): void {
     || movement.nature === 'realized'
   )) {
     throw new TypeError('A credit card movement must be an unsettled digital expense.');
+  }
+  if (movement.paymentMethod !== undefined) {
+    if (!isMovementPaymentMethod(movement.paymentMethod)) throw new TypeError('Unknown payment method.');
+    if ((movement.paymentMethod === 'physical-cash') !== (movement.moneyType === 'physical')) throw new TypeError('The payment method must match the cash type.');
+    if ((movement.paymentMethod === 'credit-card') !== (movement.cardId !== null)) throw new TypeError('A credit card payment needs exactly one registered card.');
+    if ((movement.paymentMethod === 'debit' || movement.paymentMethod === 'credit-card') && movement.direction !== 'expense') throw new TypeError('This payment method is only valid for expenses.');
+    if (movement.paymentMethod === 'digital-other' && movement.direction !== 'income') throw new TypeError('Other digital receipt is only valid for income.');
   }
   for (const labelId of [movement.cardId, movement.projectId]) {
     if (labelId !== null && (typeof labelId !== 'string' || !labelId.trim())) throw new TypeError('Movement labels cannot be empty.');

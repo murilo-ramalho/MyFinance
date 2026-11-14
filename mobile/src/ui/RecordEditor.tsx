@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { palette } from './theme';
 
 export interface EditorField {
   key: string;
@@ -37,7 +38,13 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
     <Modal visible transparent animationType="slide" onRequestClose={onClose} testID="record-editor">
       <View style={editorStyles.backdrop}>
         <View style={editorStyles.sheet}>
-          <Text style={editorStyles.title}>{definition.title}</Text>
+          <View style={editorStyles.header}>
+            <Text style={editorStyles.title}>{definition.title}</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="Fechar formulário sem salvar"
+              testID="record-editor-dismiss" disabled={busy} onPress={onClose} style={editorStyles.dismiss}>
+              <Text style={editorStyles.dismissText}>×</Text>
+            </Pressable>
+          </View>
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={editorStyles.content}>
             {definition.note ? <Text style={editorStyles.hint}>{definition.note}</Text> : null}
             {definition.fields.map((field) => (
@@ -74,15 +81,18 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
 }
 
 const editorStyles = StyleSheet.create({
-  backdrop: { flex: 1, backgroundColor: 'rgba(17, 27, 49, 0.58)', justifyContent: 'flex-end' },
-  sheet: { backgroundColor: '#F3F5F9', borderTopLeftRadius: 24, borderTopRightRadius: 24, maxHeight: '94%', padding: 20 },
-  title: { color: '#1B2335', fontWeight: '900', fontSize: 23, marginBottom: 16, letterSpacing: -0.4 },
-  content: { paddingBottom: 30, gap: 16 }, field: { gap: 8 }, label: { color: '#1B2335', fontWeight: '800' },
-  input: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DDE2EC', padding: 12, borderRadius: 11, color: '#1B2335' },
-  readOnly: { backgroundColor: '#E9ECF3' }, choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  choice: { paddingHorizontal: 12, paddingVertical: 10, backgroundColor: '#FFFFFF', borderRadius: 11, borderWidth: 1, borderColor: '#DDE2EC' },
-  choiceText: { color: '#657087', fontWeight: '700' }, selected: { backgroundColor: '#F2D65C', borderColor: '#3D59E8' }, selectedChoiceText: { color: '#1B2335', fontWeight: '900' },
-  hint: { color: '#657087', fontSize: 12, lineHeight: 18 },
-  save: { backgroundColor: '#3D59E8', borderRadius: 12, padding: 15, alignItems: 'center' }, saveText: { color: 'white', fontWeight: '800' },
-  close: { padding: 12, alignItems: 'center' }, closeText: { color: '#657087', fontWeight: '700' }, error: { color: '#B53B4B', lineHeight: 20 },
+  backdrop: { flex: 1, backgroundColor: palette.overlay, justifyContent: 'flex-end' },
+  sheet: { backgroundColor: palette.canvas, borderTopLeftRadius: 24, borderTopRightRadius: 24, maxHeight: '94%', padding: 20 },
+  header: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, marginBottom: 16 },
+  title: { color: palette.ink, fontWeight: '900', fontSize: 23, flex: 1, letterSpacing: -0.4 },
+  dismiss: { width: 38, height: 38, borderRadius: 19, backgroundColor: palette.surface, alignItems: 'center', justifyContent: 'center' },
+  dismissText: { color: palette.muted, fontSize: 25, lineHeight: 28, fontWeight: '600' },
+  content: { paddingBottom: 30, gap: 16 }, field: { gap: 8 }, label: { color: palette.ink, fontWeight: '800' },
+  input: { backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, padding: 12, borderRadius: 11, color: palette.ink },
+  readOnly: { backgroundColor: palette.quiet }, choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  choice: { paddingHorizontal: 12, paddingVertical: 10, backgroundColor: palette.surface, borderRadius: 11, borderWidth: 1, borderColor: palette.line },
+  choiceText: { color: palette.muted, fontWeight: '700' }, selected: { backgroundColor: palette.highlight, borderColor: palette.primary }, selectedChoiceText: { color: palette.ink, fontWeight: '900' },
+  hint: { color: palette.muted, fontSize: 12, lineHeight: 18 },
+  save: { backgroundColor: palette.primary, borderRadius: 12, padding: 15, alignItems: 'center' }, saveText: { color: 'white', fontWeight: '800' },
+  close: { padding: 12, alignItems: 'center' }, closeText: { color: palette.muted, fontWeight: '700' }, error: { color: palette.danger, lineHeight: 20 },
 });

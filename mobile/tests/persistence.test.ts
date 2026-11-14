@@ -97,7 +97,7 @@ test('real SQLite schema initializes idempotently and round-trips all demo data 
     repository.save(book, null);
     assert.deepEqual(repository.load(), book);
     assert.equal(database.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1);
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 1);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
     assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { repository.close(); }
 });
@@ -241,6 +241,42 @@ test('an interrupted schema migration rolls back tables and version and can be r
     assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 0);
     assert.equal(database.prepare('SELECT count(*) AS total FROM sqlite_master').get()!.total, 0);
     new BookRepository(port).initialize();
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 1);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
   } finally { database.close(); }
+});
+
+test('category defaults migrate additively, preserve linked movements, and roll back before retry', () => {
+  const database = new DatabaseSync(':memory:');
+  const port = adapter(database);
+  const repository = new BookRepository(port);
+  try {
+    repository.initialize();
+    const book = createDemoBook('2026-10', '2026-10-25');
+    book.categories.push({ id: 'old-unexpected-category', name: 'Imprevisto' });
+    book.movements[0] = { ...book.movements[0]!, categoryId: 'old-unexpected-category' };
+    repository.save(book, null);
+    database.prepare('DELETE FROM categories WHERE id LIKE ?').run('system-category-%');
+    database.exec('PRAGMA user_version = 1');
+    const prior = repository.load()!;
+    const priorRows = database.prepare('SELECT id, payload FROM categories ORDER BY rowid').all();
+
+    let inserted = 0;
+    const failing = new BookRepository({ ...port, runSync: (sql, ...parameters) => {
+      if (sql.startsWith('INSERT INTO categories') && ++inserted === 2) throw new Error('synthetic v2 migration failure');
+      return port.runSync(sql, ...parameters);
+    } });
+    assert.throws(() => failing.initialize(), /synthetic v2 migration failure/);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 1);
+    assert.deepEqual(database.prepare('SELECT id, payload FROM categories ORDER BY rowid').all(), priorRows);
+
+    repository.initialize();
+    const migrated = repository.load()!;
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
+    assert.deepEqual(migrated.movements, prior.movements);
+    assert.deepEqual(migrated.audit, prior.audit);
+    assert.deepEqual(migrated.requests, prior.requests);
+    assert.equal(migrated.categories.find((entry) => entry.id === 'old-unexpected-category')?.type, 'unexpected');
+    assert.deepEqual(migrated.categories.filter((entry) => entry.id.startsWith('system-category-')).map((entry) => entry.type),
+      ['project', 'leisure', 'recurring', 'extra']);
+  } finally { repository.close(); }
 });

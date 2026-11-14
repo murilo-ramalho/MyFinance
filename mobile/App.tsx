@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { SymbolView } from 'expo-symbols';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -28,8 +29,11 @@ import {
   summarizeMonth,
   type Movement,
   type MovementDirection,
-  type MovementMoneyType,
+  type MovementPaymentMethod,
   type MovementNature,
+  moneyTypeForPaymentMethod,
+  paymentMethodForMovement,
+  paymentMethodLabel,
   type ProjectFlowSummary,
   type SafeSpendEstimate,
   type SafeSpendScenario,
@@ -39,25 +43,37 @@ import { deviceToday } from './src/platform/deviceDate';
 import { openingCashForMonth, projectCashMonths } from './src/domain/projections';
 import { FinanceStore } from './src/application/financeStore';
 import { bookMovements, bookOpeningCash, eligibleMovements, monthEnd, protectedMinor, financialPosition, eligibleOpeningBalance, forecastHorizon, bookTimeZone, historicalMonthSummary } from './src/domain/bookSelectors';
-import type { Account, BookProject, Category, CommandContext, CreditCard, FinanceBook, FinanceCommand } from './src/domain/book';
+import { CATEGORY_TYPE_LABELS, type Account, type BookProject, type Category, type CommandContext, type CreditCard, type FinanceBook, type FinanceCommand } from './src/domain/book';
 import { FinanceWorkspace } from './src/ui/FinanceWorkspace';
+import { RecordEditor, type EditorDefinition } from './src/ui/RecordEditor';
+import { palette } from './src/ui/theme';
 
-type Screen = 'home' | 'movements' | 'views' | 'workspace';
+type Screen = 'home' | 'movements' | 'views' | 'workspace' | 'profile';
 type PortfolioView = 'cards' | 'projects' | 'money';
 type NatureFilter = 'all' | MovementNature;
 type DirectionFilter = 'all' | MovementDirection;
 type SortOrder = 'newest' | 'oldest';
+type AppSymbolName = 'home' | 'movements' | 'views' | 'organize' | 'profile' | 'add';
+
+const APP_SYMBOLS = {
+  home: { ios: 'house.fill', android: 'home', web: 'home' },
+  movements: { ios: 'list.bullet.rectangle', android: 'receipt_long', web: 'receipt_long' },
+  views: { ios: 'chart.bar.xaxis', android: 'insights', web: 'insights' },
+  organize: { ios: 'square.grid.2x2', android: 'grid_view', web: 'grid_view' },
+  profile: { ios: 'person.crop.circle', android: 'account_circle', web: 'account_circle' },
+  add: { ios: 'plus', android: 'add', web: 'add' },
+} as const;
 
 const COLORS = {
-  background: '#F3F5F9',
-  card: '#FFFFFF',
-  ink: '#1B2335',
-  muted: '#657087',
-  line: '#DDE2EC',
-  green: '#3D59E8',
-  greenSoft: '#EBEEFF',
-  lime: '#F2D65C',
-  red: '#B53B4B',
+  background: palette.canvas,
+  card: palette.surface,
+  ink: palette.ink,
+  muted: palette.muted,
+  line: palette.line,
+  green: palette.primary,
+  greenSoft: palette.primarySoft,
+  lime: palette.highlight,
+  red: palette.danger,
 };
 
 function monthLabel(month: YearMonth): string {
@@ -79,16 +95,12 @@ function movementLabel(id: string | null, options: readonly { id: string; name: 
   return id === null ? null : options.find((option) => option.id === id)?.name ?? 'Etiqueta indisponível';
 }
 
-function moneyTypeLabel(moneyType: MovementMoneyType): string {
-  return moneyType === 'digital' ? 'Digital' : 'Físico';
-}
-
 function movementPaymentLabel(movement: Movement, cards: readonly CreditCard[]): string {
-  if (movement.cardId !== null) {
+  const method = paymentMethodForMovement(movement);
+  if (method === 'credit-card' && movement.cardId !== null) {
     return `Crédito · ${movementLabel(movement.cardId, cards) ?? 'Cartão'}`;
   }
-  if (movement.accountId && movement.direction === 'expense' && movement.moneyType === 'digital') return 'Débito';
-  return moneyTypeLabel(movement.moneyType);
+  return paymentMethodLabel(method);
 }
 
 function MovementRow({ movement, projects, cards, onPress }: { movement: Movement; projects: readonly BookProject[]; cards: readonly CreditCard[]; onPress?: () => void }) {
@@ -363,8 +375,8 @@ function SafeSpendCard({
   );
 }
 
-export default function App({ store, onSettings }: {
-  store: FinanceStore; onSettings?: () => void;
+export default function App({ store, username, onSettings, onLock }: {
+  store: FinanceStore; username?: string; onSettings?: () => void; onLock?: () => void;
 }) {
   const [screen, setScreen] = useState<Screen>('home');
   const [portfolioView, setPortfolioView] = useState<PortfolioView>('cards');
@@ -381,10 +393,12 @@ export default function App({ store, onSettings }: {
   const nextProjectId = useRef(1);
   const [ledger] = useState(() => ({ store }));
   const [book, setBook] = useState<FinanceBook>(() => ledger.store.snapshot());
+  const [profileEditor, setProfileEditor] = useState<EditorDefinition | null>(null);
   const projects = book.projects;
   const nextRequestId = useRef(book.audit.length + 1);
   const [selectedOperationId, setSelectedOperationId] = useState<string | null>(null);
   const pendingSave = useRef<{ requestId: string; recordedAt: string; movementId: string } | null>(null);
+  const profileDisplayName = book.preferences.find((entry) => entry.id === 'profile-name')?.value || username?.trim() || 'Meu perfil local';
 
   const today = deviceToday(bookTimeZone(book));
   const currentMonth = monthOf(today);
@@ -461,7 +475,7 @@ export default function App({ store, onSettings }: {
   const saveMovement = (input: {
     title: string;
     direction: MovementDirection;
-    moneyType: MovementMoneyType;
+    paymentMethod: MovementPaymentMethod;
     amountMinor: number;
     nature: MovementNature;
     cardId: string | null;
@@ -489,12 +503,14 @@ export default function App({ store, onSettings }: {
       movementId: editingMovement?.id ?? newMovementId(),
     };
     const isRealized = input.nature === 'realized';
+    const moneyType = moneyTypeForPaymentMethod(input.paymentMethod);
     const nextMovement: Movement = {
       id: pendingSave.current.movementId,
       title: input.title,
       currency: 'BRL',
       direction: input.direction,
-      moneyType: input.moneyType,
+      moneyType,
+      paymentMethod: input.paymentMethod,
       amountMinor: input.amountMinor,
       nature: input.nature,
       cardId: input.cardId,
@@ -547,6 +563,20 @@ export default function App({ store, onSettings }: {
     setProjectFormOpen(false);
   };
 
+  const editProfile = () => setProfileEditor({
+    id: `profile-name-${Date.now()}-${nextRequestId.current++}`,
+    title: 'Editar perfil',
+    note: 'O nome de exibição fica no livro cifrado. O usuário de acesso permanece igual e continua sendo usado para desbloquear o cofre.',
+    fields: [{ key: 'name', label: 'Nome de exibição', value: book.preferences.find((entry) => entry.id === 'profile-name')?.value ?? username ?? '',
+      hint: 'Deixe vazio para mostrar novamente o usuário de acesso.', maxLength: 50 }],
+    submit: (values) => {
+      ledger.store.execute({ kind: 'set-profile-name', name: values.name }, {
+        requestId: `profile-name-${Date.now()}-${nextRequestId.current++}`, recordedAt: new Date().toISOString(), today,
+      });
+      setBook(ledger.store.snapshot());
+    },
+  });
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="dark-content" />
@@ -563,11 +593,9 @@ export default function App({ store, onSettings }: {
             onPress={openNewMovement}
             style={styles.addButton}
           >
-            <Text style={styles.addButtonText}>＋</Text>
+            <AppSymbol name="add" size={24} color={COLORS.ink} />
           </Pressable>
         </View>
-
-        {onSettings ? <View style={styles.sessionActions}><Pressable accessibilityRole="button" onPress={onSettings}><Text>Segurança e backup</Text></Pressable></View> : null}
 
         <ScrollView
           contentContainerStyle={styles.scrollContent}
@@ -758,7 +786,7 @@ export default function App({ store, onSettings }: {
           ) : screen === 'workspace' ? (
             <FinanceWorkspace book={book} today={today} selectedOperationId={selectedOperationId} onSelectOperation={setSelectedOperationId}
               onCommand={(command: FinanceCommand, context: CommandContext) => { ledger.store.execute(command, context); setBook(ledger.store.snapshot()); }} />
-          ) : (
+          ) : screen === 'views' ? (
             <>
               <Text style={styles.eyebrow}>SUAS VISÕES</Text>
               <Text style={styles.pageTitle}>Cartões, projetos e dinheiro.</Text>
@@ -860,14 +888,17 @@ export default function App({ store, onSettings }: {
                 </>
               ) : null}
             </>
+          ) : (
+            <ProfileScreen displayName={profileDisplayName} username={username} onEdit={editProfile} onSettings={onSettings} onLock={onLock} />
           )}
         </ScrollView>
 
         <View style={styles.bottomBar}>
-          <TabButton label="Início" glyph="⌂" active={screen === 'home'} onPress={() => setScreen('home')} />
-          <TabButton label="Movimentações" glyph="≋" active={screen === 'movements'} onPress={() => setScreen('movements')} />
-          <TabButton label="Visões" glyph="▦" active={screen === 'views'} onPress={() => setScreen('views')} />
-          <TabButton label="Organizar" glyph="☷" active={screen === 'workspace'} onPress={() => setScreen('workspace')} />
+          <TabButton label="Início" icon="home" active={screen === 'home'} onPress={() => setScreen('home')} />
+          <TabButton label="Movimentações" icon="movements" active={screen === 'movements'} onPress={() => setScreen('movements')} />
+          <TabButton label="Visões" icon="views" active={screen === 'views'} onPress={() => setScreen('views')} />
+          <TabButton label="Organizar" icon="organize" active={screen === 'workspace'} onPress={() => setScreen('workspace')} />
+          <TabButton label="Perfil" icon="profile" active={screen === 'profile'} onPress={() => setScreen('profile')} />
         </View>
       </View>
 
@@ -896,8 +927,67 @@ export default function App({ store, onSettings }: {
         onClose={() => setProjectFormOpen(false)}
         onSave={saveProject}
       />
+      {profileEditor ? <RecordEditor definition={profileEditor} onClose={() => setProfileEditor(null)} /> : null}
     </SafeAreaView>
   );
+}
+
+function ProfileScreen({ displayName, username, onEdit, onSettings, onLock }: {
+  displayName: string; username?: string; onEdit(): void; onSettings?: () => void; onLock?: () => void;
+}) {
+  const initials = displayName.trim().split(/\s+/).filter(Boolean).slice(0, 2)
+    .map((part) => Array.from(part)[0]?.toLocaleUpperCase('pt-BR') ?? '').join('') || 'MF';
+  return <>
+    <Text style={styles.eyebrow}>SEU ESPAÇO</Text>
+    <Text style={styles.pageTitle}>Perfil</Text>
+    <View style={styles.profileHero}>
+      <View style={styles.profileIdentityRow}>
+        <View style={styles.profileAvatar}><Text style={styles.profileInitials}>{initials}</Text></View>
+        <View style={styles.profileIdentityCopy}>
+          <Text style={styles.profileName}>{displayName}</Text>
+          <View style={styles.profileLocalBadge}><Text style={styles.profileLocalBadgeText}>PERFIL LOCAL</Text></View>
+        </View>
+      </View>
+      <Text style={styles.profileHeroNote}>Seus registros ficam cifrados neste aparelho e não são enviados para um servidor.</Text>
+    </View>
+
+    <View style={styles.profilePanel}>
+      <View style={styles.profilePanelHeading}>
+        <View style={styles.profileSectionMark}><AppSymbol name="profile" size={18} color={COLORS.green} /></View>
+        <Text style={styles.profilePanelTitle}>Dados do perfil</Text>
+      </View>
+      <View style={styles.profileInfoRow}>
+        <Text style={styles.profileInfoLabel}>Nome de exibição</Text>
+        <Text style={styles.profileInfoValue}>{displayName}</Text>
+      </View>
+      <View style={styles.profileInfoRow}>
+        <Text style={styles.profileInfoLabel}>Usuário de acesso</Text>
+        <Text style={styles.profileInfoValue}>{username?.trim() || 'Demonstração local'}</Text>
+      </View>
+      <Text style={styles.profileHint}>Alterar o nome de exibição não muda a senha nem o usuário usado para desbloquear.</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel="Editar perfil" testID="profile-edit-name" onPress={onEdit} style={styles.profilePrimaryAction}>
+        <Text style={styles.profilePrimaryActionText}>Editar nome do perfil</Text>
+      </Pressable>
+    </View>
+
+    <View style={styles.profilePanel}>
+      <View style={styles.profilePanelHeading}>
+        <View style={styles.profileSecurityMark}><Text style={styles.profileSecurityGlyph}>✓</Text></View>
+        <View style={styles.profileSecurityCopy}>
+          <Text style={styles.profilePanelTitle}>Segurança e backup</Text>
+          <Text style={styles.profileInfoLabel}>Senha local · biometria opcional · backup cifrado</Text>
+        </View>
+      </View>
+      {onSettings ? <Pressable accessibilityRole="button" accessibilityLabel="Abrir segurança e backup" testID="profile-security-settings"
+        onPress={onSettings} style={styles.profileSecondaryAction}>
+        <Text style={styles.profileSecondaryActionText}>Gerenciar segurança e backup</Text>
+        <Text style={styles.profileActionArrow}>›</Text>
+      </Pressable> : <Text style={styles.profileHint}>Disponível no perfil protegido do aplicativo.</Text>}
+    </View>
+    {onLock ? <Pressable accessibilityRole="button" accessibilityLabel="Sair e bloquear o perfil" testID="profile-lock" onPress={onLock} style={styles.profileLockAction}>
+      <Text style={styles.profileLockActionText}>Sair e bloquear este perfil</Text>
+    </Pressable> : null}
+  </>;
 }
 
 function SectionHeader({
@@ -943,14 +1033,19 @@ function FilterChip({
   );
 }
 
-function TabButton({
-  label,
-  glyph,
-  active,
-  onPress,
-}: {
+function AppSymbol({ name, size, color }: { name: AppSymbolName; size: number; color: string }) {
+  return <View
+    accessibilityElementsHidden
+    importantForAccessibility="no-hide-descendants"
+    style={{ width: size, height: size }}
+  >
+    <SymbolView name={APP_SYMBOLS[name]} size={size} tintColor={color} />
+  </View>;
+}
+
+function TabButton({ label, icon, active, onPress }: {
   label: string;
-  glyph: string;
+  icon: AppSymbolName;
   active: boolean;
   onPress: () => void;
 }) {
@@ -958,12 +1053,12 @@ function TabButton({
     <Pressable
       onPress={onPress}
       accessibilityRole="tab"
-      testID={`tab-${label === 'Início' ? 'home' : label === 'Movimentações' ? 'movements' : label === 'Organizar' ? 'workspace' : 'views'}`}
+      testID={`tab-${label === 'Início' ? 'home' : label === 'Movimentações' ? 'movements' : label === 'Organizar' ? 'workspace' : label === 'Perfil' ? 'profile' : 'views'}`}
       accessibilityState={{ selected: active }}
       style={[styles.tabButton, active && styles.tabButtonActive]}
     >
-      <Text style={[styles.tabGlyph, active && styles.tabGlyphActive]}>{glyph}</Text>
-      <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
+      <AppSymbol name={icon} size={22} color={active ? COLORS.ink : palette.navigationText} />
+      <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82} style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
     </Pressable>
   );
 }
@@ -992,7 +1087,7 @@ function MovementForm({
   onSave: (input: {
     title: string;
     direction: MovementDirection;
-    moneyType: MovementMoneyType;
+    paymentMethod: MovementPaymentMethod;
     amountMinor: number;
     nature: MovementNature;
     cardId: string | null;
@@ -1010,7 +1105,7 @@ function MovementForm({
   const [eventDateText, setEventDateText] = useState('');
   const [cashDateText, setCashDateText] = useState('');
   const [direction, setDirection] = useState<MovementDirection>('expense');
-  const [moneyType, setMoneyType] = useState<MovementMoneyType>('digital');
+  const [paymentMethod, setPaymentMethod] = useState<MovementPaymentMethod>('debit');
   const [nature, setNature] = useState<MovementNature>('realized');
   const [cardId, setCardId] = useState<string | null>(null);
   const [projectId, setProjectId] = useState<string | null>(null);
@@ -1030,7 +1125,7 @@ function MovementForm({
       setEventDateText(eventDate ? formatBrazilianDate(eventDate) : '');
       setCashDateText(cashDate ? formatBrazilianDate(cashDate) : '');
       setDirection(movement.direction);
-      setMoneyType(movement.moneyType);
+      setPaymentMethod(paymentMethodForMovement(movement));
       setNature(movement.nature);
       setCardId(movement.cardId);
       setProjectId(movement.projectId);
@@ -1045,7 +1140,7 @@ function MovementForm({
       setEventDateText(todayText);
       setCashDateText(todayText);
       setDirection('expense');
-      setMoneyType('digital');
+      setPaymentMethod('debit');
       setNature('realized');
       setCardId(null);
       setProjectId(null);
@@ -1056,6 +1151,40 @@ function MovementForm({
     }
     setError(null);
   };
+
+  const selectPaymentMethod = (method: MovementPaymentMethod) => {
+    setPaymentMethod(method);
+    setCardId(null);
+    const nextMoneyType = moneyTypeForPaymentMethod(method);
+    setAccountId((current) => accounts.some((account) => account.id === current && account.kind === 'cash' && account.moneyType === nextMoneyType)
+      ? current : accounts.find((account) => account.kind === 'cash' && account.moneyType === nextMoneyType)?.id);
+  };
+
+  const selectDirection = (next: MovementDirection) => {
+    setDirection(next);
+    if (next === 'income' && (paymentMethod === 'debit' || paymentMethod === 'credit-card')) selectPaymentMethod('transfer');
+    else if (next === 'expense' && paymentMethod === 'digital-other') selectPaymentMethod('debit');
+    else if (next === 'income') setCardId(null);
+  };
+
+  const selectCard = (id: string) => {
+    setPaymentMethod('credit-card');
+    setCardId(id);
+    setNature('commitment');
+    setAccountId((current) => accounts.some((account) => account.id === current && account.kind === 'cash' && account.moneyType === 'digital')
+      ? current : accounts.find((account) => account.kind === 'cash' && account.moneyType === 'digital')?.id);
+  };
+
+  const moneyType = moneyTypeForPaymentMethod(paymentMethod);
+  const paymentOptions: readonly { method: MovementPaymentMethod; label: string }[] = direction === 'expense'
+    ? [
+      { method: 'debit', label: 'Débito' }, { method: 'pix', label: 'Pix' }, { method: 'transfer', label: 'Transferência' },
+      { method: 'physical-cash', label: 'Dinheiro físico' },
+    ]
+    : [
+      { method: 'pix', label: 'Pix' }, { method: 'transfer', label: 'Transferência' }, { method: 'digital-other', label: 'Outro digital' },
+      { method: 'physical-cash', label: 'Dinheiro físico' },
+    ];
 
   const save = () => {
     const amountMinor = parseBrlToMinor(amountText);
@@ -1086,7 +1215,7 @@ function MovementForm({
     try { onSave({
       title: title.trim(),
       direction,
-      moneyType,
+      paymentMethod,
       amountMinor,
       nature,
       cardId,
@@ -1113,9 +1242,8 @@ function MovementForm({
   const selectedProject = projects.find((project) => project.id === projectId);
   const selectedCategory = categories.find((category) => category.id === categoryId);
   const detailsSummary = [
-    moneyType === 'digital' ? 'Digital' : 'Físico',
+    selectedCard ? `Crédito · ${selectedCard.name}` : paymentMethodLabel(paymentMethod),
     selectedAccount ? `Conta: ${selectedAccount.name}` : null,
-    selectedCard ? `Crédito · ${selectedCard.name}` : direction === 'expense' ? moneyType === 'digital' ? 'Débito' : 'Em espécie' : null,
     selectedProject ? `Projeto: ${selectedProject.name}` : null,
     selectedCategory ? `Categoria: ${selectedCategory.name}` : null,
   ].filter(Boolean).join(' · ');
@@ -1155,8 +1283,8 @@ function MovementForm({
           >
             <Field label="Tipo de movimento">
               <View style={styles.segmentRow}>
-                <SegmentButton label="Despesa" testID="movement-option-despesa" active={direction === 'expense'} onPress={() => setDirection('expense')} />
-                <SegmentButton label="Receita" testID="movement-option-entrada" active={direction === 'income'} onPress={() => { setDirection('income'); setCardId(null); }} />
+                <SegmentButton label="Despesa" testID="movement-option-despesa" active={direction === 'expense'} onPress={() => selectDirection('expense')} />
+                <SegmentButton label="Receita" testID="movement-option-entrada" active={direction === 'income'} onPress={() => selectDirection('income')} />
               </View>
             </Field>
 
@@ -1249,39 +1377,31 @@ function MovementForm({
                     <TextInput accessibilityLabel="Hora do pagamento, opcional" value={settledTime} onChangeText={setSettledTime} maxLength={5} style={styles.input} />
                   </Field> : null}
 
-                  <Field label="Tipo de dinheiro">
+                  <Field label={direction === 'expense' ? 'Forma de pagamento' : 'Forma de recebimento'}>
                     <View style={styles.formChipRow}>
-                      <FilterChip label="Digital" selected={moneyType === 'digital'} testID="movement-money-digital" onPress={() => setMoneyType('digital')} />
-                      <FilterChip label="Físico" selected={moneyType === 'physical'} testID="movement-money-physical" onPress={() => { setMoneyType('physical'); setCardId(null); }} />
+                      {paymentOptions.map((option) => (
+                        <FilterChip key={option.method} label={option.label} selected={paymentMethod === option.method}
+                          testID={`movement-payment-${option.method}`} onPress={() => selectPaymentMethod(option.method)} />
+                      ))}
+                      {direction === 'expense' ? cards.map((card) => (
+                        <FilterChip key={card.id} label={`Crédito · ${card.name}`} selected={cardId === card.id}
+                          testID={`movement-card-${card.id}`} onPress={() => selectCard(card.id)} />
+                      )) : null}
                     </View>
-                    <Text style={styles.formFootnote}>Investimentos são patrimônio e não entram como caixa neste formulário.</Text>
+                    <Text style={styles.formFootnote}>
+                      Dinheiro físico entra no saldo total e permanece separado do digital.
+                      {direction === 'expense' && cards.length === 0 ? ' Para crédito, cadastre um cartão em Organizar → Cartões.' : ''}
+                      {cardId !== null ? ' A data da compra e a data prevista para o caixa ficam separadas.' : ''}
+                    </Text>
                   </Field>
 
                   {accounts.some((account) => account.kind === 'cash' && account.moneyType === moneyType) ? <Field label="Conta individual (opcional)">
                     <View style={styles.formChipRow}>
-                      <FilterChip label="Sem conta individual" selected={!accountId} testID="movement-account-none" onPress={() => setAccountId(undefined)} />
+                      <FilterChip label="Caixa geral" selected={!accountId} testID="movement-account-none" onPress={() => setAccountId(undefined)} />
                       {accounts.filter((account) => account.kind === 'cash' && account.moneyType === moneyType).map((account) => (
                         <FilterChip key={account.id} label={account.name} selected={accountId === account.id} testID={`movement-account-${account.id}`} onPress={() => setAccountId(account.id)} />
                       ))}
                     </View>
-                  </Field> : null}
-
-                  {direction === 'expense' ? <Field label="Forma de pagamento">
-                    <View style={styles.formChipRow}>
-                      <FilterChip
-                        label={moneyType === 'digital' ? 'Débito' : 'Dinheiro físico'}
-                        selected={cardId === null}
-                        testID="movement-card-none"
-                        onPress={() => setCardId(null)}
-                      />
-                      {cards.map((card) => (
-                        <FilterChip key={card.id} label={`Crédito · ${card.name}`} selected={cardId === card.id} testID={`movement-card-${card.id}`} onPress={() => { setCardId(card.id); setMoneyType('digital'); setNature('commitment'); }} />
-                      ))}
-                    </View>
-                    <Text style={styles.formFootnote}>
-                      Sem cartão em despesa digital = débito; cartão selecionado = crédito. Dinheiro físico fica separado.
-                      {cardId !== null ? ' A data da compra e a data prevista para o caixa ficam separadas.' : ''}
-                    </Text>
                   </Field> : null}
 
                   <Field label="Projeto">
@@ -1296,7 +1416,11 @@ function MovementForm({
                   <Field label="Categoria">
                     <View style={styles.formChipRow}>
                       <FilterChip label="Sem categoria" selected={categoryId === null} testID="movement-category-none" onPress={() => setCategoryId(null)} />
-                      {categories.map((category) => <FilterChip key={category.id} label={category.name} selected={categoryId === category.id} testID={`movement-category-${category.id}`} onPress={() => setCategoryId(category.id)} />)}
+                      {categories.map((category) => {
+                        const type = category.type ?? 'custom';
+                        const label = category.name === CATEGORY_TYPE_LABELS[type] || type === 'custom' ? category.name : `${category.name} · ${CATEGORY_TYPE_LABELS[type]}`;
+                        return <FilterChip key={category.id} label={label} selected={categoryId === category.id} testID={`movement-category-${category.id}`} onPress={() => setCategoryId(category.id)} />;
+                      })}
                     </View>
                   </Field>
                 </View>
@@ -1484,29 +1608,28 @@ const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: COLORS.background },
   appShell: { flex: 1 },
   topBar: {
-    minHeight: 72,
-    paddingHorizontal: 20,
-    paddingTop: 7,
-    paddingBottom: 10,
+    minHeight: 68,
+    paddingHorizontal: 18,
+    paddingTop: 6,
+    paddingBottom: 8,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  brand: { color: COLORS.ink, fontSize: 21, fontWeight: '900', letterSpacing: 0.1 },
+  brand: { color: COLORS.ink, fontSize: 20, fontWeight: '900', letterSpacing: 0.1 },
   brandSub: { color: COLORS.muted, fontSize: 9, fontWeight: '700', letterSpacing: 1.3, marginTop: 2 },
   addButton: {
-    width: 50,
-    height: 50,
+    width: 48,
+    height: 48,
     borderRadius: 19,
     backgroundColor: COLORS.lime,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  addButtonText: { color: COLORS.ink, fontSize: 28, fontWeight: '500', marginTop: -2 },
-  sessionActions: { marginHorizontal: 20, marginBottom: 10, minHeight: 34, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' },
-  scrollContent: { paddingHorizontal: 18, paddingTop: 13, paddingBottom: 22 },
+  sessionActions: { marginHorizontal: 18, marginBottom: 7, minHeight: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' },
+  scrollContent: { paddingHorizontal: 16, paddingTop: 9, paddingBottom: 18 },
   eyebrow: { color: COLORS.green, fontSize: 10, fontWeight: '900', letterSpacing: 1.7, marginBottom: 7 },
-  pageTitle: { color: COLORS.ink, fontSize: 30, lineHeight: 37, fontWeight: '900', letterSpacing: -0.9, marginBottom: 13 },
+  pageTitle: { color: COLORS.ink, fontSize: 29, lineHeight: 35, fontWeight: '900', letterSpacing: -0.8, marginBottom: 11 },
   pageLead: { color: COLORS.muted, fontSize: 14, lineHeight: 20, marginTop: 5, marginBottom: 19 },
   safeSpendCard: { backgroundColor: COLORS.card, padding: 14, borderRadius: 18, marginBottom: 13, borderWidth: 1, borderColor: COLORS.line },
   safeSpendHeader: { alignItems: 'flex-start' },
@@ -1519,13 +1642,13 @@ const styles = StyleSheet.create({
   safeSpendWarning: { color: COLORS.red, fontSize: 10, lineHeight: 14, fontWeight: '800', marginTop: 6 },
   safeSpendFootnote: { color: COLORS.muted, fontSize: 9, lineHeight: 13, marginTop: 5 },
   safeSpendUnavailableTitle: { color: COLORS.ink, fontSize: 13, fontWeight: '800', marginTop: 6 },
-  monthCard: { backgroundColor: COLORS.card, padding: 15, borderRadius: 20, marginBottom: 13, borderWidth: 1 },
+  monthCard: { backgroundColor: COLORS.card, padding: 14, borderRadius: 19, marginBottom: 11, borderWidth: 1 },
   currentMonthCard: { backgroundColor: COLORS.card, borderColor: COLORS.green, borderWidth: 2 },
-  nextMonthCard: { backgroundColor: COLORS.card, borderColor: '#C3C9FF' },
+  nextMonthCard: { backgroundColor: COLORS.card, borderColor: palette.primaryBorder },
   monthCardHeader: { minHeight: 39, flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
   monthCalendarIcon: { width: 35, color: COLORS.green, fontSize: 28, lineHeight: 34, marginRight: 10, textAlign: 'center' },
   monthHeadingCopy: { flex: 1, minWidth: 0 },
-  monthTitle: { color: COLORS.ink, fontSize: 19, lineHeight: 23, fontWeight: '900', letterSpacing: -0.3 },
+  monthTitle: { color: COLORS.ink, fontSize: 18, lineHeight: 22, fontWeight: '900', letterSpacing: -0.3 },
   monthSubtitle: { color: COLORS.muted, fontSize: 12, fontWeight: '700', marginTop: 1 },
   monthMetricsColumn: { gap: 10 },
   openingMetric: { minHeight: 43, flexDirection: 'row', alignItems: 'center', backgroundColor: '#F5F6FA', borderRadius: 12, paddingHorizontal: 9, paddingVertical: 6, marginBottom: 10 },
@@ -1535,15 +1658,15 @@ const styles = StyleSheet.create({
   openingMetricAmount: { color: COLORS.ink, fontSize: 15, lineHeight: 19, fontWeight: '900', flexShrink: 1, textAlign: 'right' },
   walletGlyph: { color: COLORS.ink, fontSize: 23, lineHeight: 26, fontWeight: '900', marginTop: -4 },
   flowMetric: { gap: 5, backgroundColor: '#FFFFFF', borderWidth: 1.5, borderRadius: 12, padding: 8 },
-  incomeMetric: { borderColor: '#23834D' },
-  expenseMetric: { borderColor: '#D82C39' },
+  incomeMetric: { borderColor: palette.positive },
+  expenseMetric: { borderColor: palette.dangerStrong },
   flowMetricHeader: { minHeight: 33, flexDirection: 'row', alignItems: 'center', gap: 8 },
   flowIcon: { width: 29, height: 29, borderRadius: 10, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-  incomeIcon: { backgroundColor: '#D8F9E4' },
-  expenseIcon: { backgroundColor: '#FFE0E2' },
+  incomeIcon: { backgroundColor: palette.positiveSoft },
+  expenseIcon: { backgroundColor: palette.dangerSoft },
   flowGlyph: { fontSize: 21, lineHeight: 25, fontWeight: '900' },
-  incomeGlyph: { color: '#11834C' },
-  expenseGlyph: { color: '#D82C39' },
+  incomeGlyph: { color: palette.positiveStrong },
+  expenseGlyph: { color: palette.dangerStrong },
   flowLabel: { color: COLORS.ink, fontSize: 13, fontWeight: '700', flex: 1 },
   flowAmount: { color: COLORS.ink, fontSize: 16, lineHeight: 21, fontWeight: '900', letterSpacing: -0.25, textAlign: 'right' },
   flowBreakdown: { flexDirection: 'row', gap: 5 },
@@ -1554,7 +1677,7 @@ const styles = StyleSheet.create({
   summaryBreakdown: { flex: 1, minWidth: 0, backgroundColor: '#F5F6FA', borderRadius: 9, paddingHorizontal: 6, paddingVertical: 3 },
   summaryBreakdownLabel: { color: COLORS.ink, fontSize: 10, lineHeight: 13, fontWeight: '600' },
   summaryBreakdownValue: { color: COLORS.ink, fontSize: 10, lineHeight: 14, fontWeight: '800', marginTop: 1 },
-  annualIncomeCard: { backgroundColor: '#FFF1C7', borderRadius: 18, paddingHorizontal: 13, paddingVertical: 12, marginBottom: 13 },
+  annualIncomeCard: { backgroundColor: palette.highlightSoft, borderRadius: 18, paddingHorizontal: 13, paddingVertical: 12, marginBottom: 13 },
   annualIncomeTopRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   annualIncomeIcon: { width: 39, height: 39, borderRadius: 13, backgroundColor: COLORS.lime, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   annualIncomeGlyph: { color: COLORS.ink, fontSize: 22, fontWeight: '900' },
@@ -1612,6 +1735,33 @@ const styles = StyleSheet.create({
   moneyCard: { backgroundColor: COLORS.card, borderRadius: 19, borderWidth: 1, borderColor: COLORS.line, padding: 16, marginBottom: 10 },
   moneyTypeTitle: { color: COLORS.muted, fontSize: 11, fontWeight: '800' },
   moneyTypeValue: { color: COLORS.green, fontSize: 25, fontWeight: '800', marginTop: 5 },
+  profileHero: { backgroundColor: palette.inkStrong, borderRadius: 22, padding: 18, marginBottom: 13 },
+  profileIdentityRow: { flexDirection: 'row', alignItems: 'center', gap: 13 },
+  profileAvatar: { width: 54, height: 54, borderRadius: 19, backgroundColor: palette.highlight, alignItems: 'center', justifyContent: 'center' },
+  profileInitials: { color: palette.inkStrong, fontSize: 20, fontWeight: '900' },
+  profileIdentityCopy: { flex: 1, minWidth: 0 },
+  profileName: { color: palette.surface, fontSize: 21, lineHeight: 25, fontWeight: '900' },
+  profileLocalBadge: { alignSelf: 'flex-start', backgroundColor: '#2B3C68', borderRadius: 999, paddingHorizontal: 9, paddingVertical: 4, marginTop: 6 },
+  profileLocalBadgeText: { color: '#D6DEFF', fontSize: 9, fontWeight: '900', letterSpacing: 1.1 },
+  profileHeroNote: { color: '#D7DEEF', fontSize: 12, lineHeight: 18, marginTop: 16 },
+  profilePanel: { backgroundColor: palette.surface, borderRadius: 18, borderWidth: 1, borderColor: palette.line, padding: 15, marginBottom: 11, gap: 12 },
+  profilePanelHeading: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  profileSectionMark: { width: 35, height: 35, borderRadius: 12, backgroundColor: palette.primarySoft, alignItems: 'center', justifyContent: 'center' },
+  profilePanelTitle: { color: COLORS.ink, fontSize: 15, lineHeight: 20, fontWeight: '900' },
+  profileInfoRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: palette.line, paddingTop: 10 },
+  profileInfoLabel: { color: COLORS.muted, fontSize: 11, lineHeight: 16 },
+  profileInfoValue: { color: COLORS.ink, fontSize: 12, fontWeight: '800', textAlign: 'right', flexShrink: 1 },
+  profileHint: { color: COLORS.muted, fontSize: 11, lineHeight: 16 },
+  profilePrimaryAction: { minHeight: 45, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.highlight, borderRadius: 12, paddingHorizontal: 14 },
+  profilePrimaryActionText: { color: palette.inkStrong, fontSize: 12, fontWeight: '900' },
+  profileSecurityMark: { width: 35, height: 35, borderRadius: 12, backgroundColor: palette.positiveSoft, alignItems: 'center', justifyContent: 'center' },
+  profileSecurityGlyph: { color: palette.positive, fontSize: 19, fontWeight: '900' },
+  profileSecurityCopy: { flex: 1, minWidth: 0, gap: 2 },
+  profileSecondaryAction: { minHeight: 46, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1, borderColor: palette.primaryBorder, borderRadius: 12, backgroundColor: palette.primarySoft, paddingHorizontal: 13 },
+  profileSecondaryActionText: { color: palette.primary, fontSize: 12, fontWeight: '900' },
+  profileActionArrow: { color: palette.primary, fontSize: 23, lineHeight: 28 },
+  profileLockAction: { minHeight: 44, borderRadius: 12, borderWidth: 1, borderColor: palette.line, backgroundColor: palette.surface, alignItems: 'center', justifyContent: 'center', marginBottom: 14 },
+  profileLockActionText: { color: palette.muted, fontSize: 12, fontWeight: '800' },
   movementFilters: { marginTop: 14 },
   filterLabel: { color: COLORS.muted, fontSize: 10, fontWeight: '800', marginBottom: 6 },
   filterChipRow: { paddingBottom: 8, paddingRight: 4 },
@@ -1625,16 +1775,14 @@ const styles = StyleSheet.create({
   sortButtonText: { color: COLORS.green, fontSize: 10, fontWeight: '800' },
   resetFiltersButton: { alignSelf: 'flex-end', paddingVertical: 7, paddingLeft: 12 },
   resetFiltersText: { color: COLORS.green, fontSize: 10, fontWeight: '800' },
-  emptyCard: { padding: 20, borderRadius: 18, backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.line, alignItems: 'center' },
+  emptyCard: { padding: 17, borderRadius: 17, backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.line, alignItems: 'center' },
   emptyTitle: { color: COLORS.ink, fontWeight: '800', fontSize: 15 },
   emptyText: { color: COLORS.muted, fontSize: 12, lineHeight: 18, textAlign: 'center', marginTop: 5 },
-  bottomBar: { minHeight: 74, backgroundColor: '#17223D', borderTopColor: '#17223D', borderTopWidth: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', paddingHorizontal: 8, paddingBottom: Platform.OS === 'android' ? 2 : 0 },
-  tabButton: { flex: 1, minWidth: 0, minHeight: 56, marginHorizontal: 3, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
+  bottomBar: { minHeight: 74, backgroundColor: palette.inkStrong, borderTopColor: palette.inkStrong, borderTopWidth: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', paddingHorizontal: 4, paddingBottom: Platform.OS === 'android' ? 2 : 0 },
+  tabButton: { flex: 1, minWidth: 0, minHeight: 56, marginHorizontal: 2, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
   tabButtonActive: { backgroundColor: COLORS.lime },
-  tabGlyph: { color: '#C2CBE1', fontSize: 20, lineHeight: 23, fontWeight: '700' },
-  tabGlyphActive: { color: '#17223D' },
-  tabLabel: { color: '#C2CBE1', fontSize: 10, fontWeight: '600', marginTop: 2 },
-  tabLabelActive: { color: '#17223D', fontWeight: '900' },
+  tabLabel: { color: palette.navigationText, fontSize: 9, fontWeight: '600', marginTop: 2 },
+  tabLabelActive: { color: palette.inkStrong, fontWeight: '900' },
   modalBackdrop: { flex: 1, backgroundColor: 'rgba(17, 27, 49, 0.58)', justifyContent: 'flex-end' },
   modalDismissArea: { flex: 1 },
   formSheet: { maxHeight: '94%', backgroundColor: COLORS.background, borderTopLeftRadius: 25, borderTopRightRadius: 25, paddingTop: 9, paddingHorizontal: 18 },

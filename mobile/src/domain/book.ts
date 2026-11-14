@@ -1,18 +1,56 @@
-import type { CivilDate, Movement, MovementDirection, MovementMoneyType, YearMonth } from './movements.ts';
+import type { CivilDate, Movement, MovementDirection, MovementMoneyType, MovementPaymentMethod, YearMonth } from './movements.ts';
 import type { RecurrenceException, RecurrenceRule } from './recurrences.ts';
 
 export interface Account {
   id: string; name: string; currency: 'BRL'; kind: 'cash' | 'investment'; moneyType: MovementMoneyType;
   openingOn: CivilDate; openingMinor: number; eligible: boolean;
 }
-export interface Category { id: string; name: string }
+export type CategoryType = 'project' | 'unexpected' | 'leisure' | 'recurring' | 'extra' | 'custom';
+export interface Category { id: string; name: string; type?: CategoryType }
+export const CATEGORY_TYPE_LABELS: Readonly<Record<CategoryType, string>> = {
+  project: 'Projeto', unexpected: 'Imprevisto', leisure: 'Lazer', recurring: 'Recorrente', extra: 'Extra', custom: 'Personalizada',
+};
+export const DEFAULT_CATEGORIES: readonly (Category & { type: Exclude<CategoryType, 'custom'> })[] = [
+  { id: 'system-category-project-v1', name: 'Projeto', type: 'project' },
+  { id: 'system-category-unexpected-v1', name: 'Imprevisto', type: 'unexpected' },
+  { id: 'system-category-leisure-v1', name: 'Lazer (saideira)', type: 'leisure' },
+  { id: 'system-category-recurring-v1', name: 'Recorrente', type: 'recurring' },
+  { id: 'system-category-extra-v1', name: 'Extra', type: 'extra' },
+];
+
+export function categoriesWithDefaults(categories: readonly Category[]): Category[] {
+  const result: Category[] = categories.map((category) => ({ ...category, type: category.type ?? 'custom' }));
+  const byName = new Map(result.map((category) => [category.name.trim().toLocaleLowerCase('pt-BR'), category]));
+  const ids = new Map(result.map((category) => [category.id, category]));
+  const originalTypes = new Map(categories.map((category) => [category.id, category.type]));
+  for (const preset of DEFAULT_CATEGORIES) {
+    const sameName = byName.get(preset.name.trim().toLocaleLowerCase('pt-BR'));
+    if (sameName) {
+      if (originalTypes.get(sameName.id) === undefined) {
+        sameName.type = preset.type;
+      }
+      continue;
+    }
+    const sameId = ids.get(preset.id);
+    if (sameId) {
+      if (originalTypes.get(sameId.id) === undefined) sameId.type = preset.type;
+      continue;
+    }
+    const copy: Category = { ...preset };
+    result.push(copy);
+    byName.set(copy.name.trim().toLocaleLowerCase('pt-BR'), copy);
+    ids.set(copy.id, copy);
+  }
+  return result;
+}
 export interface BookProject { id: string; name: string; description: string }
 export interface CreditCard { id: string; name: string }
-export interface Preference { id: 'time-zone' | 'safe-horizon'; value: string }
+export interface Preference { id: 'time-zone' | 'safe-horizon' | 'profile-name'; value: string }
 export interface Operation {
   id: string; title: string; currency: 'BRL'; direction: MovementDirection; amountMinor: number;
   nature: 'forecast' | 'commitment'; occurredOn: CivilDate | null; expectedOn: CivilDate | null;
   accountId: string; categoryId: string | null; projectId: string | null; cardId: string | null;
+  paymentMethod?: MovementPaymentMethod;
   planId: string | null; recurrenceKey: string | null;
   /** Original expected total retained when the record is revised. */
   baselineAmountMinor: number;
@@ -25,6 +63,7 @@ export interface Obligation {
 export interface Settlement {
   id: string; obligationId: string; amountMinor: number; settledOn: CivilDate;
   accountId: string | null; method: 'cash' | 'card-credit'; creditRefundId: string | null;
+  paymentMethod?: MovementPaymentMethod;
   settledTime?: string | null;
 }
 export interface Refund {
@@ -100,6 +139,7 @@ export interface OperationInput {
   id: string; title: string; direction: MovementDirection; amountMinor: number;
   nature: 'forecast' | 'commitment'; occurredOn: CivilDate | null; expectedOn: CivilDate | null;
   accountId: string; categoryId: string | null; projectId: string | null; cardId: string | null;
+  paymentMethod?: MovementPaymentMethod;
   dueOn: CivilDate; installmentCount: number; shortMonthPolicy: 'last-day' | 'skip' | 'next-month';
   initialPaidMinor?: number;
   settledOn?: CivilDate | null;
@@ -116,12 +156,12 @@ export type FinanceCommand =
   | { kind: 'save-card'; card: CreditCard }
   | { kind: 'create-operation'; operation: OperationInput }
   | { kind: 'edit-operation'; operationId: string; title: string; categoryId: string | null; projectId: string | null; occurredOn: CivilDate | null }
-  | { kind: 'revise-operation'; operationId: string; title: string; amountMinor: number; occurredOn: CivilDate | null; expectedOn: CivilDate | null; accountId: string; categoryId: string | null; projectId: string | null; occurredTime?: string | null }
+  | { kind: 'revise-operation'; operationId: string; title: string; amountMinor: number; occurredOn: CivilDate | null; expectedOn: CivilDate | null; accountId: string; categoryId: string | null; projectId: string | null; occurredTime?: string | null; paymentMethod?: MovementPaymentMethod }
   | { kind: 'confirm-operation'; operationId: string; amountMinor: number; occurredOn: CivilDate | null; occurredTime?: string | null }
   | { kind: 'correct-settlement'; settlement: Settlement }
   | { kind: 'promote-movement'; movementId: string }
   | { kind: 'settle'; settlement: Settlement }
-  | { kind: 'pay-invoice'; cardId: string; month: YearMonth; amountMinor: number; accountId: string; settledOn: CivilDate }
+  | { kind: 'pay-invoice'; cardId: string; month: YearMonth; amountMinor: number; accountId: string; settledOn: CivilDate; paymentMethod?: MovementPaymentMethod }
   | { kind: 'reschedule'; obligationId: string; plannedOn: CivilDate }
   | { kind: 'waive'; obligationIds: string[]; legalReleaseConfirmed: boolean }
   | { kind: 'request-refund'; refund: Refund }
@@ -147,6 +187,7 @@ export type FinanceCommand =
   | { kind: 'save-tool'; tool: Tool }
   | { kind: 'tool-use'; toolId: string; count: number }
   | { kind: 'set-cushion'; amountMinor: number }
+  | { kind: 'set-profile-name'; name: string }
   | { kind: 'set-preferences'; timeZone: string; horizon: 'next-income' | '30-days' | '90-days' };
 
 export interface CommandContext { requestId: string; recordedAt: string; today: CivilDate; reason?: string }

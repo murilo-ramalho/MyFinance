@@ -6,7 +6,7 @@
 
 ## Navegação principal
 
-Barra inferior com quatro destinos: **Início**, **Planejamento**, **Movimentações** e **Patrimônio**; “+ Registrar” como ação primária persistente. Relatórios e Configurações acessíveis pela tela inicial/menu secundário, sem aumentar a navegação principal.
+Barra inferior com cinco destinos: **Início**, **Movimentações**, **Visões**, **Organizar** e **Perfil**; “+ Registrar” como ação primária persistente. Ícones Material Symbols/SF Symbols acompanham rótulos textuais acessíveis e os rótulos se ajustam em telas estreitas. A biblioteca `expo-symbols` mapeia os símbolos por plataforma (Android, iOS e web). Segurança e backup ficam acessíveis dentro do perfil local.
 
 ## Mapa de telas
 
@@ -25,6 +25,7 @@ Barra inferior com quatro destinos: **Início**, **Planejamento**, **Movimentaç
 | T-10 | Relatórios | Mini análises | comparativo mensal, saldo mínimo, evolução do patrimônio, top desvios | filtro e detalhe |
 | T-11 | Agenda/pendências | Revisar lançamentos não confirmados | recorrências, atrasos e estimativas vencidas | confirmar, editar, adiar |
 | T-12 | Segurança/backup | Preferências e recuperação | senha, biometria, bloqueio, exportar, importar, testar backup | proteger/restaurar |
+| T-13 | Perfil local | Identidade e manutenção do cofre | nome de exibição, identificador de acesso, segurança e backup | editar nome, proteger, bloquear, exportar/restaurar |
 
 ## Wireframe 1 — Início
 
@@ -75,6 +76,10 @@ Barra inferior com quatro destinos: **Início**, **Planejamento**, **Movimentaç
 ```
 
 **Padrões:** data de operação = hoje; pagamento = hoje se status “pago agora”; quantidade = 1; conta e categoria sugeridas por modelo/histórico; último preço apenas sugestão visível. Editar um registro usa a **mesma tela**, carregando seus dados — não sobrescrever valores ao abrir. Mudança de data não deve substituir uma data de pagamento que o usuário editou manualmente. Campos personalizados vêm de tipos permitidos e não executam scripts.
+
+**Classificação e caixa:** o perfil oferece categorias padrão Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra, além de categorias personalizadas com tipo. O vínculo a um projeto concreto é campo separado. Um seletor único registra débito, Pix, transferência, dinheiro físico ou um cartão cadastrado; para entradas, Pix, transferência, outro digital ou dinheiro físico. Dinheiro físico soma no caixa total e tem subtotal próprio, sem seletor duplicado de tipo de dinheiro.
+
+**Perfil e identidade visual:** a aba Perfil exibe nome de exibição e usuário local; somente o nome de exibição é editável, sem alterar credenciais/chaves. Segurança e backup abrem os controles cifrados e de biometria. Usar uma única paleta em telas, formulários, modais e navegação: fundo cinza frio, cartões brancos, texto azul-marinho, azul como ação e amarelo como realce; cores semânticas ficam reservadas para saldo positivo/negativo.
 
 **Natureza da informação:** controle “Expectativa / Compromisso confirmado / Realizado” + situação “Pendente / Parcial / Pago”; separar mesmo que a UI compacta mostre apenas os controles relevantes ao tipo.
 
@@ -146,6 +151,8 @@ Primeiro dia negativo: 12/dez [abrir]
 ## Regras visuais
 
 Valores negativos usam sinal `−`, texto explicativo e marcador, sem depender apenas da cor. Valores estimados exibem `previsto` e um horizonte. Ao editar, sinalizar alterações não salvas. Nunca lançar diálogo invasivo para cada compra corriqueira; pedir confirmação reforçada apenas para ações destrutivas, reserva protegida, restore, alteração de segurança e exportação.
+
+Folhas de formulário e detalhes exibem um botão `×` no topo, com rótulo acessível e fechamento sem salvar; o botão inferior de voltar/fechar permanece disponível. Janelas de restauração e importação também oferecem o fechamento no topo.
 
 ## Protótipo
 

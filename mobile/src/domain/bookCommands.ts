@@ -1,8 +1,8 @@
-import type { AuditChange, CommandContext, FinanceBook, FinanceCommand, OperationInput } from './book.ts';
+import type { AuditChange, CategoryType, CommandContext, FinanceBook, FinanceCommand, OperationInput } from './book.ts';
 import { accountBalance, assetPosition, financialPosition, invoiceSummary, operationPaidMinor, paidMinor, remainingMinor, stockPosition, sumMinor } from './bookSelectors.ts';
 import { addMonths, expandRecurrence, validateRecurrence } from './recurrences.ts';
 import { allocateMinor, integer } from './exact.ts';
-import { monthAtOffset, monthOf, validateCivilDate, validateMovement, validateOptionalTime, type CivilDate, type Movement } from './movements.ts';
+import { isMovementPaymentMethod, monthAtOffset, monthOf, validateCivilDate, validateMovement, validateOptionalTime, type CivilDate, type Movement } from './movements.ts';
 
 export const BOOK_TABLES = ['movements', 'accounts', 'categories', 'projects', 'cards', 'preferences', 'operations', 'obligations',
   'settlements', 'refunds', 'transfers', 'reserves', 'plans', 'budgets', 'recurrenceRules',
@@ -10,6 +10,13 @@ export const BOOK_TABLES = ['movements', 'accounts', 'categories', 'projects', '
 
 function required(value: string, label: string): void {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError(`Informe ${label}.`);
+}
+
+function containsControlCharacters(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const codePoint = character.codePointAt(0)!;
+    return codePoint < 32 || (codePoint >= 127 && codePoint <= 159);
+  });
 }
 function nonnegative(value: number, label: string): void {
   integer(value, label);
@@ -42,6 +49,20 @@ function operationReferences(book: FinanceBook, operation: { accountId: string; 
   if (operation.cardId) reference(book.cards, operation.cardId, 'Cartão');
 }
 
+function validateCategoryType(type: unknown): asserts type is CategoryType {
+  if (!['project', 'unexpected', 'leisure', 'recurring', 'extra', 'custom'].includes(type as string)) throw new TypeError('Tipo de categoria inválido.');
+}
+
+function validateOperationPaymentMethod(book: FinanceBook, operation: Pick<FinanceBook['operations'][number], 'direction' | 'accountId' | 'cardId' | 'paymentMethod'>): void {
+  if (operation.paymentMethod === undefined) return;
+  if (!isMovementPaymentMethod(operation.paymentMethod)) throw new TypeError('Forma de pagamento inválida.');
+  const account = reference(book.accounts, operation.accountId, 'Conta');
+  if ((operation.paymentMethod === 'physical-cash') !== (account.moneyType === 'physical')) throw new TypeError('Forma de pagamento incompatível com a conta escolhida.');
+  if ((operation.paymentMethod === 'credit-card') !== (operation.cardId !== null)) throw new TypeError('Forma de crédito precisa corresponder ao cartão cadastrado.');
+  if ((operation.paymentMethod === 'debit' || operation.paymentMethod === 'credit-card') && operation.direction !== 'expense') throw new TypeError('Esta forma de pagamento só vale para despesas.');
+  if (operation.paymentMethod === 'digital-other' && operation.direction !== 'income') throw new TypeError('Outro digital só vale para entradas.');
+}
+
 function includeUnassignedCashMonth(book: FinanceBook, movement: Movement): void {
   if (book.accounts.length > 0 || movement.accountId) return;
   const cashDate = movement.settledOn ?? movement.plannedSettlementOn;
@@ -62,11 +83,12 @@ function createOperation(book: FinanceBook, input: OperationInput, context: Comm
     id: input.id, title: input.title, currency: 'BRL' as const, direction: input.direction,
     amountMinor: input.amountMinor, baselineAmountMinor: input.amountMinor, nature: input.nature,
     occurredOn: input.occurredOn, expectedOn: input.expectedOn, accountId: input.accountId,
-    categoryId: input.categoryId, projectId: input.projectId, cardId: input.cardId,
+    categoryId: input.categoryId, projectId: input.projectId, cardId: input.cardId, paymentMethod: input.paymentMethod,
     planId: null, recurrenceKey: null,
     occurredTime: input.occurredTime ?? null,
   };
   if (operation.occurredOn) actualDate(operation.occurredOn, context);
+  validateOperationPaymentMethod(book, operation);
   fresh(book.operations, operation);
   const installments = allocateMinor(input.amountMinor, input.installmentCount);
   installments.forEach((amountMinor, index) => {
@@ -85,7 +107,7 @@ function createOperation(book: FinanceBook, input: OperationInput, context: Comm
       const amountMinor = Math.min(remaining, obligation.amountMinor);
       if (amountMinor > 0) book.settlements.push({ id: `${input.id}:initial:${obligation.position}`,
         obligationId: obligation.id, amountMinor, accountId: input.accountId, settledOn: input.settledOn,
-        method: 'cash', creditRefundId: null });
+        method: 'cash', creditRefundId: null, paymentMethod: input.paymentMethod });
       if (amountMinor > 0) book.settlements.at(-1)!.settledTime = input.settledTime ?? null;
       remaining -= amountMinor;
     }
@@ -105,7 +127,7 @@ function promote(book: FinanceBook, movementId: string, context: CommandContext)
     projectId: movement.projectId, cardId: movement.cardId, dueOn: movement.plannedSettlementOn ?? movement.settledOn!,
     installmentCount: 1, shortMonthPolicy: 'last-day',
     initialPaidMinor: movement.nature === 'realized' ? movement.amountMinor : 0, settledOn: movement.settledOn,
-    occurredTime: movement.occurredTime, settledTime: movement.settledTime,
+    occurredTime: movement.occurredTime, settledTime: movement.settledTime, paymentMethod: movement.paymentMethod,
   }, context);
   book.movements = book.movements.filter((entry) => entry.id !== movementId);
 }
@@ -183,6 +205,9 @@ export function validateBook(book: FinanceBook): void {
       if (preference.value !== 'device') {
         try { new Intl.DateTimeFormat('pt-BR', { timeZone: preference.value }); } catch { throw new TypeError('Informe um fuso IANA válido ou device.'); }
       }
+    } else if (preference.id === 'profile-name') {
+      if (typeof preference.value !== 'string' || preference.value.length > 50 || preference.value.trim() !== preference.value
+        || containsControlCharacters(preference.value)) throw new TypeError('Nome de perfil inválido.');
     } else throw new TypeError('Preferência não reconhecida.');
   }
   for (const movement of book.movements) {
@@ -202,13 +227,18 @@ export function validateBook(book: FinanceBook): void {
     if (account.kind === 'investment' && account.eligible) throw new TypeError('Investimento não é caixa livre.');
     if (monthOf(account.openingOn) !== book.openingMonth || !account.openingOn.endsWith('-01')) throw new TypeError('Informe a abertura no início do livro.');
   }
-  for (const record of [...book.categories, ...book.projects, ...book.cards, ...book.stockItems, ...book.assets, ...book.tools]) required(record.name, 'nome');
+  for (const category of book.categories) {
+    required(category.name, 'nome');
+    if (category.type !== undefined) validateCategoryType(category.type);
+  }
+  for (const record of [...book.projects, ...book.cards, ...book.stockItems, ...book.assets, ...book.tools]) required(record.name, 'nome');
   for (const operation of book.operations) {
     required(operation.title, 'descrição');
     operationReferences(book, operation);
     integer(operation.amountMinor, 'Total', true); integer(operation.baselineAmountMinor, 'Previsão-base', true);
     if (operation.currency !== 'BRL' || !['forecast', 'commitment'].includes(operation.nature)
       || !['income', 'expense'].includes(operation.direction) || (operation.cardId && operation.direction !== 'expense')) throw new TypeError('Operação inválida.');
+    validateOperationPaymentMethod(book, operation);
     for (const date of [operation.occurredOn, operation.expectedOn]) if (date !== null) validateCivilDate(date, 'Data da operação');
     validateOptionalTime(operation.occurredTime, operation.occurredOn);
     const obligations = book.obligations.filter((entry) => entry.operationId === operation.id);
@@ -230,8 +260,16 @@ export function validateBook(book: FinanceBook): void {
     validateOptionalTime(payment.settledTime, payment.settledOn);
     if (payment.method === 'cash') {
       if (!payment.accountId || reference(book.accounts, payment.accountId, 'Conta').kind !== 'cash' || payment.creditRefundId) throw new TypeError('Conta de pagamento inválida.');
+      if (payment.paymentMethod !== undefined) {
+        if (!isMovementPaymentMethod(payment.paymentMethod) || payment.paymentMethod === 'credit-card') throw new TypeError('Forma de liquidação inválida.');
+        const account = reference(book.accounts, payment.accountId, 'Conta');
+        const operation = reference(book.operations, reference(book.obligations, payment.obligationId, 'Obrigação').operationId, 'Operação');
+        if ((payment.paymentMethod === 'physical-cash') !== (account.moneyType === 'physical')) throw new TypeError('Forma de liquidação incompatível com a conta.');
+        if (payment.paymentMethod === 'debit' && operation.direction !== 'expense') throw new TypeError('Débito só vale para despesas.');
+        if (payment.paymentMethod === 'digital-other' && operation.direction !== 'income') throw new TypeError('Outro digital só vale para entradas.');
+      }
     } else if (payment.method === 'card-credit') {
-      if (!payment.creditRefundId || payment.accountId !== null) throw new TypeError('Aplicação de crédito inválida.');
+      if (!payment.creditRefundId || payment.accountId !== null || payment.paymentMethod !== undefined) throw new TypeError('Aplicação de crédito inválida.');
       const refund = reference(book.refunds, payment.creditRefundId, 'Crédito');
       const operation = reference(book.operations, reference(book.obligations, payment.obligationId, 'Obrigação').operationId, 'Compra');
       if (refund.status !== 'received' || refund.receivedOn! > payment.settledOn || refund.destination !== 'card' || refund.cardId !== operation.cardId) throw new TypeError('Crédito incompatível com a compra ou ainda indisponível na data da liquidação.');
@@ -389,7 +427,12 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       if (previousAccount && (previousAccount.kind !== command.account.kind || previousAccount.moneyType !== command.account.moneyType)) throw new TypeError('Tipo e meio de uma conta existente não podem ser reescritos.');
       put(next.accounts, command.account); break;
     }
-    case 'save-category': put(next.categories, command.category); break;
+    case 'save-category': {
+      const category = { ...command.category, type: command.category.type ?? 'custom' };
+      validateCategoryType(category.type);
+      put(next.categories, category);
+      break;
+    }
     case 'save-project': put(next.projects, command.project); break;
     case 'save-card': put(next.cards, command.card); break;
     case 'create-operation': createOperation(next, command.operation, context); break;
@@ -412,6 +455,7 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       if (command.kind === 'confirm-operation') Object.assign(operation, { amountMinor: command.amountMinor, occurredOn: command.occurredOn, nature: 'commitment' });
       else Object.assign(operation, { title: command.title, amountMinor: command.amountMinor, occurredOn: command.occurredOn,
         expectedOn: command.expectedOn, accountId: command.accountId, categoryId: command.categoryId, projectId: command.projectId });
+      if (command.kind === 'revise-operation' && command.paymentMethod !== undefined) operation.paymentMethod = command.paymentMethod;
       operation.occurredTime = command.occurredTime === undefined ? command.occurredOn ? operation.occurredTime ?? null : null : command.occurredTime;
       break;
     }
@@ -452,7 +496,11 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
     }
     case 'pay-invoice': {
       monthAtOffset(command.month, 0); actualDate(command.settledOn, context);
-      nonnegative(command.amountMinor, 'Pagamento'); reference(next.accounts, command.accountId, 'Conta');
+      nonnegative(command.amountMinor, 'Pagamento');
+      const paymentAccount = reference(next.accounts, command.accountId, 'Conta');
+      if (paymentAccount.kind !== 'cash' || paymentAccount.moneyType !== 'digital') throw new TypeError('Pague a fatura usando uma conta digital de caixa.');
+      if (command.paymentMethod !== undefined && (!isMovementPaymentMethod(command.paymentMethod)
+        || !['debit', 'pix', 'transfer', 'digital-other'].includes(command.paymentMethod))) throw new TypeError('Forma de pagamento de fatura inválida.');
       const invoice = invoiceSummary(next, command.cardId, command.month, command.settledOn);
       if (command.amountMinor > invoice.payableMinor) throw new RangeError('Pagamento maior que a fatura após créditos.');
       let cash = command.amountMinor;
@@ -467,7 +515,8 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
         }
         const amountMinor = Math.min(cash, remainingMinor(next, obligation));
         if (amountMinor > 0) next.settlements.push({ id: `${context.requestId}:cash:${obligation.id}`, obligationId: obligation.id,
-          amountMinor, accountId: command.accountId, settledOn: command.settledOn, method: 'cash', creditRefundId: null });
+          amountMinor, accountId: command.accountId, settledOn: command.settledOn, method: 'cash', creditRefundId: null,
+          paymentMethod: command.paymentMethod });
         cash -= amountMinor;
       }
       if (command.amountMinor === 0 && invoice.creditMinor === 0) throw new RangeError('Informe um pagamento ou crédito disponível.');
@@ -629,6 +678,13 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       integer(command.count, 'Usos adicionais', true); const tool = reference(next.tools, command.toolId, 'Ferramenta'); tool.uses = sumMinor([tool.uses, command.count]); break;
     }
     case 'set-cushion': next.cushionMinor = command.amountMinor; break;
+    case 'set-profile-name': {
+      if (typeof command.name !== 'string' || command.name.trim().length > 50 || containsControlCharacters(command.name)) {
+        throw new TypeError('O nome do perfil deve ter até 50 caracteres.');
+      }
+      put(next.preferences, { id: 'profile-name', value: command.name.trim() });
+      break;
+    }
     case 'set-preferences':
       put(next.preferences, { id: 'time-zone', value: command.timeZone });
       put(next.preferences, { id: 'safe-horizon', value: command.horizon });

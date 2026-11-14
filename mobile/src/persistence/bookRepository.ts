@@ -1,5 +1,5 @@
 import { BOOK_TABLES, validateBook } from '../domain/bookCommands.ts';
-import { emptyBook, type FinanceBook } from '../domain/book.ts';
+import { DEFAULT_CATEGORIES, emptyBook, type Category, type FinanceBook } from '../domain/book.ts';
 
 export type SqlValue = string | number | null;
 export interface BookDatabase {
@@ -52,9 +52,36 @@ function createSchemaV1(database: BookDatabase): void {
       payload TEXT NOT NULL CHECK(json_valid(payload)))`);
 }
 
+function seedDefaultCategories(database: BookDatabase): void {
+  const rows = database.getAllSync<{ id: string; payload: string }>('SELECT id, payload FROM categories ORDER BY rowid');
+  const categories = rows.map((row) => ({ id: row.id, value: JSON.parse(row.payload) as Category }));
+  const byName = new Map(categories.map((entry) => [entry.value.name.trim().toLocaleLowerCase('pt-BR'), entry]));
+  const byId = new Map(categories.map((entry) => [entry.id, entry]));
+  for (const preset of DEFAULT_CATEGORIES) {
+    const existing = byName.get(preset.name.trim().toLocaleLowerCase('pt-BR'));
+    if (existing) {
+      if (!existing.value.type) {
+        const updated = { ...existing.value, type: preset.type };
+        database.runSync('UPDATE categories SET payload = ? WHERE id = ?', JSON.stringify(updated), existing.id);
+      }
+      continue;
+    }
+    const sameId = byId.get(preset.id);
+    if (sameId) {
+      if (!sameId.value.type) {
+        const updated = { ...sameId.value, type: preset.type };
+        database.runSync('UPDATE categories SET payload = ? WHERE id = ?', JSON.stringify(updated), sameId.id);
+      }
+      continue;
+    }
+    database.runSync('INSERT INTO categories (id, payload) VALUES (?, ?)', preset.id, JSON.stringify(preset));
+  }
+}
+
 /** Add new, numbered, transactional migrations here; never rewrite an existing migration. */
 const SCHEMA_MIGRATIONS: readonly { version: number; apply(database: BookDatabase): void }[] = [
   { version: 1, apply: createSchemaV1 },
+  { version: 2, apply: seedDefaultCategories },
 ];
 
 function sameJson(left: unknown, right: unknown): boolean {

@@ -55,8 +55,46 @@ Também incluídos: [AGENTS.md](AGENTS.md), [CHANGELOG.md](CHANGELOG.md), `diagr
 
 ## Implementação
 
-O [aplicativo mobile](mobile/README.md) mantém Início, Movimentações e Visões e acrescenta **Organizar**: compras, parcelas, pagamentos parciais e correções, faturas, reembolsos vinculados, contas, transferências, reservas, aquisições, recorrências e exceções, categorias, orçamentos, estoque, custos manuais de produção, investimentos, ferramentas, caixa diário e histórico. Tudo é registro manual; não há integração bancária ou transação externa.
+O [aplicativo mobile](mobile/README.md) tem Início, Movimentações, Visões, Organizar e Perfil. Perfil reúne a identidade local, edição do nome de exibição, segurança e backup. Organizar contém compras, parcelas, pagamentos parciais e correções, faturas, reembolsos vinculados, contas, transferências, reservas, aquisições, recorrências e exceções, categorias tipadas, orçamentos, estoque, custos manuais de produção, investimentos, ferramentas, caixa diário e histórico. Os registros distinguem débito, Pix, transferência, dinheiro físico e cartões cadastrados; dinheiro físico compõe o saldo consolidado e tem subtotal próprio. Tudo é registro manual; não há integração bancária ou transação externa.
 
 O domínio usa centavos inteiros, quantidades exatas e comandos atômicos/idempotentes. O modo nativo usa repositório transacional com FKs, verificação SQLCipher antes de acessar dados, chave protegida por senha/biometria e backup autenticado portátil. O navegador oferece somente demonstração em memória. CSV é relatório sem cifra e não substitui o backup completo.
+
+## Rodar e atualizar no emulador do Android Studio
+
+Instale Node.js 22.13 ou mais recente, npm, Android Studio com Android SDK/Platform Tools e um JDK. No Android Studio, abra **Tools → Device Manager** e inicie um AVD. No terminal, confirme que o `adb` o reconhece:
+
+```sh
+adb devices
+```
+
+Na primeira execução, ou depois de alterar dependências/configuração nativa, gere e instale o development build próprio (Expo Go não inclui SQLCipher):
+
+```sh
+cd mobile
+npm ci --ignore-scripts
+node scripts/expo.mjs prebuild --platform android --no-install
+node scripts/expo.mjs run:android
+```
+
+Para alterações somente em JavaScript/TypeScript, com o development build já instalado, inicie o Metro e abra o app no AVD:
+
+```sh
+cd mobile
+npm run android
+```
+
+O Fast Refresh aplica alterações de interface e lógica enquanto o Metro está ativo. Alterações em módulos nativos, plugins ou configuração do app exigem repetir `prebuild` e `run:android`.
+
+Para criar e instalar um APK release local no emulador:
+
+```sh
+cd mobile/android
+./gradlew --no-daemon -PreactNativeArchitectures=arm64-v8a,x86_64 assembleRelease
+adb devices
+adb install -r app/build/outputs/apk/release/app-release.apk
+adb shell monkey -p com.myfinance.mobiletest 1
+```
+
+`adb install -r` atualiza o app mantendo os dados quando pacote e assinatura são compatíveis. Não desinstale o app se precisar preservar o cofre local. O release local usa assinatura de debug e serve para validação pessoal, não distribuição. A primeira abertura de uma versão pode executar migrations no banco; a migration v2 atual foi testada com dados sintéticos e aguarda revisão humana antes de ser aplicada ao perfil pessoal do emulador. Consulte [docs/20](docs/20-implementacao-registros-locais.md) antes de atualizar esse perfil.
 
 Testes locais cobrem regras, persistência SQLite sintética, rollback, backup e interface. A **POC nativa de segurança** e a revisão humana continuam obrigatórias antes de dados reais: build/aparelho com SQLCipher, biometria, bloqueio, interrupções e recuperação em outro dispositivo. A matriz e as evidências estão em [20 — Implementação dos registros locais](docs/20-implementacao-registros-locais.md). Não há APK validado para distribuição nesta entrega.

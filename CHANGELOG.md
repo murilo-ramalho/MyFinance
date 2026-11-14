@@ -1,12 +1,32 @@
 ﻿# Changelog da especificação
 
+## Perfil e identidade visual — 14/11/2026
+
+- Nova aba Perfil com nome de exibição, usuário local, atalhos de segurança/backup e ação para sair bloqueando a sessão.
+- O nome de exibição é uma preferência do livro cifrado, validada e auditada. O identificador de acesso permanece inalterado; não há migration de coluna SQLite.
+- Paleta compartilhada aplicada à navegação, formulários, telas de acesso, cartões e modais; barra inferior ajustada para cinco abas.
+- Verificação atual: 157 testes passaram (111 Node, 46 interface), além de typecheck e lint.
+- APK release ARM64+x86_64 com Perfil compilado e assinatura v2 verificada; não instalado no emulador antes da revisão humana da migration v2.
+
+## Categorias, formas de pagamento e caixa físico — 14/11/2026
+
+- Perfil local inclui tipos de categoria Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra; projeto concreto continua como vínculo separado. Migrations numeradas adicionam essas classificações sem trocar IDs, vínculos ou movimentos existentes.
+- Um seletor único de movimentação substitui o seletor duplicado de tipo de dinheiro: débito, Pix, transferência, dinheiro físico e cartões cadastrados; entradas incluem Pix, transferência, outro digital e dinheiro físico.
+- Dinheiro físico continua compondo o saldo consolidado e ganha rótulo/subtotal separado. Pagamentos reais guardam a forma usada; forma digital não duplica o efeito no caixa.
+- Exportação CSV inclui forma de pagamento e importação continua aceitando o cabeçalho anterior.
+- Migration SQLite v2 testada em banco sintético com rollback e preservação de vínculos. Não aplicada ao banco do emulador; revisão humana obrigatória antes de desbloquear/atualizar esse banco.
+- Verificação após a mudança de categorias e formas: 155 testes passaram (110 Node, 45 interface), além de typecheck e lint.
+- APK release ARM64+x86_64 compilado e assinatura verificada em `mobile/android/app/build/outputs/apk/release/app-release.apk`; não instalado no emulador antes da revisão da migration.
+
 ## Persistência incremental e migrations — 14/11/2026
 
 - Perfil local começa sem conta financeira nem saldo de abertura; entradas e saídas sem conta individual formam o saldo consolidado. O histórico vazio exibe saldo zero e orienta o primeiro registro.
 - Reservas podem proteger o caixa geral sem criar conta individual; o caixa diário passa a iniciar pelo saldo consolidado registrado.
+- Adicionada `expo-symbols` compatível com o SDK 58; a navegação e a ação de adicionar usam símbolos nativos com rótulos acessíveis.
+- Formulários e detalhes ganharam botão `×` no topo para fechar sem salvar, com rótulos acessíveis.
 - Comandos financeiros passaram a gravar somente as linhas alteradas, mantendo auditoria, idempotência e revisão na mesma transação. Criação e restauração continuam atômicas.
-- A inicialização passou a aplicar migrations SQLite numeradas e transacionais; a versão atual segue em v1.
-- Contagem corrigida e verificada: 149 testes (106 Node e 43 interface), todos passaram nesta sessão. Foram adicionados testes de escrita incremental, rollback, recuperação do livro inicial interrompido e saldo/projeção sem conta individual.
+- A inicialização passou a aplicar migrations SQLite numeradas e transacionais; o framework foi introduzido na v1, e a v2 atual acrescenta as categorias padrão (detalhada acima).
+- Contagem corrigida e verificada: 150 testes (106 Node e 44 interface), todos passaram nesta sessão. Foram adicionados testes de escrita incremental, rollback, recuperação do livro inicial interrompido, saldo/projeção sem conta individual e fechamento pelo `×`.
 - Build Android release ARM64+x86_64 passou e abriu no emulador; o manifesto não solicita `INTERNET` nem `ACCESS_LOCAL_NETWORK`. A prova nativa no emulador validou SQLCipher, chave incorreta/ausente, reabertura e backup adulterado; biometria e interrupções ainda precisam de revisão manual. O APK usa assinatura de debug e não serve para distribuição.
 
 ## Registros locais e operações — 04/11/2026

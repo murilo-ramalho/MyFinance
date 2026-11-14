@@ -1,14 +1,15 @@
 import { useRef, useState } from 'react';
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import type { AcquisitionPlan, CommandContext, FinanceBook, FinanceCommand, Obligation, Operation, OperationInput, ProductionCost } from '../domain/book';
+import { CATEGORY_TYPE_LABELS, type AcquisitionPlan, type CategoryType, type CommandContext, type FinanceBook, type FinanceCommand, type Obligation, type Operation, type OperationInput, type ProductionCost } from '../domain/book';
 import { accountBalance, assetPosition, bookMovements, budgetSummary, invoiceSummary, monthEnd, operationPaidMinor, paidMinor,
   productionSummary, protectedMinor, remainingMinor, stockPosition, toolCostPerUse, financialPosition, dailyCashForecast, recurrenceCancellationPreview, obligationStatus, acquisitionSimulationPreview, reserveAvailability } from '../domain/bookSelectors';
 import { brlInputFromMinor, formatBrl, parseBrlToMinor } from '../domain/money';
 import { formatBrazilianDate, parseBrazilianDate } from '../domain/dates';
 import { formatQuantity, parseQuantity } from '../domain/exact';
-import { monthAtOffset, monthOf, type CivilDate } from '../domain/movements';
+import { isMovementPaymentMethod, monthAtOffset, monthOf, moneyTypeForPaymentMethod, paymentMethodForMovement, paymentMethodLabel, type CivilDate, type MovementPaymentMethod } from '../domain/movements';
 import { addDays, expandRecurrence, type RecurrenceRule } from '../domain/recurrences';
 import { RecordEditor, type EditorDefinition, type EditorField } from './RecordEditor';
+import { palette } from './theme';
 import { exportMovementsCsv, previewMovementsCsv, type CsvPreview } from '../application/movementCsv';
 import { deviceToday } from '../platform/deviceDate';
 
@@ -92,7 +93,18 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
   const accounts = book.accounts.filter((entry) => entry.kind === 'cash');
   const accountField = (key = 'account', value?: string): EditorField => ({ key, label: key === 'from' ? 'Conta de origem' : key === 'to' ? 'Conta de destino' : 'Conta', value: value ?? accounts[0]?.id ?? '', choices: choices(key === 'from' || key === 'to' ? book.accounts : accounts) });
   const projectField = (value?: string | null): EditorField => ({ key: 'project', label: 'Projeto', value: value ?? '', choices: choices(book.projects, true) });
-  const categoryField = (value?: string | null): EditorField => ({ key: 'category', label: 'Categoria', value: value ?? '', choices: choices(book.categories, true) });
+  const categoryChoiceLabel = (category: FinanceBook['categories'][number]) => {
+    const type = category.type ?? 'custom';
+    return category.name === CATEGORY_TYPE_LABELS[type] || type === 'custom' ? category.name : `${category.name} · ${CATEGORY_TYPE_LABELS[type]}`;
+  };
+  const categoryField = (value?: string | null): EditorField => ({ key: 'category', label: 'Categoria', value: value ?? '', choices: [optional, ...book.categories.map((category) => ({ value: category.id, label: categoryChoiceLabel(category) }))] });
+  const paymentOptions: { value: MovementPaymentMethod; label: string }[] = [
+    { value: 'debit', label: 'Débito' }, { value: 'pix', label: 'Pix' }, { value: 'transfer', label: 'Transferência' },
+    { value: 'physical-cash', label: 'Dinheiro físico' }, { value: 'digital-other', label: 'Outro digital' },
+  ];
+  const operationMethod = (operation: Operation): MovementPaymentMethod => operation.paymentMethod
+    ?? (operation.cardId ? 'credit-card' : book.accounts.find((entry) => entry.id === operation.accountId)?.moneyType === 'physical'
+      ? 'physical-cash' : operation.direction === 'expense' ? 'debit' : 'digital-other');
   const todayText = formatBrazilianDate(today);
   const operationFields = (existing?: Operation, plan?: AcquisitionPlan): EditorField[] => [
     { key: 'title', label: 'Descrição do registro', value: existing?.title ?? plan?.title ?? '' },
@@ -105,6 +117,11 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
     { key: 'occurredTime', label: 'Hora conhecida do fato, opcional', value: existing?.occurredTime ?? '', hint: 'HH:MM. Deixe vazia quando não souber.' },
     { key: 'expected', label: 'Data prevista do evento', value: existing?.expectedOn ? formatBrazilianDate(existing.expectedOn) : '' },
     accountField('account', existing?.accountId), categoryField(existing?.categoryId), projectField(existing?.projectId ?? plan?.projectId),
+    { key: 'paymentMethod', label: existing?.direction === 'income' ? 'Forma de recebimento' : 'Forma de pagamento',
+      value: existing ? operationMethod(existing) : 'debit',
+      hint: 'Dinheiro físico entra no total e fica separado do digital. Para crédito, selecione um cartão cadastrado.',
+      choices: existing?.cardId ? [{ value: 'credit-card', label: `Crédito · ${book.cards.find((card) => card.id === existing.cardId)?.name ?? 'Cartão'}` }]
+        : paymentOptions },
     { key: 'card', label: 'Cartão de crédito', value: existing?.cardId ?? '', choices: choices(book.cards, true), readOnly: !!existing },
     ...(!existing ? [
       { key: 'due', label: 'Primeiro vencimento', value: todayText },
@@ -118,6 +135,7 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
     id: operationId, title: values.title.trim(), direction: values.direction as 'income' | 'expense', amountMinor: amount(values.amount),
     nature: values.nature as 'forecast' | 'commitment', occurredOn: date(values.occurred, false), expectedOn: date(values.expected, false),
     accountId: values.account, categoryId: values.category || null, projectId: values.project || null, cardId: values.card || null,
+    paymentMethod: values.card ? 'credit-card' : values.paymentMethod as MovementPaymentMethod,
     dueOn: date(values.due)!, installmentCount: positiveInteger(values.count), shortMonthPolicy: 'last-day',
     initialPaidMinor: values.paid.trim() ? amount(values.paid) : 0, settledOn: values.paid.trim() ? date(values.settled) : null,
     occurredTime: values.occurredTime.trim() || null, settledTime: values.settledTime.trim() || null,
@@ -129,7 +147,8 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
       submit: (values) => {
         if (existing) execute({ kind: 'revise-operation', operationId, title: values.title.trim(), amountMinor: amount(values.amount),
           occurredOn: date(values.occurred, false), expectedOn: date(values.expected, false), accountId: values.account,
-          categoryId: values.category || null, projectId: values.project || null, occurredTime: values.occurredTime.trim() || null }, request);
+          categoryId: values.category || null, projectId: values.project || null, occurredTime: values.occurredTime.trim() || null,
+          paymentMethod: values.card ? 'credit-card' : values.paymentMethod as MovementPaymentMethod }, request);
         // Existing payment dates/times are edited only through their payment record.
         else execute(plan ? { kind: 'convert-plan', planId: plan.id, operation: operationInput(values, operationId) }
           : { kind: 'create-operation', operation: operationInput(values, operationId) }, request);
@@ -138,11 +157,27 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
   };
   const recordPayment = (obligation: Obligation) => {
     const request = id('payment');
+    const operation = book.operations.find((entry) => entry.id === obligation.operationId)!;
+    const suggestedAccount = book.accounts.find((entry) => entry.id === operation.accountId);
+    const paymentMethods = operation.direction === 'expense'
+      ? paymentOptions.filter((entry) => entry.value !== 'digital-other')
+      : paymentOptions.filter((entry) => entry.value !== 'debit');
+    const suggestedMethod = suggestedAccount?.moneyType === 'physical' ? 'physical-cash' : operation.direction === 'expense' ? 'debit' : 'transfer';
     open({ title: 'Registrar pagamento ou recebimento', note: `Em aberto: ${formatBrl(remainingMinor(book, obligation))}. O vencimento original será preservado.`,
       fields: [{ key: 'amount', label: 'Valor efetivo', value: inputMoney(remainingMinor(book, obligation)) },
-        { key: 'date', label: 'Data efetiva', value: todayText }, { key: 'time', label: 'Hora efetiva, opcional', value: '' }, accountField()],
-      submit: (values) => execute({ kind: 'settle', settlement: { id: request, obligationId: obligation.id,
-        amountMinor: amount(values.amount), settledOn: date(values.date)!, settledTime: values.time.trim() || null, accountId: values.account, method: 'cash', creditRefundId: null } }, request) });
+        { key: 'date', label: 'Data efetiva', value: todayText }, { key: 'time', label: 'Hora efetiva, opcional', value: '' },
+        { key: 'paymentMethod', label: operation.direction === 'expense' ? 'Forma de pagamento' : 'Forma de recebimento', value: suggestedMethod, choices: paymentMethods },
+        accountField('account', operation.accountId)],
+      submit: (values) => {
+        const paymentMethod = values.paymentMethod as MovementPaymentMethod;
+        const selectedAccount = book.accounts.find((entry) => entry.id === values.account && entry.kind === 'cash');
+        if (!isMovementPaymentMethod(paymentMethod) || !selectedAccount || moneyTypeForPaymentMethod(paymentMethod) !== selectedAccount.moneyType) {
+          throw new Error('Escolha uma forma de movimentação que corresponda à conta.');
+        }
+        execute({ kind: 'settle', settlement: { id: request, obligationId: obligation.id,
+          amountMinor: amount(values.amount), settledOn: date(values.date)!, settledTime: values.time.trim() || null, accountId: values.account,
+          method: 'cash', creditRefundId: null, paymentMethod } }, request);
+      } });
   };
   const refund = (operation: Operation) => {
     const request = id('refund');
@@ -246,12 +281,17 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
       </Card>)}
       {book.cards.map((card) => {
         const month = monthOf(today); const invoice = invoiceSummary(book, card.id, month);
+        const digitalAccounts = accounts.filter((account) => account.moneyType === 'digital');
         return <Card key={card.id} title={`${card.name} · fatura de ${month}`}>
           <Text>Em aberto {formatBrl(invoice.remainingMinor)} · créditos {formatBrl(invoice.creditMinor)}</Text>
           <Action label={`Registrar pagamento da fatura de ${card.name}`} onPress={() => {
             const request = id('invoice'); open({ title: 'Registrar pagamento de fatura', note: 'O aplicativo só registra o pagamento que você informar.',
-              fields: [{ key: 'month', label: 'Mês da fatura (AAAA-MM)', value: month }, { key: 'amount', label: 'Valor pago em dinheiro', value: inputMoney(invoice.payableMinor) }, { key: 'date', label: 'Data do pagamento', value: todayText }, accountField()],
-              submit: (values) => execute({ kind: 'pay-invoice', cardId: card.id, month: values.month as `${number}-${number}`, amountMinor: amount(values.amount, true), accountId: values.account, settledOn: date(values.date)! }, request) });
+              fields: [{ key: 'month', label: 'Mês da fatura (AAAA-MM)', value: month }, { key: 'amount', label: 'Valor pago em dinheiro', value: inputMoney(invoice.payableMinor) },
+                { key: 'date', label: 'Data do pagamento', value: todayText },
+                { key: 'paymentMethod', label: 'Forma de pagamento', value: 'transfer', choices: paymentOptions.filter((entry) => ['debit', 'pix', 'transfer'].includes(entry.value)) },
+                { key: 'account', label: 'Conta digital', value: digitalAccounts[0]?.id ?? '', choices: choices(digitalAccounts) }],
+              submit: (values) => execute({ kind: 'pay-invoice', cardId: card.id, month: values.month as `${number}-${number}`, amountMinor: amount(values.amount, true),
+                accountId: values.account, settledOn: date(values.date)!, paymentMethod: values.paymentMethod as MovementPaymentMethod }, request) });
           }} />
         </Card>;
       })}
@@ -430,9 +470,18 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
       </>}
     </> : null}
     {panel === 'categories' ? <>
-      <Text style={ws.note}>Categoria descreve o motivo do registro. Projeto identifica a atividade. São campos independentes.</Text>
-      <Action label="Nova categoria" onPress={() => { const request = id('category'); open({ title: 'Categoria', fields: [{ key: 'name', label: 'Nome da categoria' }], submit: (values) => execute({ kind: 'save-category', category: { id: request, name: values.name.trim() } }, request) }); }} />
-      {book.categories.map((category) => <Card key={category.id} title={category.name}><Action label={`Renomear ${category.name}`} onPress={() => { const request = id('rename-category'); open({ title: 'Editar categoria', fields: [{ key: 'name', label: 'Nome da categoria', value: category.name }], submit: (values) => execute({ kind: 'save-category', category: { ...category, name: values.name.trim() } }, request) }); }} /></Card>)}
+      <Text style={ws.note}>Categoria classifica o tipo do registro. Projeto específico continua como vínculo separado; mudar categoria não altera saldo.</Text>
+      <Action label="Nova categoria" onPress={() => { const request = id('category'); open({ title: 'Categoria', fields: [
+        { key: 'name', label: 'Nome da categoria' },
+        { key: 'type', label: 'Tipo de categoria', value: 'custom', choices: Object.entries(CATEGORY_TYPE_LABELS).map(([value, label]) => ({ value, label })) },
+      ], submit: (values) => execute({ kind: 'save-category', category: { id: request, name: values.name.trim(), type: values.type as CategoryType } }, request) }); }} />
+      {book.categories.map((category) => { const type = category.type ?? 'custom'; return <Card key={category.id} title={category.name}>
+        <Text style={ws.note}>Tipo: {CATEGORY_TYPE_LABELS[type]}</Text>
+        <Action label={`Editar ${category.name}`} onPress={() => { const request = id('rename-category'); open({ title: 'Editar categoria', fields: [
+          { key: 'name', label: 'Nome da categoria', value: category.name },
+          { key: 'type', label: 'Tipo de categoria', value: type, choices: Object.entries(CATEGORY_TYPE_LABELS).map(([value, label]) => ({ value, label })) },
+        ], submit: (values) => execute({ kind: 'save-category', category: { ...category, name: values.name.trim(), type: values.type as CategoryType } }, request) }); }} />
+      </Card>; })}
     </> : null}
     {panel === 'audit' ? <>
       <Text style={ws.note}>Cada alteração conserva seus registros anteriores. O histórico é salvo no livro local protegido.</Text>
@@ -480,7 +529,14 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
     </> : null}
     {selected ? <Modal visible={editor === null} transparent animationType="slide" onRequestClose={() => onSelectOperation(null)} testID="operation-details">
       <View style={ws.backdrop}><View style={ws.detailSheet}><ScrollView contentContainerStyle={ws.detailContent} keyboardShouldPersistTaps="handled">
-        <Text style={ws.title}>{selected.title}</Text><Text>Total {formatBrl(selected.amountMinor)} · previsão-base {formatBrl(selected.baselineAmountMinor)}</Text>
+        <View style={ws.detailHeader}>
+          <Text style={ws.title}>{selected.title}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Fechar detalhes" testID="operation-details-dismiss"
+            onPress={() => onSelectOperation(null)} style={ws.panelPickerClose}>
+            <Text style={ws.panelPickerCloseText}>×</Text>
+          </Pressable>
+        </View>
+        <Text>Total {formatBrl(selected.amountMinor)} · previsão-base {formatBrl(selected.baselineAmountMinor)}</Text>
         <Text style={ws.note}>{selected.occurredOn ? `Fato em ${formatBrazilianDate(selected.occurredOn)}` : 'Data do fato ainda não informada'}</Text>
         <Action label="Editar registro" onPress={() => openOperation(selected)} />
         {selected.nature === 'forecast' ? <Action label="Confirmar compra ou compromisso" onPress={() => { const request = id('confirm-operation'); open({ title: 'Confirmar previsão', note: 'A confirmação cria o compromisso, sem presumir pagamento. A previsão-base permanece no histórico.',
@@ -498,10 +554,19 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
             <Action label={`Dispensar somente parcela ${obligation.position}`} onPress={() => waive([obligation])} />
           </> : null}
           {book.settlements.filter((entry) => entry.obligationId === obligation.id).map((payment) => <View key={payment.id} style={ws.part}>
-            <Text>{formatBrl(payment.amountMinor)} em {formatBrazilianDate(payment.settledOn)}{payment.settledTime ? ` ${payment.settledTime}` : ''} · {payment.method === 'cash' ? 'dinheiro' : 'crédito no cartão'}</Text>
+            <Text>{formatBrl(payment.amountMinor)} em {formatBrazilianDate(payment.settledOn)}{payment.settledTime ? ` ${payment.settledTime}` : ''} · {payment.method === 'cash'
+              ? paymentMethodLabel(payment.paymentMethod ?? paymentMethodForMovement({ direction: selected.direction,
+                moneyType: book.accounts.find((entry) => entry.id === payment.accountId)?.moneyType ?? 'digital', cardId: null }))
+              : 'Crédito aplicado na fatura'}</Text>
             {payment.method === 'cash' ? <Action label={`Corrigir pagamento de ${formatBrl(payment.amountMinor)}`} onPress={() => { const request = id('correct-payment'); open({ title: 'Corrigir erro no pagamento', note: 'Para dinheiro devolvido, registre reembolso. Correção é para erro de cadastro.', fields: [
-              { key: 'amount', label: 'Valor correto', value: inputMoney(payment.amountMinor) }, { key: 'date', label: 'Data correta', value: formatBrazilianDate(payment.settledOn) }, { key: 'time', label: 'Hora efetiva, opcional', value: payment.settledTime ?? '' }, accountField('account', payment.accountId!), { key: 'reason', label: 'Motivo da correção' }],
-              submit: (values) => execute({ kind: 'correct-settlement', settlement: { ...payment, amountMinor: amount(values.amount), settledOn: date(values.date)!, settledTime: values.time.trim() || null, accountId: values.account } }, request, values.reason) }); }} /> : null}
+              { key: 'amount', label: 'Valor correto', value: inputMoney(payment.amountMinor) }, { key: 'date', label: 'Data correta', value: formatBrazilianDate(payment.settledOn) },
+              { key: 'time', label: 'Hora efetiva, opcional', value: payment.settledTime ?? '' },
+              { key: 'paymentMethod', label: selected.direction === 'expense' ? 'Forma de pagamento' : 'Forma de recebimento',
+                value: payment.paymentMethod ?? (book.accounts.find((entry) => entry.id === payment.accountId)?.moneyType === 'physical' ? 'physical-cash' : selected.direction === 'expense' ? 'debit' : 'digital-other'),
+                choices: selected.direction === 'expense' ? paymentOptions.filter((entry) => entry.value !== 'digital-other') : paymentOptions.filter((entry) => entry.value !== 'debit') },
+              accountField('account', payment.accountId!), { key: 'reason', label: 'Motivo da correção' }],
+              submit: (values) => execute({ kind: 'correct-settlement', settlement: { ...payment, amountMinor: amount(values.amount), settledOn: date(values.date)!,
+                settledTime: values.time.trim() || null, accountId: values.account, paymentMethod: values.paymentMethod as MovementPaymentMethod } }, request, values.reason) }); }} /> : null}
           </View>)}
         </Card>)}
         {book.refunds.filter((entry) => entry.operationId === selected.id).map((entry) => <Card key={entry.id} title={`Reembolso ${formatBrl(entry.amountMinor)}`}>
@@ -517,27 +582,28 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
 }
 
 const ws = StyleSheet.create({
-  title: { fontSize: 25, fontWeight: '900', color: '#1B2335', marginBottom: 5, letterSpacing: -0.5 }, note: { color: '#657087', fontSize: 13, lineHeight: 20, marginVertical: 5 },
-  panelPicker: { minHeight: 54, borderRadius: 12, backgroundColor: '#EBEEFF', borderWidth: 1, borderColor: '#D8DEFF', paddingHorizontal: 13, paddingVertical: 8, marginTop: 7, marginBottom: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  panelPickerCopy: { gap: 2 }, panelPickerCaption: { color: '#657087', fontSize: 9, fontWeight: '800', letterSpacing: 1 },
-  panelPickerValue: { color: '#1B2335', fontSize: 14, fontWeight: '800' }, panelPickerChevron: { color: '#334BD2', fontSize: 22, fontWeight: '700', paddingHorizontal: 4 },
-  panelPickerBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(17, 27, 49, 0.48)' }, panelPickerDismiss: { flex: 1 },
-  panelPickerSheet: { maxHeight: '82%', backgroundColor: '#F3F5F9', borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 18, paddingTop: 10, paddingBottom: 18 },
-  panelPickerHandle: { alignSelf: 'center', width: 36, height: 4, borderRadius: 3, backgroundColor: '#C8CEDA', marginBottom: 14 },
+  title: { fontSize: 25, fontWeight: '900', color: palette.ink, marginBottom: 5, letterSpacing: -0.5 }, note: { color: palette.muted, fontSize: 13, lineHeight: 20, marginVertical: 5 },
+  panelPicker: { minHeight: 54, borderRadius: 12, backgroundColor: palette.primarySoft, borderWidth: 1, borderColor: palette.primaryBorder, paddingHorizontal: 13, paddingVertical: 8, marginTop: 7, marginBottom: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  panelPickerCopy: { gap: 2 }, panelPickerCaption: { color: palette.muted, fontSize: 9, fontWeight: '800', letterSpacing: 1 },
+  panelPickerValue: { color: palette.ink, fontSize: 14, fontWeight: '800' }, panelPickerChevron: { color: palette.primary, fontSize: 22, fontWeight: '700', paddingHorizontal: 4 },
+  panelPickerBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: palette.overlay }, panelPickerDismiss: { flex: 1 },
+  panelPickerSheet: { maxHeight: '82%', backgroundColor: palette.canvas, borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 18, paddingTop: 10, paddingBottom: 18 },
+  panelPickerHandle: { alignSelf: 'center', width: 36, height: 4, borderRadius: 3, backgroundColor: palette.line, marginBottom: 14 },
   panelPickerSheetHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12 },
-  panelPickerSheetTitle: { color: '#1B2335', fontSize: 20, fontWeight: '900', marginTop: 3 },
-  panelPickerClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
-  panelPickerCloseText: { color: '#657087', fontSize: 23, lineHeight: 25 }, panelPickerList: { gap: 5, paddingBottom: 8 },
-  panelPickerOption: { minHeight: 46, borderRadius: 11, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DDE2EC', paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  panelPickerOptionSelected: { backgroundColor: '#FFF5C7', borderColor: '#F0D754' }, panelPickerOptionText: { color: '#47536C', fontSize: 13, fontWeight: '700' },
-  panelPickerOptionTextSelected: { color: '#1B2335', fontWeight: '900' }, panelPickerCheck: { color: '#334BD2', fontSize: 16, fontWeight: '900' },
-  emptyTools: { borderRadius: 17, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DDE2EC', padding: 17, marginTop: 7, gap: 9 },
-  emptyToolsIcon: { width: 46, height: 46, borderRadius: 14, backgroundColor: '#FFF5C7', alignItems: 'center', justifyContent: 'center' },
-  emptyToolsGlyph: { color: '#1B2335', fontSize: 25 }, emptyToolsTitle: { color: '#1B2335', fontSize: 17, fontWeight: '900', marginTop: 2 },
-  emptyToolsDescription: { color: '#47536C', fontSize: 13, lineHeight: 19 }, emptyToolsNote: { color: '#657087', fontSize: 11, lineHeight: 16 },
-  card: { borderRadius: 15, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DDE2EC', padding: 15, marginVertical: 7, gap: 7 }, cardTitle: { color: '#1B2335', fontSize: 17, fontWeight: '800' },
-  action: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, backgroundColor: '#EBEEFF', borderWidth: 1, borderColor: '#D8DEFF', marginVertical: 4 }, actionText: { color: '#334BD2', fontWeight: '800' },
-  part: { borderTopWidth: 1, borderColor: '#DDE2EC', paddingTop: 10, marginTop: 5, gap: 5 },
-  backdrop: { flex: 1, backgroundColor: 'rgba(17, 27, 49, 0.58)', justifyContent: 'flex-end' }, detailSheet: { maxHeight: '94%', backgroundColor: '#F3F5F9', borderTopLeftRadius: 24, borderTopRightRadius: 24 },
+  panelPickerSheetTitle: { color: palette.ink, fontSize: 20, fontWeight: '900', marginTop: 3 },
+  panelPickerClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: palette.surface, alignItems: 'center', justifyContent: 'center' },
+  panelPickerCloseText: { color: palette.muted, fontSize: 23, lineHeight: 25 }, panelPickerList: { gap: 5, paddingBottom: 8 },
+  panelPickerOption: { minHeight: 46, borderRadius: 11, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  panelPickerOptionSelected: { backgroundColor: palette.highlightSoft, borderColor: palette.highlight }, panelPickerOptionText: { color: palette.muted, fontSize: 13, fontWeight: '700' },
+  panelPickerOptionTextSelected: { color: palette.ink, fontWeight: '900' }, panelPickerCheck: { color: palette.primary, fontSize: 16, fontWeight: '900' },
+  detailHeader: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
+  emptyTools: { borderRadius: 17, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, padding: 17, marginTop: 7, gap: 9 },
+  emptyToolsIcon: { width: 46, height: 46, borderRadius: 14, backgroundColor: palette.highlightSoft, alignItems: 'center', justifyContent: 'center' },
+  emptyToolsGlyph: { color: palette.ink, fontSize: 25 }, emptyToolsTitle: { color: palette.ink, fontSize: 17, fontWeight: '900', marginTop: 2 },
+  emptyToolsDescription: { color: palette.muted, fontSize: 13, lineHeight: 19 }, emptyToolsNote: { color: palette.muted, fontSize: 11, lineHeight: 16 },
+  card: { borderRadius: 15, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, padding: 15, marginVertical: 7, gap: 7 }, cardTitle: { color: palette.ink, fontSize: 17, fontWeight: '800' },
+  action: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, backgroundColor: palette.primarySoft, borderWidth: 1, borderColor: palette.primaryBorder, marginVertical: 4 }, actionText: { color: palette.primary, fontWeight: '800' },
+  part: { borderTopWidth: 1, borderColor: palette.line, paddingTop: 10, marginTop: 5, gap: 5 },
+  backdrop: { flex: 1, backgroundColor: palette.overlay, justifyContent: 'flex-end' }, detailSheet: { maxHeight: '94%', backgroundColor: palette.canvas, borderTopLeftRadius: 24, borderTopRightRadius: 24 },
   detailContent: { padding: 20, paddingBottom: 40 },
 });

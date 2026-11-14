@@ -37,7 +37,7 @@ describe('manual financial record journeys', () => {
     await tap('tab-workspace'); await choosePanel('plans'); await action('Converter Peça em promoção em registro');
     await enter('Valor total em reais', '180,00'); await save();
     expect(screen.getByTestId('operation-details')).toBeTruthy();
-    await tap('operation-details-close'); await tap('tab-home');
+    await tap('operation-details-dismiss'); await tap('tab-home');
     expect(screen.getByTestId('closing-balance-2026-10').props.children).toBe(formatBrl(456850));
     await tap('tab-workspace'); await choosePanel('plans');
     expect(screen.getByText('Convertida em registro')).toBeTruthy();

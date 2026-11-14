@@ -172,7 +172,8 @@ export function bookMovements(book: FinanceBook, through: CivilDate, includeVirt
       const cashAccount = accountFor(book, payment.accountId!);
       if (cashAccount.kind === 'cash') records.push(movementFrom(cashAccount, `payment:${payment.id}`,
         `${operation.title} · pagamento ${obligation.position}`, operation.direction, payment.amountMinor, 'realized',
-        operation.occurredOn, operation.expectedOn, payment.settledOn, { ...labels, displayOn: payment.settledOn, settledTime: payment.settledTime ?? null }));
+        operation.occurredOn, operation.expectedOn, payment.settledOn, { ...labels, paymentMethod: payment.paymentMethod,
+          displayOn: payment.settledOn, settledTime: payment.settledTime ?? null }));
     }
     let remaining = remainingMinor(book, obligation);
     if (operation.cardId && remaining > 0) {
@@ -184,7 +185,7 @@ export function bookMovements(book: FinanceBook, through: CivilDate, includeVirt
     if (remaining > 0 && account.kind === 'cash') records.push(movementFrom(account, `obligation:${obligation.id}`,
       `${operation.title}${book.obligations.filter((entry) => entry.operationId === operation.id).length > 1 ? ` · parcela ${obligation.position}` : ''}`,
       operation.direction, remaining, operation.nature, operation.occurredOn, operation.expectedOn, obligation.plannedOn,
-      { ...labels, displayOn: obligation.plannedOn, cardId: operation.cardId }));
+      { ...labels, displayOn: obligation.plannedOn, cardId: operation.cardId, paymentMethod: operation.paymentMethod }));
   }
   for (const refund of book.refunds.filter((entry) => entry.destination === 'account' && entry.status !== 'cancelled')) {
     const original = book.operations.find((entry) => entry.id === refund.operationId)!;

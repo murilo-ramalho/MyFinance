@@ -6,14 +6,19 @@ import { FinanceStore } from '../../src/application/financeStore';
 import { createDemoBook } from '../../src/demo/demoData';
 import { formatBrl } from '../../src/domain/money';
 
+let openProfileSettings: jest.Mock;
+let lockProfile: jest.Mock;
+
 jest.mock('../../src/platform/deviceDate', () => ({
   deviceToday: () => '2026-10-25',
 }));
 
 describe('app movement journeys', () => {
   beforeEach(async () => {
+    openProfileSettings = jest.fn();
+    lockProfile = jest.fn();
     const store = new FinanceStore(createDemoBook('2026-10', '2026-10-25'));
-    await render(<App store={store} />);
+    await render(<App store={store} username="murilo" onSettings={openProfileSettings} onLock={lockProfile} />);
   });
 
   async function tap(testID: string): Promise<void> {
@@ -34,6 +39,20 @@ describe('app movement journeys', () => {
     await tap(id);
     await fireEvent(screen.getByTestId('movement-form-modal'), 'show');
   }
+
+  test('profile shows the local user, saves its display name and opens security settings', async () => {
+    await tap('tab-profile');
+    expect(screen.getAllByText('murilo').length).toBeGreaterThan(1);
+    expect(screen.getByText('Usuário de acesso')).toBeTruthy();
+    await tap('profile-edit-name');
+    await enter('Nome de exibição', 'Murilo Silva');
+    await tap('record-editor-save');
+    expect(screen.getAllByText('Murilo Silva').length).toBeGreaterThan(0);
+    await tap('profile-security-settings');
+    expect(openProfileSettings).toHaveBeenCalledTimes(1);
+    await tap('profile-lock');
+    expect(lockProfile).toHaveBeenCalledTimes(1);
+  });
 
   test('shows the current and following month without demo content', () => {
     expect(screen.getByText('myFinance')).toBeTruthy();
@@ -82,12 +101,12 @@ describe('app movement journeys', () => {
     expect(screen.getByLabelText('Descrição')).toBeTruthy();
     expect(screen.getByText('Natureza do registro')).toBeTruthy();
     expect(screen.getByLabelText('Data do pagamento/recebimento')).toBeTruthy();
-    expect(screen.getByText(/^Digital · Conta:/)).toBeTruthy();
+    expect(screen.getByText(/^Débito · Conta:/)).toBeTruthy();
     expect(screen.queryByText('Projeto (opcional)')).toBeNull();
 
     await tap('movement-details-toggle');
     expect(screen.getByText('Projeto')).toBeTruthy();
-    expect(screen.queryByText(/^Digital · Conta:/)).toBeNull();
+    expect(screen.queryByText(/^Débito · Conta:/)).toBeNull();
   });
 
   test('shows a conservative safe-spend estimate and lets the user compare the expected scenario', async () => {
@@ -128,12 +147,25 @@ describe('app movement journeys', () => {
     await openNewMovementForm();
     await enter('Descrição', 'Material físico de teste');
     await enter('Valor em reais', '10,00');
-    await tap('movement-money-physical');
+    await tap('movement-payment-physical-cash');
     await tap('movement-project-printer-3d');
     await tap('movement-save-button');
 
     expect(screen.getByTestId('movement-row-movement-1')).toBeTruthy();
-    expect(screen.getByText('Físico · Projeto: Impressora 3D')).toBeTruthy();
+    expect(screen.getByText('Dinheiro físico · Projeto: Impressora 3D')).toBeTruthy();
+    expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(473850));
+  });
+
+  test('saves Pix as a payment form while retaining its digital cash effect', async () => {
+    await tap('tab-movements');
+    await openNewMovementForm();
+    await enter('Descrição', 'Compra via Pix');
+    await enter('Valor em reais', '10,00');
+    await tap('movement-payment-pix');
+    await tap('movement-save-button');
+
+    expect(screen.getByTestId('movement-row-movement-1')).toBeTruthy();
+    expect(screen.getByText('Pix')).toBeTruthy();
     expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(473850));
   });
 
@@ -170,7 +202,7 @@ describe('app movement journeys', () => {
     await tap('movement-project-project-1');
     await tap('movement-save-button');
     const incomeRow = screen.getByTestId('movement-row-movement-1');
-    expect(within(incomeRow).getByText('Digital · Projeto: Freela')).toBeTruthy();
+    expect(within(incomeRow).getByText('Transferência · Projeto: Freela')).toBeTruthy();
 
     await openNewMovementForm();
     await enter('Descrição', 'Material do freela');
@@ -205,31 +237,35 @@ describe('app movement journeys', () => {
     expect(within(screen.getByTestId('movement-row-movement-1')).getByText('Crédito · Cartão de demonstração')).toBeTruthy();
   });
 
-  test('distinguishes cardless digital debit from credit card and physical cash', async () => {
+  test('offers debit, Pix, transfer, physical cash, and registered cards in one selector', async () => {
     await tap('tab-movements');
     await openNewMovementForm();
 
-    expect(within(screen.getByTestId('movement-card-none')).getByText('Débito')).toBeTruthy();
-    await tap('movement-money-physical');
-    expect(within(screen.getByTestId('movement-card-none')).getByText('Dinheiro físico')).toBeTruthy();
+    expect(screen.getByTestId('movement-payment-debit').props.accessibilityState.selected).toBe(true);
+    expect(screen.getByTestId('movement-payment-pix')).toBeTruthy();
+    expect(screen.getByTestId('movement-payment-transfer')).toBeTruthy();
+    await tap('movement-payment-physical-cash');
+    expect(screen.getByTestId('movement-payment-physical-cash').props.accessibilityState.selected).toBe(true);
     expect(screen.getByTestId('movement-card-demo-card').props.accessibilityState.selected).toBe(false);
 
     await tap('movement-card-demo-card');
-    expect(screen.getByTestId('movement-money-digital').props.accessibilityState.selected).toBe(true);
-    expect(screen.getByTestId('movement-card-none').props.accessibilityState.selected).toBe(false);
+    expect(screen.getByTestId('movement-payment-physical-cash').props.accessibilityState.selected).toBe(false);
     expect(screen.getByTestId('movement-card-demo-card').props.accessibilityState.selected).toBe(true);
   });
 
-  test('uses the money type as the receipt type for income', async () => {
+  test('uses the same receipt selector with digital and physical entry methods', async () => {
     await tap('tab-movements');
     await openNewMovementForm();
     await tap('movement-option-entrada');
 
     const form = within(screen.getByTestId('movement-form-modal'));
-    expect(form.getByTestId('movement-money-digital')).toBeTruthy();
-    expect(form.queryByText('Meio de recebimento')).toBeNull();
+    expect(form.getByTestId('movement-payment-pix')).toBeTruthy();
+    expect(form.getByTestId('movement-payment-transfer')).toBeTruthy();
+    expect(form.getByTestId('movement-payment-physical-cash')).toBeTruthy();
+    expect(form.getByTestId('movement-payment-digital-other')).toBeTruthy();
+    expect(form.getByText('Forma de recebimento')).toBeTruthy();
     expect(form.queryByText('Forma de pagamento')).toBeNull();
-    expect(form.queryByTestId('movement-card-none')).toBeNull();
+    expect(form.queryByTestId('movement-payment-debit')).toBeNull();
   });
 
   test('loads and preserves project tags when editing an existing movement', async () => {

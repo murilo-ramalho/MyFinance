@@ -1,9 +1,10 @@
 import { brlInputFromMinor, parseBrlToMinor } from '../domain/money.ts';
-import { validateMovement, type CivilDate, type Movement } from '../domain/movements.ts';
+import { isMovementPaymentMethod, paymentMethodForMovement, validateMovement, type CivilDate, type Movement } from '../domain/movements.ts';
 import type { FinanceBook } from '../domain/book.ts';
 import { bookMovements } from '../domain/bookSelectors.ts';
 
-const COLUMNS = ['id', 'descricao', 'tipo', 'estado', 'valor_brl', 'data_fato', 'data_prevista_evento', 'data_caixa', 'hora_fato', 'hora_caixa', 'conta_id', 'categoria_id', 'projeto_id', 'cartao_id', 'moeda', 'natureza_fluxo', 'operacao_origem'] as const;
+const LEGACY_COLUMNS = ['id', 'descricao', 'tipo', 'estado', 'valor_brl', 'data_fato', 'data_prevista_evento', 'data_caixa', 'hora_fato', 'hora_caixa', 'conta_id', 'categoria_id', 'projeto_id', 'cartao_id', 'moeda', 'natureza_fluxo', 'operacao_origem'] as const;
+const COLUMNS = ['id', 'descricao', 'tipo', 'estado', 'valor_brl', 'data_fato', 'data_prevista_evento', 'data_caixa', 'hora_fato', 'hora_caixa', 'conta_id', 'categoria_id', 'projeto_id', 'cartao_id', 'forma_pagamento', 'moeda', 'natureza_fluxo', 'operacao_origem'] as const;
 export interface CsvPreview { records: Movement[]; duplicateIds: string[]; warnings: string[] }
 
 /** Bounded CSV parser: data only, including quoted separators/newlines; no formulas are evaluated. */
@@ -45,33 +46,38 @@ function importedText(text: string): string {
 export function exportMovementsCsv(records: readonly Movement[]): string {
   return [COLUMNS.join(';'), ...records.map((record) => [record.id, record.title, record.direction, record.nature,
     brlInputFromMinor(record.amountMinor), record.occurredOn ?? '', record.expectedOn ?? '', record.settledOn ?? record.plannedSettlementOn ?? '',
-    record.occurredTime ?? '', record.settledTime ?? '', record.accountId ?? '', record.categoryId ?? '', record.projectId ?? '', record.cardId ?? '', record.currency,
+    record.occurredTime ?? '', record.settledTime ?? '', record.accountId ?? '', record.categoryId ?? '', record.projectId ?? '', record.cardId ?? '', paymentMethodForMovement(record), record.currency,
     record.flowKind ?? 'external', record.operationId ?? ''].map(safeCell).join(';'))].join('\r\n');
 }
 
 export function previewMovementsCsv(text: string, book: FinanceBook, today?: CivilDate): CsvPreview {
   const rows = parseCsv(text);
   const header = rows.shift();
-  if (!header || header.join(';') !== COLUMNS.join(';')) throw new Error('Cabeçalho CSV incompatível. Use o modelo exportado pelo aplicativo.');
+  if (!header) throw new Error('Cabeçalho CSV incompatível. Use o modelo exportado pelo aplicativo.');
+  const columns = header.join(';') === COLUMNS.join(';') ? COLUMNS
+    : header.join(';') === LEGACY_COLUMNS.join(';') ? LEGACY_COLUMNS : null;
+  if (!columns) throw new Error('Cabeçalho CSV incompatível. Use o modelo exportado pelo aplicativo.');
   const seen = new Set<string>();
   const existingIds = new Set([...bookMovements(book, `${book.openingMonth}-01`, false).map((entry) => entry.id), ...book.operations.map((entry) => entry.id)]);
   const duplicateIds: string[] = []; const warnings = ['CSV contém movimentos, não o livro completo. Use backup cifrado para preservar operações, vínculos e histórico.'];
   const records = rows.map((cells, index): Movement => {
-    if (cells.length !== COLUMNS.length) throw new Error(`Linha ${index + 2} com quantidade de colunas inválida.`);
-    const values = Object.fromEntries(COLUMNS.map((column, position) => [column, importedText(cells[position])])) as Record<typeof COLUMNS[number], string>;
+    if (cells.length !== columns.length) throw new Error(`Linha ${index + 2} com quantidade de colunas inválida.`);
+    const values = Object.fromEntries(columns.map((column, position) => [column, importedText(cells[position])])) as Record<string, string>;
     if (values.natureza_fluxo !== 'external' || values.operacao_origem) throw new Error(`Linha ${index + 2}: registro derivado de operação composta. Use backup cifrado para preservar os vínculos.`);
     const account = book.accounts.find((entry) => entry.id === values.conta_id && entry.kind === 'cash');
     if (!account) throw new Error(`Linha ${index + 2}: conta de caixa inexistente.`);
     const amountMinor = parseBrlToMinor(values.valor_brl);
     if (amountMinor === null) throw new Error(`Linha ${index + 2}: valor inválido.`);
     const realized = values.estado === 'realized';
+    const importedPaymentMethod = values.forma_pagamento || undefined;
+    if (importedPaymentMethod !== undefined && !isMovementPaymentMethod(importedPaymentMethod)) throw new Error(`Linha ${index + 2}: forma de pagamento inválida.`);
     const record: Movement = { id: values.id, title: values.descricao, currency: values.moeda as 'BRL', direction: values.tipo as Movement['direction'],
       moneyType: account.moneyType, amountMinor, nature: values.estado as Movement['nature'], occurredOn: values.data_fato as Movement['occurredOn'] || null,
       expectedOn: values.data_prevista_evento as Movement['expectedOn'] || null,
       settledOn: realized ? values.data_caixa as Movement['settledOn'] : null,
       plannedSettlementOn: realized ? null : values.data_caixa as Movement['plannedSettlementOn'], accountId: account.id,
       categoryId: values.categoria_id || null, projectId: values.projeto_id || null, cardId: values.cartao_id || null,
-      occurredTime: values.hora_fato || null, settledTime: values.hora_caixa || null };
+      paymentMethod: importedPaymentMethod, occurredTime: values.hora_fato || null, settledTime: values.hora_caixa || null };
     validateMovement(record);
     if (today && ((record.nature === 'realized' && record.settledOn! > today) || (record.occurredOn && record.occurredOn > today))) throw new Error(`Linha ${index + 2}: evento futuro deve permanecer previsto.`);
     for (const [value, records, label] of [[record.categoryId, book.categories, 'categoria'], [record.projectId, book.projects, 'projeto'], [record.cardId, book.cards, 'cartão']] as const) {

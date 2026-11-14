@@ -54,6 +54,17 @@ describe('protected-session host', () => {
     expect(mockHasVault).toHaveBeenCalled();
   });
 
+  test('profile creation can be dismissed from the top without creating a vault', async () => {
+    mockHasVault.mockResolvedValue(false);
+    await render(<AppEntry />);
+    await waitFor(() => expect(screen.getByLabelText('Criar perfil local')).toBeTruthy());
+    await press('Criar perfil local');
+    await press('Fechar formulário sem salvar');
+
+    expect(mockCreateVault).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Criar perfil local')).toBeTruthy();
+  });
+
   test('new profiles create an empty ledger without financial accounts or opening balance', async () => {
     mockHasVault.mockResolvedValue(false);
     const localStore = new FinanceStore(emptyBook('2026-10'));
@@ -64,7 +75,7 @@ describe('protected-session host', () => {
 
     const created = mockCreateVault.mock.calls[0][2];
     expect(created.movements).toHaveLength(0);
-    expect(created.categories).toHaveLength(0);
+    expect(created.categories.map((category: { type: string }) => category.type)).toEqual(['project', 'unexpected', 'leisure', 'recurring', 'extra']);
     expect(created.accounts).toEqual([]);
     expect(enableBiometrics).toHaveBeenCalledTimes(1);
   });

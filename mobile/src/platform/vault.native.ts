@@ -4,7 +4,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
 import { File, Paths } from 'expo-file-system';
 import { FinanceStore } from '../application/financeStore';
-import type { FinanceBook } from '../domain/book';
+import { categoriesWithDefaults, type FinanceBook } from '../domain/book';
 import { validateBook } from '../domain/bookCommands';
 import { monthAtOffset, monthOf } from '../domain/movements';
 import { deviceToday } from './deviceDate';
@@ -103,9 +103,10 @@ async function openSession(material: Material): Promise<VaultSession> {
       return readBackupFile(password);
     },
     restore: (candidate) => {
-      if (candidate.openingMonth > monthOf(deviceToday(bookTimeZone(candidate)))) throw new Error('A abertura do backup está no futuro.');
-      assertBookAmounts(candidate, deviceToday(bookTimeZone(candidate)));
-      assertLive(); repository.save(candidate, store.snapshot().audit.length);
+      const restored = { ...candidate, categories: categoriesWithDefaults(candidate.categories) };
+      if (restored.openingMonth > monthOf(deviceToday(bookTimeZone(restored)))) throw new Error('A abertura do backup está no futuro.');
+      assertBookAmounts(restored, deviceToday(bookTimeZone(restored)));
+      assertLive(); repository.save(restored, store.snapshot().audit.length);
       // The host remounts the finance UI from the repository after a confirmed restore.
     },
   };

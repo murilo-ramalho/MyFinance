@@ -4,11 +4,15 @@
 
 Comandos comuns agora gravam somente registros inseridos, alterados ou removidos, mais a nova revisão de auditoria e a chave de idempotência, dentro de uma única transação. A sessão só publica o novo estado depois do commit. Criação inicial e restauração continuam usando substituição integral atômica do livro.
 
-A inicialização do SQLite aplica migrations numeradas em ordem, cada uma em `BEGIN IMMEDIATE`/`COMMIT`; falha causa rollback da migration em andamento e conserva a última versão completa. O schema atual continua na versão 1. Mudanças futuras devem acrescentar uma migration imutável e incluir transformação dos payloads/dados quando o modelo exigir; versões futuras continuam sendo recusadas por versões antigas do app.
+A inicialização do SQLite aplica migrations numeradas em ordem, cada uma em `BEGIN IMMEDIATE`/`COMMIT`; falha causa rollback da migration em andamento e conserva a última versão completa. O schema atual é v2: v1 cria as tabelas e v2 insere os tipos padrão de categoria, atribuindo o tipo apenas a um nome exatamente correspondente quando a categoria antiga ainda não tinha tipo. IDs, vínculos, eventos, dinheiro e auditoria são preservados. Migrations futuras são imutáveis e versões desconhecidas continuam sendo recusadas.
 
-A criação do perfil sem conta/saldo de abertura e os lançamentos sem conta individual são mudanças de comportamento sobre os campos persistidos. Reservas gerais omitem o vínculo `accountId`, cuja coluna gerada já aceita `NULL` no schema v1. Não há alteração de tabela ou payload obrigatório, portanto não exigem migration; o `user_version` continua em 1.
+A criação do perfil sem conta/saldo de abertura e os lançamentos sem conta individual são mudanças de comportamento sobre os campos persistidos. Reservas gerais omitem `accountId`, cuja coluna gerada aceita `NULL`. O campo JSON `paymentMethod` registra o detalhe novo e permanece opcional para livros/CSV antigos; valores antigos preservam o meio físico/digital/cartão conhecido e não são convertidos em Pix ou transferência. A migration v2 não reescreve movimentos nem liquidações.
 
-Verificação em 14/11/2026: 106 testes Node e 43 de interface passaram; typecheck e lint passaram. Os builds Android de debug x86_64 e release ARM64+x86_64 passaram. O release instalou e abriu no emulador, incluindo a tela de criação sem conta/saldo de abertura. O manifesto do APK não solicita `INTERNET` nem `ACCESS_LOCAL_NETWORK`; nenhum perfil ou dado financeiro foi criado. A prova nativa no emulador confirmou SQLCipher, recusa sem chave/com chave incorreta, reabertura, restauração para banco com outra chave e rejeição de backup adulterado; o KDF de backup levou cerca de 1 segundo.
+Os tipos/categorias iniciais são Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra. Um nome antigo idêntico recebe o tipo correspondente, mantendo seu ID; categorias antigas diferentes permanecem personalizadas e seus movimentos não são reclassificados. O vínculo `projectId` continua separado.
+
+O nome de exibição do perfil é uma preferência adicional na tabela já existente `preferences`; permanece dentro do livro cifrado e recebe auditoria normal. O identificador usado para desbloquear não pode ser renomeado por essa tela. Isso não exige migration de coluna SQLite.
+
+Verificação em 14/11/2026: 111 testes Node e 46 de interface passaram; typecheck e lint passaram. O APK release ARM64+x86_64 atualizado, incluindo a aba Perfil, compilou em `mobile/android/app/build/outputs/apk/release/app-release.apk` (72 MB) e a assinatura v2 foi verificada; usa certificado debug, não chave pessoal. O manifesto não pede `INTERNET` nem `ACCESS_LOCAL_NETWORK`, mas ainda contém permissões de overlay, captura de tela e mídia/armazenamento legado, que seguem para revisão. A validação nativa já registrada confirmou SQLCipher, recusa sem chave/com chave incorreta, reabertura, restauração para banco com outra chave e rejeição de backup adulterado. A migration v2 foi exercitada apenas em banco sintético, com rollback e preservação de vínculos. O APK atualizado não foi instalado no emulador para não aplicar a migration v2 ao banco pessoal antes da revisão humana.
 
 O teste inicial confirmou incompatibilidade entre `react-native-quick-crypto` e Nitro 0.31.10: headers C++ gerados referenciavam `PropNameIDCache`, ausente nessa versão. O pin 0.33.0 resolveu a compilação; revisar as mudanças de dependências nativas antes de uso pessoal. A instalação npm reportou 31 vulnerabilidades baixas/moderadas (1 baixa, 30 moderadas); nenhuma correção automática foi aplicada.
 
@@ -35,7 +39,7 @@ As três novas documentações foram consideradas junto às regras vigentes; os 
 | Reembolso e cancelamento | Crédito vinculado ao original; limites incluem pedidos pendentes ativos. Receber é ação explícita; retirar pedido pendente conserva compra/pagamento. Dispensa exige confirmação; quatro parcelas pagas continuam quando oito são dispensadas. |
 | Aquisições | Desejos sem data/preço não entram no caixa. Edição, simulação isolada no mês escolhido e conversão vinculada uma vez em operação. |
 | Recorrências | Calendário mensal, intervalo de dias, data final inclusiva, quantidade e indefinido. Exceções individuais, mudança de valor/título a partir de posição e cancelamento com alcance/prévia. Execução efetiva ancora próxima manutenção; condições são anotações acompanhadas manualmente, sem monitoramento automático nem pagamento fictício. |
-| Categorias, projetos e orçamento | Categoria independente de projeto, orçamento mensal por categoria, base preservada e desvio frente ao fato econômico. Etiquetas não duplicam caixa. |
+| Categorias, projetos e orçamento | Tipos padrão Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra; tipos personalizados. Projeto concreto é vínculo separado. Orçamento mensal por categoria mantém base e desvio frente ao fato econômico; etiquetas não duplicam caixa. |
 | Estoque e produção | Compras vinculadas, consumo/perda com quantidade exata e validação histórica de disponibilidade. Seis casas decimais na unidade do item; sem conversão automática. Resultado do projeto separa vendas, devoluções efetivas e custos informados. Consumo/custo informado não repetem saída de caixa da compra. |
 | Investimentos e ferramentas | Aportes/resgates, quantidades, avaliação e custo baixado informados; valorização não vira recebimento. Custo por uso de ferramenta com residual/despesas atribuídas, indefinido com zero usos. Patrimônio financeiro explicita que não inclui estoque/ferramentas sem avaliação. |
 | Histórico | Revisões antes/depois, motivo, instante UTC, requisição idempotente e recusa de reutilização conflitante. Edição de série conserva pagamentos históricos. |
@@ -43,7 +47,7 @@ As três novas documentações foram consideradas junto às regras vigentes; os 
 
 ## Persistência e segurança implementadas para validação
 
-`FinanceStore` aplica e valida comandos imutáveis, grava a transação e só então publica o estado. `BookRepository` mantém tabelas locais com payload validado, FKs, constraints monetárias, auditoria/requisições e revisão otimista. Comandos comuns fazem gravação incremental; criação e restauração usam substituição integral transacional. Migrations versionadas são aplicadas uma por vez e atomicamente; atualmente há apenas a migration inicial v1. Não há migração automática da planilha real ou de outro aplicativo.
+`FinanceStore` aplica e valida comandos imutáveis, grava a transação e só então publica o estado. `BookRepository` mantém tabelas locais com payload validado, FKs, constraints monetárias, auditoria/requisições e revisão otimista. Comandos comuns fazem gravação incremental; criação e restauração usam substituição integral transacional. Migrations versionadas v1/v2 são aplicadas uma por vez e atomicamente. Não há migração automática da planilha real ou de outro aplicativo.
 
 O abridor nativo exige `PRAGMA cipher_version` antes de chave, schema e dados; não existe fallback para SQLite comum. Cada sessão abre uma conexão nova. O único valor interpolado no PRAGMA de chave é a representação hexadecimal estritamente validada de 32 bytes aleatórios; valores do usuário usam parâmetros. Erros desse caminho não expõem argumentos SQL.
 
@@ -62,17 +66,17 @@ O navegador não abre perfis protegidos. O caminho normal no aparelho é criar o
 - `mobile/src/platform/pendingBook.ts`: recuperação cifrada se a criação do perfil for interrompida antes do primeiro commit.
 - `mobile/src/security/envelope.ts` e `src/platform/vault.native.ts`, `nativeCrypto.ts`, `nativeProof.native.ts`: envelope, proteção de chave e prova em aparelho.
 - `mobile/tests/`: regras, SQLite, backup, importação e interface; `.maestro/`: jornadas físicas preparadas.
-- `mobile/app.json`, `package.json`/lockfile: módulos/plugins nativos e ferramentas para revisão humana. AGENTS.md, CI, scripts de instalação e políticas de segurança não foram alterados.
+- `mobile/app.json`, `package.json`/lockfile: módulos/plugins nativos, `expo-symbols` para ícones entre plataformas e ferramentas para revisão humana. AGENTS.md, CI, scripts de instalação e políticas de segurança não foram alterados.
 
 ## Evidências verificadas em 14/11/2026
 
 | Verificação | Resultado e limite |
 |---|---|
-| `npm run test:unit` e `npm run test:ui` | 149 passaram: 106 Node e 43 interface, incluindo livro sem abertura presumida, lançamentos sem conta, reserva geral e projeção diária. |
+| `npm run test:unit` e `npm run test:ui` | 157 passaram: 111 Node e 46 interface, incluindo migration v2 com preservação/rollback, perfil local auditado, livro sem abertura presumida, lançamentos sem conta, saldo físico/digital, Pix e fechamento por `×`. |
 | `npm run typecheck` e `npm run lint` | Passaram. |
 | `./gradlew -PreactNativeArchitectures=x86_64 assembleDebug` | Passou com Expo development client 58.0.20; Metro carregou o app e a prova nativa. |
-| `./gradlew -PreactNativeArchitectures=arm64-v8a,x86_64 assembleRelease` | Passou com bundle embutido; instalado e aberto no AVD x86_64. O APK contém ARM64 e x86_64 para uso local em telefone compatível. Assinatura local usa o debug keystore, não serve para distribuição. |
-| Manifesto do APK release | Conferido com `aapt`: não solicita `INTERNET` nem `ACCESS_LOCAL_NETWORK`. |
+| `./gradlew -PreactNativeArchitectures=arm64-v8a,x86_64 assembleRelease` | Passou nesta etapa e gerou o APK ARM64+x86_64; a assinatura APK v2 foi verificada. O APK atual não foi instalado para evitar aplicar migration antes da revisão humana. Certificado debug não serve como chave pessoal de instalação duradoura. |
+| Manifesto do APK release | Conferido com `aapt`: não solicita `INTERNET` nem `ACCESS_LOCAL_NETWORK`; ainda contém `SYSTEM_ALERT_WINDOW`, `DETECT_SCREEN_CAPTURE` e permissões legadas de mídia/armazenamento, a revisar antes de uso prolongado. |
 | Prova nativa de SQLCipher/backup | Passou no emulador: runtime SQLCipher, sem chave, chave incorreta, reabertura, backup em banco com chave diferente e adulteração. KDF levou ~1 segundo. Nenhum segredo financeiro foi usado. |
 | Testes manuais | Biometria cancelada/alterada, interrupção, captura/seletor de apps, compartilhamento e recuperação em aparelho físico ainda pendentes. Maestro também não está instalado. |
 
