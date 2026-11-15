@@ -231,7 +231,16 @@ export function validateBook(book: FinanceBook): void {
     required(category.name, 'nome');
     if (category.type !== undefined) validateCategoryType(category.type);
   }
-  for (const record of [...book.projects, ...book.cards, ...book.stockItems, ...book.assets, ...book.tools]) required(record.name, 'nome');
+  for (const project of book.projects) {
+    required(project.name, 'nome do projeto');
+    required(project.description, 'descrição do projeto');
+    if (project.effectiveFrom != null) validateCivilDate(project.effectiveFrom, 'Início da vigência do projeto');
+    if (project.closedOn != null) validateCivilDate(project.closedOn, 'Encerramento do projeto');
+    if (project.effectiveFrom != null && project.closedOn != null && project.closedOn < project.effectiveFrom) {
+      throw new RangeError('O encerramento do projeto não pode anteceder o início da vigência.');
+    }
+  }
+  for (const record of [...book.cards, ...book.stockItems, ...book.assets, ...book.tools]) required(record.name, 'nome');
   for (const operation of book.operations) {
     required(operation.title, 'descrição');
     operationReferences(book, operation);
@@ -433,7 +442,29 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       put(next.categories, category);
       break;
     }
-    case 'save-project': put(next.projects, command.project); break;
+    case 'save-project': {
+      required(command.project.name, 'nome do projeto');
+      required(command.project.description, 'descrição do projeto');
+      if (command.project.effectiveFrom == null) throw new TypeError('Informe o início da vigência do projeto.');
+      validateCivilDate(command.project.effectiveFrom, 'Início da vigência do projeto');
+      if (command.project.closedOn != null) throw new TypeError('Um projeto novo não pode começar encerrado.');
+      if (next.projects.some((project) => project.id === command.project.id)) throw new TypeError('Esse identificador de projeto já está em uso.');
+      if (next.projects.some((project) => project.name.trim().toLocaleLowerCase('pt-BR') === command.project.name.trim().toLocaleLowerCase('pt-BR'))) {
+        throw new TypeError('Já existe um projeto com esse nome.');
+      }
+      fresh(next.projects, { ...command.project, name: command.project.name.trim(), description: command.project.description.trim(), closedOn: null });
+      break;
+    }
+    case 'close-project': {
+      const project = reference(next.projects, command.projectId, 'Projeto');
+      if (project.closedOn != null) throw new TypeError('Este projeto já foi encerrado.');
+      actualDate(command.closedOn, context);
+      if (project.effectiveFrom != null && command.closedOn < project.effectiveFrom) {
+        throw new RangeError('O encerramento do projeto não pode anteceder o início da vigência.');
+      }
+      project.closedOn = command.closedOn;
+      break;
+    }
     case 'save-card': put(next.cards, command.card); break;
     case 'create-operation': createOperation(next, command.operation, context); break;
     case 'edit-operation': {

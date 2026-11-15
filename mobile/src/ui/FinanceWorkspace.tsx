@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text as NativeText, View, type TextProps } from 'react-native';
 import { CATEGORY_TYPE_LABELS, type AcquisitionPlan, type CategoryType, type CommandContext, type FinanceBook, type FinanceCommand, type Obligation, type Operation, type OperationInput, type ProductionCost } from '../domain/book';
 import { accountBalance, assetPosition, bookMovements, budgetSummary, invoiceSummary, monthEnd, operationPaidMinor, paidMinor,
   productionSummary, protectedMinor, remainingMinor, stockPosition, toolCostPerUse, financialPosition, dailyCashForecast, recurrenceCancellationPreview, obligationStatus, acquisitionSimulationPreview, reserveAvailability } from '../domain/bookSelectors';
@@ -9,7 +9,7 @@ import { formatQuantity, parseQuantity } from '../domain/exact';
 import { isMovementPaymentMethod, monthAtOffset, monthOf, moneyTypeForPaymentMethod, paymentMethodForMovement, paymentMethodLabel, type CivilDate, type MovementPaymentMethod } from '../domain/movements';
 import { addDays, expandRecurrence, type RecurrenceRule } from '../domain/recurrences';
 import { RecordEditor, type EditorDefinition, type EditorField } from './RecordEditor';
-import { palette } from './theme';
+import { getActiveThemeMode, paletteFor, type ThemeMode } from './theme';
 import { exportMovementsCsv, previewMovementsCsv, type CsvPreview } from '../application/movementCsv';
 import { deviceToday } from '../platform/deviceDate';
 
@@ -68,6 +68,10 @@ function quantity(text: string): number {
 function Action({ label, onPress, testID }: { label: string; onPress(): void; testID?: string }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={label} testID={testID} onPress={onPress} style={ws.action}><Text style={ws.actionText}>{label}</Text></Pressable>;
 }
+
+function Text({ style, ...props }: TextProps) {
+  return <NativeText {...props} style={[{ color: paletteFor(getActiveThemeMode()).ink }, style]} />;
+}
 function Card({ title, children }: { title: string; children: React.ReactNode }) {
   return <View style={ws.card}><Text style={ws.cardTitle}>{title}</Text>{children}</View>;
 }
@@ -79,6 +83,7 @@ export interface WorkspaceProps {
 }
 
 export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, onSelectOperation }: WorkspaceProps) {
+  ws = WORKSPACE_STYLES[getActiveThemeMode()];
   const [panel, setPanel] = useState<Panel>('operations');
   const [panelPickerOpen, setPanelPickerOpen] = useState(false);
   const [editor, setEditor] = useState<EditorDefinition | null>(null);
@@ -581,29 +586,35 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
   </>;
 }
 
-const ws = StyleSheet.create({
-  title: { fontSize: 25, fontWeight: '900', color: palette.ink, marginBottom: 5, letterSpacing: -0.5 }, note: { color: palette.muted, fontSize: 13, lineHeight: 20, marginVertical: 5 },
-  panelPicker: { minHeight: 54, borderRadius: 12, backgroundColor: palette.primarySoft, borderWidth: 1, borderColor: palette.primaryBorder, paddingHorizontal: 13, paddingVertical: 8, marginTop: 7, marginBottom: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  panelPickerCopy: { gap: 2 }, panelPickerCaption: { color: palette.muted, fontSize: 9, fontWeight: '800', letterSpacing: 1 },
-  panelPickerValue: { color: palette.ink, fontSize: 14, fontWeight: '800' }, panelPickerChevron: { color: palette.primary, fontSize: 22, fontWeight: '700', paddingHorizontal: 4 },
-  panelPickerBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: palette.overlay }, panelPickerDismiss: { flex: 1 },
-  panelPickerSheet: { maxHeight: '82%', backgroundColor: palette.canvas, borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 18, paddingTop: 10, paddingBottom: 18 },
-  panelPickerHandle: { alignSelf: 'center', width: 36, height: 4, borderRadius: 3, backgroundColor: palette.line, marginBottom: 14 },
-  panelPickerSheetHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12 },
-  panelPickerSheetTitle: { color: palette.ink, fontSize: 20, fontWeight: '900', marginTop: 3 },
-  panelPickerClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: palette.surface, alignItems: 'center', justifyContent: 'center' },
-  panelPickerCloseText: { color: palette.muted, fontSize: 23, lineHeight: 25 }, panelPickerList: { gap: 5, paddingBottom: 8 },
-  panelPickerOption: { minHeight: 46, borderRadius: 11, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  panelPickerOptionSelected: { backgroundColor: palette.highlightSoft, borderColor: palette.highlight }, panelPickerOptionText: { color: palette.muted, fontSize: 13, fontWeight: '700' },
-  panelPickerOptionTextSelected: { color: palette.ink, fontWeight: '900' }, panelPickerCheck: { color: palette.primary, fontSize: 16, fontWeight: '900' },
-  detailHeader: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
-  emptyTools: { borderRadius: 17, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, padding: 17, marginTop: 7, gap: 9 },
-  emptyToolsIcon: { width: 46, height: 46, borderRadius: 14, backgroundColor: palette.highlightSoft, alignItems: 'center', justifyContent: 'center' },
-  emptyToolsGlyph: { color: palette.ink, fontSize: 25 }, emptyToolsTitle: { color: palette.ink, fontSize: 17, fontWeight: '900', marginTop: 2 },
-  emptyToolsDescription: { color: palette.muted, fontSize: 13, lineHeight: 19 }, emptyToolsNote: { color: palette.muted, fontSize: 11, lineHeight: 16 },
-  card: { borderRadius: 15, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, padding: 15, marginVertical: 7, gap: 7 }, cardTitle: { color: palette.ink, fontSize: 17, fontWeight: '800' },
-  action: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, backgroundColor: palette.primarySoft, borderWidth: 1, borderColor: palette.primaryBorder, marginVertical: 4 }, actionText: { color: palette.primary, fontWeight: '800' },
-  part: { borderTopWidth: 1, borderColor: palette.line, paddingTop: 10, marginTop: 5, gap: 5 },
-  backdrop: { flex: 1, backgroundColor: palette.overlay, justifyContent: 'flex-end' }, detailSheet: { maxHeight: '94%', backgroundColor: palette.canvas, borderTopLeftRadius: 24, borderTopRightRadius: 24 },
-  detailContent: { padding: 20, paddingBottom: 40 },
-});
+function createWorkspaceStyles(mode: ThemeMode) {
+  const themePalette = paletteFor(mode);
+  return StyleSheet.create({
+    title: { fontSize: 25, fontWeight: '900', color: themePalette.ink, marginBottom: 5, letterSpacing: -0.5 }, note: { color: themePalette.muted, fontSize: 13, lineHeight: 20, marginVertical: 5 },
+    panelPicker: { minHeight: 54, borderRadius: 12, backgroundColor: themePalette.primarySoft, borderWidth: 1, borderColor: themePalette.primaryBorder, paddingHorizontal: 13, paddingVertical: 8, marginTop: 7, marginBottom: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    panelPickerCopy: { gap: 2 }, panelPickerCaption: { color: themePalette.muted, fontSize: 9, fontWeight: '800', letterSpacing: 1 },
+    panelPickerValue: { color: themePalette.ink, fontSize: 14, fontWeight: '800' }, panelPickerChevron: { color: themePalette.primary, fontSize: 22, fontWeight: '700', paddingHorizontal: 4 },
+    panelPickerBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: themePalette.overlay }, panelPickerDismiss: { flex: 1 },
+    panelPickerSheet: { maxHeight: '82%', backgroundColor: themePalette.canvas, borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 18, paddingTop: 10, paddingBottom: 18 },
+    panelPickerHandle: { alignSelf: 'center', width: 36, height: 4, borderRadius: 3, backgroundColor: themePalette.line, marginBottom: 14 },
+    panelPickerSheetHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12 },
+    panelPickerSheetTitle: { color: themePalette.ink, fontSize: 20, fontWeight: '900', marginTop: 3 },
+    panelPickerClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: themePalette.surface, alignItems: 'center', justifyContent: 'center' },
+    panelPickerCloseText: { color: themePalette.muted, fontSize: 23, lineHeight: 25 }, panelPickerList: { gap: 5, paddingBottom: 8 },
+    panelPickerOption: { minHeight: 46, borderRadius: 11, backgroundColor: themePalette.surface, borderWidth: 1, borderColor: themePalette.line, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    panelPickerOptionSelected: { backgroundColor: themePalette.highlightSoft, borderColor: themePalette.highlight }, panelPickerOptionText: { color: themePalette.muted, fontSize: 13, fontWeight: '700' },
+    panelPickerOptionTextSelected: { color: themePalette.ink, fontWeight: '900' }, panelPickerCheck: { color: themePalette.primary, fontSize: 16, fontWeight: '900' },
+    detailHeader: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
+    emptyTools: { borderRadius: 17, backgroundColor: themePalette.surface, borderWidth: 1, borderColor: themePalette.line, padding: 17, marginTop: 7, gap: 9 },
+    emptyToolsIcon: { width: 46, height: 46, borderRadius: 14, backgroundColor: themePalette.highlightSoft, alignItems: 'center', justifyContent: 'center' },
+    emptyToolsGlyph: { color: themePalette.ink, fontSize: 25 }, emptyToolsTitle: { color: themePalette.ink, fontSize: 17, fontWeight: '900', marginTop: 2 },
+    emptyToolsDescription: { color: themePalette.muted, fontSize: 13, lineHeight: 19 }, emptyToolsNote: { color: themePalette.muted, fontSize: 11, lineHeight: 16 },
+    card: { borderRadius: 15, backgroundColor: themePalette.surface, borderWidth: 1, borderColor: themePalette.line, padding: 15, marginVertical: 7, gap: 7 }, cardTitle: { color: themePalette.ink, fontSize: 17, fontWeight: '800' },
+    action: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, backgroundColor: themePalette.primarySoft, borderWidth: 1, borderColor: themePalette.primaryBorder, marginVertical: 4 }, actionText: { color: themePalette.primary, fontWeight: '800' },
+    part: { borderTopWidth: 1, borderColor: themePalette.line, paddingTop: 10, marginTop: 5, gap: 5 },
+    backdrop: { flex: 1, backgroundColor: themePalette.overlay, justifyContent: 'flex-end' }, detailSheet: { maxHeight: '94%', backgroundColor: themePalette.canvas, borderTopLeftRadius: 24, borderTopRightRadius: 24 },
+    detailContent: { padding: 20, paddingBottom: 40 },
+  });
+}
+
+const WORKSPACE_STYLES = { light: createWorkspaceStyles('light'), dark: createWorkspaceStyles('dark') };
+let ws = WORKSPACE_STYLES.light;

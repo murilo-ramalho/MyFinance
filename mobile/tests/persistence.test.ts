@@ -97,7 +97,7 @@ test('real SQLite schema initializes idempotently and round-trips all demo data 
     repository.save(book, null);
     assert.deepEqual(repository.load(), book);
     assert.equal(database.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1);
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
     assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { repository.close(); }
 });
@@ -241,7 +241,7 @@ test('an interrupted schema migration rolls back tables and version and can be r
     assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 0);
     assert.equal(database.prepare('SELECT count(*) AS total FROM sqlite_master').get()!.total, 0);
     new BookRepository(port).initialize();
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
   } finally { database.close(); }
 });
 
@@ -271,12 +271,43 @@ test('category defaults migrate additively, preserve linked movements, and roll 
 
     repository.initialize();
     const migrated = repository.load()!;
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
     assert.deepEqual(migrated.movements, prior.movements);
     assert.deepEqual(migrated.audit, prior.audit);
     assert.deepEqual(migrated.requests, prior.requests);
     assert.equal(migrated.categories.find((entry) => entry.id === 'old-unexpected-category')?.type, 'unexpected');
     assert.deepEqual(migrated.categories.filter((entry) => entry.id.startsWith('system-category-')).map((entry) => entry.type),
       ['project', 'leisure', 'recurring', 'extra']);
+  } finally { repository.close(); }
+});
+
+test('project lifecycle migration marks legacy dates unknown and preserves the book transactionally', () => {
+  const database = new DatabaseSync(':memory:');
+  const port = adapter(database);
+  const repository = new BookRepository(port);
+  try {
+    repository.initialize();
+    const book = createDemoBook('2026-10', '2026-10-25');
+    book.projects = book.projects.map(({ id, name, description }) => ({ id, name, description }));
+    repository.save(book, null);
+    const prior = repository.load()!;
+    database.exec('PRAGMA user_version = 2');
+
+    let updates = 0;
+    const failing = new BookRepository({ ...port, runSync: (sql, ...parameters) => {
+      if (sql.startsWith('UPDATE projects') && ++updates === 1) throw new Error('synthetic v3 migration failure');
+      return port.runSync(sql, ...parameters);
+    } });
+    assert.throws(() => failing.initialize(), /synthetic v3 migration failure/);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 2);
+    assert.equal(JSON.parse(database.prepare('SELECT payload FROM projects WHERE id = ?').get('food')!.payload as string).effectiveFrom, undefined);
+
+    repository.initialize();
+    const migrated = repository.load()!;
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
+    assert.deepEqual(migrated.projects.map((project) => [project.effectiveFrom, project.closedOn]), [[null, null], [null, null]]);
+    assert.deepEqual(migrated.movements, prior.movements);
+    assert.deepEqual(migrated.audit, prior.audit);
+    assert.deepEqual(migrated.requests, prior.requests);
   } finally { repository.close(); }
 });

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { palette } from './theme';
+import { getActiveThemeMode, paletteFor, type ThemeMode } from './theme';
 
 export interface EditorField {
   key: string;
@@ -24,6 +24,7 @@ export interface EditorDefinition {
 }
 
 export function RecordEditor({ definition, onClose }: { definition: EditorDefinition; onClose(): void }) {
+  editorStyles = EDITOR_STYLES[getActiveThemeMode()];
   const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(definition.fields.map((field) => [field.key, field.value ?? ''])));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -37,7 +38,7 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
   return (
     <Modal visible transparent animationType="slide" onRequestClose={onClose} testID="record-editor">
       <View style={editorStyles.backdrop}>
-        <View style={editorStyles.sheet}>
+        <View style={editorStyles.sheet} testID="record-editor-sheet">
           <View style={editorStyles.header}>
             <Text style={editorStyles.title}>{definition.title}</Text>
             <Pressable accessibilityRole="button" accessibilityLabel="Fechar formulário sem salvar"
@@ -80,19 +81,25 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
   );
 }
 
-const editorStyles = StyleSheet.create({
-  backdrop: { flex: 1, backgroundColor: palette.overlay, justifyContent: 'flex-end' },
-  sheet: { backgroundColor: palette.canvas, borderTopLeftRadius: 24, borderTopRightRadius: 24, maxHeight: '94%', padding: 20 },
-  header: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, marginBottom: 16 },
-  title: { color: palette.ink, fontWeight: '900', fontSize: 23, flex: 1, letterSpacing: -0.4 },
-  dismiss: { width: 38, height: 38, borderRadius: 19, backgroundColor: palette.surface, alignItems: 'center', justifyContent: 'center' },
-  dismissText: { color: palette.muted, fontSize: 25, lineHeight: 28, fontWeight: '600' },
-  content: { paddingBottom: 30, gap: 16 }, field: { gap: 8 }, label: { color: palette.ink, fontWeight: '800' },
-  input: { backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, padding: 12, borderRadius: 11, color: palette.ink },
-  readOnly: { backgroundColor: palette.quiet }, choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  choice: { paddingHorizontal: 12, paddingVertical: 10, backgroundColor: palette.surface, borderRadius: 11, borderWidth: 1, borderColor: palette.line },
-  choiceText: { color: palette.muted, fontWeight: '700' }, selected: { backgroundColor: palette.highlight, borderColor: palette.primary }, selectedChoiceText: { color: palette.ink, fontWeight: '900' },
-  hint: { color: palette.muted, fontSize: 12, lineHeight: 18 },
-  save: { backgroundColor: palette.primary, borderRadius: 12, padding: 15, alignItems: 'center' }, saveText: { color: 'white', fontWeight: '800' },
-  close: { padding: 12, alignItems: 'center' }, closeText: { color: palette.muted, fontWeight: '700' }, error: { color: palette.danger, lineHeight: 20 },
-});
+function createEditorStyles(mode: ThemeMode) {
+  const themePalette = paletteFor(mode);
+  return StyleSheet.create({
+    backdrop: { flex: 1, backgroundColor: themePalette.overlay, justifyContent: 'flex-end' },
+    sheet: { backgroundColor: themePalette.canvas, borderTopLeftRadius: 24, borderTopRightRadius: 24, maxHeight: '94%', padding: 20 },
+    header: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, marginBottom: 16 },
+    title: { color: themePalette.ink, fontWeight: '900', fontSize: 23, flex: 1, letterSpacing: -0.4 },
+    dismiss: { width: 38, height: 38, borderRadius: 19, backgroundColor: themePalette.surface, alignItems: 'center', justifyContent: 'center' },
+    dismissText: { color: themePalette.muted, fontSize: 25, lineHeight: 28, fontWeight: '600' },
+    content: { paddingBottom: 30, gap: 16 }, field: { gap: 8 }, label: { color: themePalette.ink, fontWeight: '800' },
+    input: { backgroundColor: themePalette.surface, borderWidth: 1, borderColor: themePalette.line, padding: 12, borderRadius: 11, color: themePalette.ink },
+    readOnly: { backgroundColor: themePalette.quiet }, choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+    choice: { paddingHorizontal: 12, paddingVertical: 10, backgroundColor: themePalette.surface, borderRadius: 11, borderWidth: 1, borderColor: themePalette.line },
+    choiceText: { color: themePalette.muted, fontWeight: '700' }, selected: { backgroundColor: themePalette.highlight, borderColor: themePalette.primary }, selectedChoiceText: { color: themePalette.ink, fontWeight: '900' },
+    hint: { color: themePalette.muted, fontSize: 12, lineHeight: 18 },
+    save: { backgroundColor: themePalette.primary, borderRadius: 12, padding: 15, alignItems: 'center' }, saveText: { color: themePalette.onPrimary, fontWeight: '800' },
+    close: { padding: 12, alignItems: 'center' }, closeText: { color: themePalette.muted, fontWeight: '700' }, error: { color: themePalette.danger, lineHeight: 20 },
+  });
+}
+
+const EDITOR_STYLES = { light: createEditorStyles('light'), dark: createEditorStyles('dark') };
+let editorStyles = EDITOR_STYLES.light;

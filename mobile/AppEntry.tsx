@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
-import { AppState, Modal, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { AppState, Appearance, Modal, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text as NativeText, View, type TextProps } from 'react-native';
 import App from './App';
 import { categoriesWithDefaults, emptyBook, type FinanceBook } from './src/domain/book';
 import { monthOf } from './src/domain/movements';
 import { deviceToday } from './src/platform/deviceDate';
 import type { VaultSession } from './src/platform/vaultTypes';
 import { RecordEditor, type EditorDefinition } from './src/ui/RecordEditor';
-import { palette } from './src/ui/theme';
+import { getActiveThemeMode, paletteFor, setActiveThemeMode, type ThemeMode } from './src/ui/theme';
 import type { NativeProofResult } from './src/platform/nativeProof';
 import { previewMovementsCsv, type CsvPreview } from './src/application/movementCsv';
 import { bookTimeZone } from './src/domain/bookSelectors';
 
 function Button({ label, onPress }: { label: string; onPress(): void }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={gate.button}><Text style={gate.buttonText}>{label}</Text></Pressable>;
+}
+
+function Text({ style, ...props }: TextProps) {
+  return <NativeText {...props} style={[{ color: paletteFor(getActiveThemeMode()).ink }, style]} />;
 }
 
 function CloseButton({ label, onPress, testID }: { label: string; onPress(): void; testID?: string }) {
@@ -23,6 +27,10 @@ function CloseButton({ label, onPress, testID }: { label: string; onPress(): voi
 
 export default function AppEntry() {
   const [session, setSession] = useState<VaultSession | null>(null);
+  const [themeMode, setThemeMode] = useState<ThemeMode>('light');
+  setActiveThemeMode(themeMode);
+  gate = GATE_STYLES[themeMode];
+  const themeWasChanged = useRef(false);
   const current = useRef<VaultSession | null>(null);
   const [existing, setExisting] = useState<boolean | null>(null);
   const [editor, setEditor] = useState<EditorDefinition | null>(null);
@@ -44,6 +52,20 @@ export default function AppEntry() {
     return () => { subscription.remove(); current.current?.lock(); current.current = null; };
   }, []);
   useEffect(() => {
+    let mounted = true;
+    void (async () => {
+      try {
+        const secureStore = await import('expo-secure-store');
+        const storedMode = await secureStore.getItemAsync('myfinance-theme-mode');
+        if (!mounted || themeWasChanged.current || (storedMode !== 'light' && storedMode !== 'dark')) return;
+        setThemeMode(storedMode);
+        setActiveThemeMode(storedMode);
+        Appearance.setColorScheme(storedMode);
+      } catch { /* Theme preference is optional; the app starts in light mode. */ }
+    })();
+    return () => { mounted = false; };
+  }, []);
+  useEffect(() => {
     if (Platform.OS === 'web') return;
     let mounted = true;
     void (async () => {
@@ -62,6 +84,13 @@ export default function AppEntry() {
     } catch { active.lock(); throw new Error('Não foi possível proteger a tela. A sessão permaneceu bloqueada.'); }
   };
   const openEditor = (definition: Omit<EditorDefinition, 'id'>) => setEditor({ id: `vault-form-${formCount.current++}`, ...definition });
+  const updateThemeMode = (mode: ThemeMode) => {
+    themeWasChanged.current = true;
+    setActiveThemeMode(mode);
+    Appearance.setColorScheme(mode);
+    setThemeMode(mode);
+    void import('expo-secure-store').then((secureStore) => secureStore.setItemAsync('myfinance-theme-mode', mode)).catch(() => {});
+  };
   const unlock = () => openEditor({ title: 'Desbloquear registros locais', fields: [{ key: 'password', label: 'Senha local', secret: true }],
     submit: async (values) => acceptSession(await (await import('./src/platform/vault')).unlockVault(values.password)) });
   const create = (fromBackup = false) => {
@@ -117,7 +146,7 @@ export default function AppEntry() {
       setCsvCandidate(previewMovementsCsv(text, active.store.snapshot(), deviceToday(bookTimeZone(active.store.snapshot()))));
     } });
   return <>
-    {session ? <App key={`local-${session.username}-${sessionEpoch}`} store={session.store} username={session.username} onSettings={() => setSettings(true)} onLock={lock} /> : Platform.OS === 'web' ? (
+    {session ? <App key={`local-${session.username}-${sessionEpoch}`} store={session.store} username={session.username} onSettings={() => setSettings(true)} onLock={lock} themeMode={themeMode} onThemeModeChange={updateThemeMode} /> : Platform.OS === 'web' ? (
       <SafeAreaView style={gate.page}><ScrollView contentContainerStyle={gate.content}>
         <Text style={gate.title}>myFinance</Text><Text style={gate.lead}>Seus registros ficam protegidos no aparelho.</Text>
         <Text style={gate.note}>Para acessar ou criar seu cofre, use o aplicativo instalado em um aparelho compatível.</Text>
@@ -211,14 +240,20 @@ export default function AppEntry() {
   </>;
 }
 
-const gate = StyleSheet.create({
-  page: { flex: 1, backgroundColor: palette.canvas }, content: { padding: 24, paddingTop: 70, gap: 14 },
-  title: { color: palette.ink, fontWeight: '900', fontSize: 26, marginBottom: 10 }, lead: { fontSize: 18, color: palette.primary },
-  note: { color: palette.muted, lineHeight: 21 }, error: { color: palette.danger, lineHeight: 22 },
-  button: { backgroundColor: palette.primary, padding: 15, borderRadius: 12, marginVertical: 5 }, buttonText: { color: 'white', fontWeight: '800' },
-  overlay: { flex: 1, backgroundColor: palette.overlay, justifyContent: 'center', padding: 20 },
-  settings: { maxHeight: '90%', backgroundColor: palette.canvas, borderRadius: 20 }, settingsCard: { padding: 20, gap: 9 }, settingsContent: { padding: 20, gap: 9 },
-  settingsHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }, modalTitle: { flex: 1, marginBottom: 0 },
-  closeButton: { width: 38, height: 38, borderRadius: 19, backgroundColor: palette.surface, alignItems: 'center', justifyContent: 'center' },
-  closeButtonText: { color: palette.muted, fontSize: 25, lineHeight: 28, fontWeight: '600' },
-});
+function createGateStyles(mode: ThemeMode) {
+  const themePalette = paletteFor(mode);
+  return StyleSheet.create({
+    page: { flex: 1, backgroundColor: themePalette.canvas }, content: { padding: 24, paddingTop: 70, gap: 14 },
+    title: { color: themePalette.ink, fontWeight: '900', fontSize: 26, marginBottom: 10 }, lead: { fontSize: 18, color: themePalette.primary },
+    note: { color: themePalette.muted, lineHeight: 21 }, error: { color: themePalette.danger, lineHeight: 22 },
+    button: { backgroundColor: themePalette.primary, padding: 15, borderRadius: 12, marginVertical: 5 }, buttonText: { color: themePalette.onPrimary, fontWeight: '800' },
+    overlay: { flex: 1, backgroundColor: themePalette.overlay, justifyContent: 'center', padding: 20 },
+    settings: { maxHeight: '90%', backgroundColor: themePalette.canvas, borderRadius: 20 }, settingsCard: { padding: 20, gap: 9 }, settingsContent: { padding: 20, gap: 9 },
+    settingsHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }, modalTitle: { flex: 1, marginBottom: 0 },
+    closeButton: { width: 38, height: 38, borderRadius: 19, backgroundColor: themePalette.surface, alignItems: 'center', justifyContent: 'center' },
+    closeButtonText: { color: themePalette.muted, fontSize: 25, lineHeight: 28, fontWeight: '600' },
+  });
+}
+
+const GATE_STYLES = { light: createGateStyles('light'), dark: createGateStyles('dark') };
+let gate = GATE_STYLES.light;

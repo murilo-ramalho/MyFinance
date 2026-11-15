@@ -31,6 +31,39 @@ test('default category types add the requested classifications without replacing
     ['unexpected', 'project', 'leisure', 'recurring', 'extra']);
 });
 
+test('a project category has a dated validity period and can close without changing linked cash history', () => {
+  let book = initial();
+  book.categories = categoriesWithDefaults(book.categories);
+  const projectCategoryId = book.categories.find((category) => category.type === 'project')!.id;
+  book = apply(book, { kind: 'save-project', project: {
+    id: 'trip', name: 'Viagem', description: 'Planejamento das férias', effectiveFrom: '2026-11-01', closedOn: null,
+  } }, 'create-trip');
+  book = apply(book, { kind: 'save-movement', movement: {
+    id: 'trip-ticket', title: 'Passagem', currency: 'BRL', direction: 'expense', moneyType: 'digital',
+    amountMinor: 12000, nature: 'realized', cardId: null, projectId: 'trip', accountId: 'bank', categoryId: projectCategoryId,
+    occurredOn: '2026-11-05', expectedOn: '2026-11-05', settledOn: '2026-11-05', plannedSettlementOn: null,
+  } }, 'trip-ticket');
+
+  book = apply(book, { kind: 'close-project', projectId: 'trip', closedOn: '2026-12-20' }, 'close-trip');
+  assert.equal(book.projects.find((project) => project.id === 'trip')!.effectiveFrom, '2026-11-01');
+  assert.equal(book.projects.find((project) => project.id === 'trip')!.closedOn, '2026-12-20');
+  assert.equal(book.movements[0]!.projectId, 'trip');
+  assert.equal(book.audit.at(-1)!.kind, 'close-project');
+  assert.deepEqual(book.audit.at(-1)!.changes.map((change) => change.table), ['projects']);
+  assert.throws(() => apply(book, { kind: 'close-project', projectId: 'trip', closedOn: '2026-12-20' }, 'close-trip-again'), /já foi encerrado/);
+  assert.throws(() => apply(initial(), { kind: 'save-project', project: {
+    id: 'missing-start', name: 'Sem início', description: 'Data necessária',
+  } }, 'create-missing-start'), /início da vigência/);
+  assert.throws(() => apply(initial(), { kind: 'save-project', project: {
+    id: 'invalid-start', name: 'Data inválida', description: 'Data necessária', effectiveFrom: '2026-02-30',
+  } }, 'create-invalid-start'), /valid civil date/);
+  const planned = apply(initial(), { kind: 'save-project', project: {
+    id: 'planned', name: 'Projeto futuro', description: 'Ainda não começou', effectiveFrom: '2026-12-21',
+  } }, 'create-planned-project');
+  assert.throws(() => apply(planned, { kind: 'close-project', projectId: 'planned', closedOn: '2026-12-20' }, 'close-before-start'), /anteceder o início/);
+  assert.throws(() => apply(planned, { kind: 'close-project', projectId: 'planned', closedOn: '2026-12-21' }, 'close-in-future'), /não pode estar no futuro/);
+});
+
 test('profile display name is validated, persisted as an audited preference, and can be reset', () => {
   let book = initial();
   book = apply(book, { kind: 'set-profile-name', name: '  Ana Souza  ' }, 'profile-name');

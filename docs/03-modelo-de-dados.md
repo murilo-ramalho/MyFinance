@@ -16,8 +16,8 @@ A proposta abaixo define **entidades e relacionamentos**, não o SQL definitivo.
 | `obligation` | id, record_id, creditor_type, amount_minor, due_on, status | Parcelas, fatura, contas a pagar/receber |
 | `settlement` | id, obligation_id?, record_id?, account_id, amount_minor, settled_on | Pagamento/recebimento efetivo; parcial/estorno explícito |
 | `transfer` | id, from_account_id, to_account_id, amount_minor, occurred_on | Operação atômica com duas pernas |
-| `category` | id, name, parent_id? | Categorias hierárquicas opcionais |
-| `project` | id, name, status, target | Setores/objetivos separados de conta |
+| `category` | id, name, type, parent_id? | Inclui tipos padrão; projeto nomeado também é categoria do tipo Projeto |
+| `project` | id, name, description, effective_from, closed_on | Vigência inclusiva para classificações novas; encerramento preserva vínculos e histórico |
 | `record_allocation` | id, record_id, category_id?, project_id?, amount_minor | Soma deve fechar o valor alocável |
 | `budget` | id, category_id?, project_id?, month, planned_minor, revision | Planejado não altera caixa |
 | `recurrence_rule` | id, kind, anchor, cadence, params_json, policy, effective_from, version | Calendário, intervalo, pós-execução, por uso |
@@ -89,6 +89,8 @@ Guardar `balance_observation(account_id, observed_on, observed_minor, source)` c
 | `import_origin` | arquivo, linha, digest/ID de origem | suspeita de duplicação exige revisão |
 
 **Não adicionar automaticamente todas as tabelas acima:** o desenho é conceitual. Implementar somente o necessário para os casos de uso previstos; contratos e invariantes, não o número de entidades, definem a qualidade. Usar transação única para aplicar uma ação em lote e seus vínculos financeiros.
+
+Na implementação mobile, selecionar um projeto nomeado registra a categoria do tipo Projeto e mantém o vínculo do projeto usado por fluxo e custos. O início é obrigatório ao criar; `closed_on` nulo indica ativo. Em registros anteriores à migration v3, `effective_from` fica desconhecido (`NULL`) até uma correção explícita, sem estimar datas.
 
 **Estados ortogonais:** `nature` (estimativa/contrato/fato), `obligation_status` (não devido/aberto/parcial/liquidado/dispensado), `refund_status` (solicitado/a receber/parcial/recebido/cancelado) e `series_status` (ativa/encerrada/cancelada). Não criar um enum gigante que combine tudo em estados contraditórios.
 

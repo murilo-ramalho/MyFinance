@@ -5,12 +5,18 @@
 - Nova aba Perfil com nome de exibição, usuário local, atalhos de segurança/backup e ação para sair bloqueando a sessão.
 - O nome de exibição é uma preferência do livro cifrado, validada e auditada. O identificador de acesso permanece inalterado; não há migration de coluna SQLite.
 - Paleta compartilhada aplicada à navegação, formulários, telas de acesso, cartões e modais; barra inferior ajustada para cinco abas.
-- Verificação atual: 157 testes passaram (111 Node, 46 interface), além de typecheck e lint.
-- APK release ARM64+x86_64 com Perfil compilado e assinatura v2 verificada; não instalado no emulador antes da revisão humana da migration v2.
+- Alternância de tema claro/escuro ao lado do «+», com preferência local; cartões, navegação, Organizar e formulários acompanham o tema. O cartão de identidade fica claro no tema claro.
+- Verificação atual: 163 testes passaram (113 Node, 50 interface), além de typecheck e lint.
+- APK da versão anterior com Perfil foi aberto no AVD após a revisão da migration v2; o APK atual com tema claro/escuro e migration v3 foi compilado (72 MB) e assinatura v2 verificada, mas ainda não foi instalado.
+- Cabeçalho da tela inicial Android ganhou 14 dp de margem superior; APK recompilado e atualizado no AVD.
+- Formulário de movimento usa Projeto como categoria (sem seletor separado), mostra Crédito e permite cadastrar o cartão no próprio registro. Lista agora mostra a categoria junto da forma de pagamento.
+- Filtros de movimentação (situação, tipo, descrição e ordem) foram agrupados no botão «Filtrar» com folha de aplicação e limpeza.
+- Projetos nomeados aparecem como categorias de tipo Projeto, com início da vigência e encerramento auditado; a migration v3 preserva datas desconhecidas dos registros antigos.
+- Cada migration SQLite fica em `mobile/src/persistence/migrations/vN.ts`; a migration v3 não altera v1/v2 e aguarda revisão antes de aplicar no AVD. O schema atual passa a v3.
 
 ## Categorias, formas de pagamento e caixa físico — 14/11/2026
 
-- Perfil local inclui tipos de categoria Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra; projeto concreto continua como vínculo separado. Migrations numeradas adicionam essas classificações sem trocar IDs, vínculos ou movimentos existentes.
+- Perfil local inclui tipos de categoria Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra. Projeto nomeado aparece no seletor de categoria e mantém seu vínculo para fluxo/custos; migration v3 acrescenta datas de vigência sem trocar IDs ou movimentos existentes.
 - Um seletor único de movimentação substitui o seletor duplicado de tipo de dinheiro: débito, Pix, transferência, dinheiro físico e cartões cadastrados; entradas incluem Pix, transferência, outro digital e dinheiro físico.
 - Dinheiro físico continua compondo o saldo consolidado e ganha rótulo/subtotal separado. Pagamentos reais guardam a forma usada; forma digital não duplica o efeito no caixa.
 - Exportação CSV inclui forma de pagamento e importação continua aceitando o cabeçalho anterior.

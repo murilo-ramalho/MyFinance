@@ -20,7 +20,7 @@ Barra inferior com cinco destinos: **Início**, **Movimentações**, **Visões**
 | T-05 | Contas e reservas | Onde está o dinheiro? | contas reais, envelopes virtuais, liquidez, movimentações | transferir, alocar, liberar |
 | T-06 | Orçamento | Planejado x realizado | categorias, desvio e comparação histórica | revisar previsão |
 | T-07 | Cartões/parcelas | Faturas e obrigações | limites, parcelas, vencimentos, pagamentos | registrar parcial, antecipar |
-| T-08 | Projetos e itens | Classificar entradas/saídas por projeto e acompanhar fluxo e custos/retorno | projeto com nome e descrição, entradas, saídas e líquido acumulado por estado; produto, quantidade, preço/kg, consumo, perdas e custo por uso (futuro) | criar projeto, associar movimento, compra/consumo |
+| T-08 | Projetos e itens | Classificar entradas/saídas por projeto e acompanhar fluxo e custos/retorno | projeto como categoria nomeada com início da vigência, estado vigente/encerrado e líquido acumulado por estado; produto, quantidade, preço/kg, consumo, perdas e custo por uso (futuro) | criar/encerrar projeto, associar movimento dentro da vigência, compra/consumo |
 | T-09 | Investimentos/patrimônio | Evolução e fontes de retorno | aportes, preço médio, dividendos, valor de mercado, dívidas | lançamento de evento |
 | T-10 | Relatórios | Mini análises | comparativo mensal, saldo mínimo, evolução do patrimônio, top desvios | filtro e detalhe |
 | T-11 | Agenda/pendências | Revisar lançamentos não confirmados | recorrências, atrasos e estimativas vencidas | confirmar, editar, adiar |
@@ -77,9 +77,9 @@ Barra inferior com cinco destinos: **Início**, **Movimentações**, **Visões**
 
 **Padrões:** data de operação = hoje; pagamento = hoje se status “pago agora”; quantidade = 1; conta e categoria sugeridas por modelo/histórico; último preço apenas sugestão visível. Editar um registro usa a **mesma tela**, carregando seus dados — não sobrescrever valores ao abrir. Mudança de data não deve substituir uma data de pagamento que o usuário editou manualmente. Campos personalizados vêm de tipos permitidos e não executam scripts.
 
-**Classificação e caixa:** o perfil oferece categorias padrão Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra, além de categorias personalizadas com tipo. O vínculo a um projeto concreto é campo separado. Um seletor único registra débito, Pix, transferência, dinheiro físico ou um cartão cadastrado; para entradas, Pix, transferência, outro digital ou dinheiro físico. Dinheiro físico soma no caixa total e tem subtotal próprio, sem seletor duplicado de tipo de dinheiro.
+**Classificação e caixa:** o perfil oferece categorias padrão Projeto, Imprevisto, Lazer (saideira), Recorrente e Extra, além de categorias personalizadas com tipo. Cada projeto nomeado aparece como uma categoria do tipo Projeto no mesmo seletor; escolher um grava a categoria Projeto e seu vínculo para custos/resultados. O projeto tem início da vigência, pode ser encerrado e só aparece para eventos dentro desse intervalo; encerrar preserva lançamentos e custos anteriores. Um seletor único registra débito, Pix, transferência, dinheiro físico ou um cartão cadastrado; para entradas, Pix, transferência, outro digital ou dinheiro físico. Dinheiro físico soma no caixa total e tem subtotal próprio, sem seletor duplicado de tipo de dinheiro.
 
-**Perfil e identidade visual:** a aba Perfil exibe nome de exibição e usuário local; somente o nome de exibição é editável, sem alterar credenciais/chaves. Segurança e backup abrem os controles cifrados e de biometria. Usar uma única paleta em telas, formulários, modais e navegação: fundo cinza frio, cartões brancos, texto azul-marinho, azul como ação e amarelo como realce; cores semânticas ficam reservadas para saldo positivo/negativo.
+**Perfil e identidade visual:** a aba Perfil exibe nome de exibição e usuário local; somente o nome de exibição é editável, sem alterar credenciais/chaves. Segurança e backup abrem os controles cifrados e de biometria. O controle de tema fica ao lado esquerdo do «+» e alterna claro/escuro; a preferência é local e acompanha telas, navegação, formulários e modais. O cartão de identidade usa a superfície do tema (branca no claro), com texto de contraste adequado. Azul identifica ações, amarelo realça e cores semânticas ficam reservadas para saldo positivo/negativo.
 
 **Natureza da informação:** controle “Expectativa / Compromisso confirmado / Realizado” + situação “Pendente / Parcial / Pago”; separar mesmo que a UI compacta mostre apenas os controles relevantes ao tipo.
 
@@ -151,6 +151,12 @@ Primeiro dia negativo: 12/dez [abrir]
 ## Regras visuais
 
 Valores negativos usam sinal `−`, texto explicativo e marcador, sem depender apenas da cor. Valores estimados exibem `previsto` e um horizonte. Ao editar, sinalizar alterações não salvas. Nunca lançar diálogo invasivo para cada compra corriqueira; pedir confirmação reforçada apenas para ações destrutivas, reserva protegida, restore, alteração de segurança e exportação.
+
+No Android, o cabeçalho da tela principal mantém 14 dp de margem superior para separar a marca e o botão «+» da barra de status e notificações.
+
+No formulário de movimentação, «Projeto» aparece somente como categoria. As formas de pagamento/recebimento ficam separadas: débito, Pix, transferência e dinheiro físico, além de crédito vinculado a cartão. Se ainda não houver cartão cadastrado, é possível cadastrá-lo sem sair do formulário. Conta digital, cartão e dinheiro físico permanecem identificáveis em campos próprios para visões de saldo.
+
+Na lista de movimentações, situação, tipo de movimento, busca por descrição e ordem cronológica ficam dentro do botão «Filtrar». Ele abre uma folha com botão «×», ações «Limpar» e «Aplicar filtros»; a lista só muda após aplicar. Fechar a folha descarta alterações ainda não aplicadas, e o botão indica quantos filtros estão ativos.
 
 Folhas de formulário e detalhes exibem um botão `×` no topo, com rótulo acessível e fechamento sem salvar; o botão inferior de voltar/fechar permanece disponível. Janelas de restauração e importação também oferecem o fechamento no topo.
 

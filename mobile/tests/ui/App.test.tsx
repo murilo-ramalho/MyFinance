@@ -4,6 +4,7 @@ import { StyleSheet } from 'react-native';
 import App from '../../App';
 import { FinanceStore } from '../../src/application/financeStore';
 import { createDemoBook } from '../../src/demo/demoData';
+import { emptyBook } from '../../src/domain/book';
 import { formatBrl } from '../../src/domain/money';
 
 let openProfileSettings: jest.Mock;
@@ -17,7 +18,9 @@ describe('app movement journeys', () => {
   beforeEach(async () => {
     openProfileSettings = jest.fn();
     lockProfile = jest.fn();
-    const store = new FinanceStore(createDemoBook('2026-10', '2026-10-25'));
+    const demoBook = createDemoBook('2026-10', '2026-10-25');
+    demoBook.categories.push({ id: 'category-project-type', name: 'Projeto', type: 'project' });
+    const store = new FinanceStore(demoBook);
     await render(<App store={store} username="murilo" onSettings={openProfileSettings} onLock={lockProfile} />);
   });
 
@@ -52,6 +55,29 @@ describe('app movement journeys', () => {
     expect(openProfileSettings).toHaveBeenCalledTimes(1);
     await tap('profile-lock');
     expect(lockProfile).toHaveBeenCalledTimes(1);
+  });
+
+  test('theme control changes the full app palette and keeps the profile card light in light mode', async () => {
+    expect(screen.getByLabelText('Ativar tema escuro')).toBeTruthy();
+    await tap('tab-profile');
+    expect(StyleSheet.flatten(screen.getByTestId('profile-hero').props.style).backgroundColor).toBe('#FFFFFF');
+    expect(StyleSheet.flatten(screen.getByTestId('profile-hero').props.style).borderColor).toBe('#DDE2EC');
+
+    await tap('theme-toggle-button');
+    expect(screen.getByLabelText('Ativar tema claro')).toBeTruthy();
+    expect(StyleSheet.flatten(screen.getByTestId('profile-hero').props.style).backgroundColor).toBe('#192337');
+    expect(StyleSheet.flatten(screen.getByTestId('safe-area').props.style).backgroundColor).toBe('#101726');
+
+    await tap('tab-workspace');
+    expect(StyleSheet.flatten(screen.getByTestId('workspace-panel-picker').props.style).backgroundColor).toBe('#26335F');
+
+    await tap('tab-profile');
+    await tap('profile-edit-name');
+    expect(StyleSheet.flatten(screen.getByTestId('record-editor-sheet').props.style).backgroundColor).toBe('#101726');
+    await tap('record-editor-dismiss');
+    await tap('theme-toggle-button');
+    expect(screen.getByLabelText('Ativar tema escuro')).toBeTruthy();
+    expect(StyleSheet.flatten(screen.getByTestId('profile-hero').props.style).backgroundColor).toBe('#FFFFFF');
   });
 
   test('shows the current and following month without demo content', () => {
@@ -105,7 +131,8 @@ describe('app movement journeys', () => {
     expect(screen.queryByText('Projeto (opcional)')).toBeNull();
 
     await tap('movement-details-toggle');
-    expect(screen.getByText('Projeto')).toBeTruthy();
+    expect(screen.getByText('Categoria')).toBeTruthy();
+    expect(screen.queryByTestId('movement-project-none')).toBeNull();
     expect(screen.queryByText(/^Débito · Conta:/)).toBeNull();
   });
 
@@ -142,18 +169,83 @@ describe('app movement journeys', () => {
     expect(screen.getByTestId('safe-spend-amount').props.children).toBe(formatBrl(244850));
   });
 
-  test('saves a digital/physical source and project label on a new movement', async () => {
+  test('adds projects as dated categories, then closes them without removing historical movements', async () => {
+    await tap('tab-views');
+    await tap('view-projects');
+    await tap('create-project-button');
+    await fireEvent(screen.getByTestId('project-form-modal'), 'show');
+    await enter('Nome do projeto', 'Viagem');
+    await enter('Início da vigência', '20/10/2026');
+    await enter('Descrição do projeto', 'Férias de outubro');
+    await tap('save-project-button');
+
+    expect(screen.getByTestId('project-status-project-1').props.children).toBe('Vigente desde 20/10/2026');
+    await tap('tab-movements');
+    await openNewMovementForm();
+    await enter('Descrição', 'Reserva da viagem');
+    await enter('Valor em reais', '50,00');
+    await tap('movement-category-project-project-1');
+    await tap('movement-save-button');
+
+    expect(within(screen.getByTestId('movement-row-movement-1')).getByText('Débito · Categoria: Viagem')).toBeTruthy();
+    await tap('tab-views');
+    await tap('view-projects');
+    await tap('close-project-project-1');
+    expect(screen.getByTestId('project-close-modal')).toBeTruthy();
+    await tap('cancel-close-project');
+    expect(screen.getByTestId('close-project-project-1')).toBeTruthy();
+    await tap('close-project-project-1');
+    await tap('confirm-close-project');
+
+    expect(screen.getByTestId('project-status-project-1').props.children).toBe('Encerrado em 25/10/2026 · vigente desde 20/10/2026');
+    expect(screen.getByTestId('movement-row-movement-1')).toBeTruthy();
+    expect(screen.queryByTestId('close-project-project-1')).toBeNull();
+
+    await tap('tab-movements');
+    await openNewMovementForm();
+    await enter('Descrição', 'Compra depois do projeto');
+    await enter('Valor em reais', '10,00');
+    await enter('Data do fato', '26/10/2026');
+    expect(screen.queryByTestId('movement-category-project-project-1')).toBeNull();
+    expect(screen.getByTestId('movement-category-category-project-type')).toBeTruthy();
+  });
+
+  test('offers a scheduled project as a category only from its effective date', async () => {
+    await tap('tab-views');
+    await tap('view-projects');
+    await tap('create-project-button');
+    await fireEvent(screen.getByTestId('project-form-modal'), 'show');
+    await enter('Nome do projeto', 'Reforma');
+    await enter('Início da vigência', '30/10/2026');
+    await enter('Descrição do projeto', 'Reforma programada');
+    await tap('save-project-button');
+
+    await tap('tab-movements');
+    await openNewMovementForm();
+    expect(screen.queryByTestId('movement-category-project-project-1')).toBeNull();
+    await enter('Descrição', 'Material para reforma');
+    await enter('Valor em reais', '100,00');
+    await tap('movement-option-compromisso');
+    await enter('Data prevista do evento', '30/10/2026');
+    await enter('Data prevista para o caixa', '30/10/2026');
+    expect(screen.getByTestId('movement-category-project-project-1')).toBeTruthy();
+  });
+
+  test('uses Projeto as a category and records physical cash separately', async () => {
     await tap('tab-movements');
     await openNewMovementForm();
     await enter('Descrição', 'Material físico de teste');
     await enter('Valor em reais', '10,00');
     await tap('movement-payment-physical-cash');
-    await tap('movement-project-printer-3d');
+    expect(screen.queryByTestId('movement-project-printer-3d')).toBeNull();
+    await tap('movement-category-category-project-type');
     await tap('movement-save-button');
 
-    expect(screen.getByTestId('movement-row-movement-1')).toBeTruthy();
-    expect(screen.getByText('Dinheiro físico · Projeto: Impressora 3D')).toBeTruthy();
+    const row = screen.getByTestId('movement-row-movement-1');
+    expect(within(row).getByText(/Dinheiro físico/)).toBeTruthy();
     expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(473850));
+    await openMovement('movement-row-movement-1');
+    expect(screen.getByTestId('movement-category-category-project-type').props.accessibilityState.selected).toBe(true);
   });
 
   test('saves Pix as a payment form while retaining its digital cash effect', async () => {
@@ -169,52 +261,20 @@ describe('app movement journeys', () => {
     expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(473850));
   });
 
-  test('creates a named project and classifies income and expense movements under it', async () => {
-    await tap('tab-views');
-    await tap('view-projects');
-    await tap('create-project-button');
-    await fireEvent(screen.getByTestId('project-form-modal'), 'show');
-
-    await tap('save-project-button');
-    expect(screen.getByTestId('project-form-error').props.children).toBe('Informe o nome do projeto.');
-    await enter('Nome do projeto', 'Freela');
-    await tap('save-project-button');
-    expect(screen.getByTestId('project-form-error').props.children).toBe('Informe uma descrição para o projeto.');
-    await enter('Descrição do projeto', 'Serviços de design');
-    await tap('save-project-button');
-
-    expect(screen.getByTestId('project-card-project-1')).toBeTruthy();
-    expect(screen.getByTestId('project-description-project-1').props.children).toBe('Serviços de design');
-
-    await tap('create-project-button');
-    await fireEvent(screen.getByTestId('project-form-modal'), 'show');
-    await enter('Nome do projeto', 'freela');
-    await enter('Descrição do projeto', 'Outro projeto');
-    await tap('save-project-button');
-    expect(screen.getByTestId('project-form-error').props.children).toBe('Já existe um projeto com esse nome.');
-    await tap('close-project-form-button');
-
+  test('treats Projeto as a category without a second project selector', async () => {
     await tap('tab-movements');
     await openNewMovementForm();
-    await enter('Descrição', 'Recebimento do freela');
-    await enter('Valor em reais', '500,00');
-    await tap('movement-option-entrada');
-    await tap('movement-project-project-1');
-    await tap('movement-save-button');
-    const incomeRow = screen.getByTestId('movement-row-movement-1');
-    expect(within(incomeRow).getByText('Transferência · Projeto: Freela')).toBeTruthy();
-
-    await openNewMovementForm();
-    await enter('Descrição', 'Material do freela');
+    const form = within(screen.getByTestId('movement-form-modal'));
+    expect(form.getByTestId('movement-category-category-project-type')).toBeTruthy();
+    expect(form.queryByTestId('movement-project-none')).toBeNull();
+    await enter('Descrição', 'Compra para projeto');
     await enter('Valor em reais', '30,00');
-    await tap('movement-project-project-1');
+    await tap('movement-category-category-project-type');
     await tap('movement-save-button');
-    const expenseRow = screen.getByTestId('movement-row-movement-2');
-    expect(within(expenseRow).getByText('Débito · Projeto: Freela')).toBeTruthy();
-    await tap('tab-views');
-    await tap('view-projects');
-    expect(screen.getByTestId('project-flow-net-realized-project-1').props.children).toBe(formatBrl(47000));
-    expect(screen.getByTestId('project-flow-net-projected-project-1').props.children).toBe(formatBrl(47000));
+
+    await openMovement('movement-row-movement-1');
+    expect(screen.getByTestId('movement-category-category-project-type').props.accessibilityState.selected).toBe(true);
+    expect(screen.queryByTestId('movement-project-project-1')).toBeNull();
   });
 
   test('keeps a card purchase date separate from its projected cash date', async () => {
@@ -222,9 +282,10 @@ describe('app movement journeys', () => {
     await openNewMovementForm();
     await enter('Descrição', 'Compra de teste no cartão');
     await enter('Valor em reais', '20,00');
+    await tap('movement-payment-credit-card');
     await tap('movement-card-demo-card');
 
-    expect(within(screen.getByTestId('movement-card-demo-card')).getByText('Crédito · Cartão de demonstração')).toBeTruthy();
+    expect(within(screen.getByTestId('movement-card-demo-card')).getByText('Cartão de demonstração')).toBeTruthy();
     expect(screen.getByLabelText('Data prevista da compra')).toBeTruthy();
     expect(screen.getByLabelText('Data prevista para pagar a fatura')).toBeTruthy();
     await enter('Data prevista da compra', '30/10/2026');
@@ -244,13 +305,15 @@ describe('app movement journeys', () => {
     expect(screen.getByTestId('movement-payment-debit').props.accessibilityState.selected).toBe(true);
     expect(screen.getByTestId('movement-payment-pix')).toBeTruthy();
     expect(screen.getByTestId('movement-payment-transfer')).toBeTruthy();
+    expect(screen.getByTestId('movement-payment-credit-card')).toBeTruthy();
     await tap('movement-payment-physical-cash');
     expect(screen.getByTestId('movement-payment-physical-cash').props.accessibilityState.selected).toBe(true);
-    expect(screen.getByTestId('movement-card-demo-card').props.accessibilityState.selected).toBe(false);
+    expect(screen.queryByTestId('movement-card-demo-card')).toBeNull();
 
-    await tap('movement-card-demo-card');
-    expect(screen.getByTestId('movement-payment-physical-cash').props.accessibilityState.selected).toBe(false);
+    await tap('movement-payment-credit-card');
+    expect(screen.getByTestId('movement-payment-credit-card').props.accessibilityState.selected).toBe(true);
     expect(screen.getByTestId('movement-card-demo-card').props.accessibilityState.selected).toBe(true);
+    expect(screen.getByTestId('movement-payment-physical-cash').props.accessibilityState.selected).toBe(false);
   });
 
   test('uses the same receipt selector with digital and physical entry methods', async () => {
@@ -273,11 +336,11 @@ describe('app movement journeys', () => {
     await tap('view-projects');
     await openMovement('movement-row-demo-market');
 
-    expect(screen.getByTestId('movement-project-food').props.accessibilityState.selected).toBe(true);
+    expect(screen.queryByTestId('movement-project-food')).toBeNull();
     await tap('movement-save-button');
     const marketRow = screen.getByTestId('movement-row-demo-market');
     expect(marketRow).toBeTruthy();
-    expect(within(marketRow).getByText('Débito · Projeto: Alimentação')).toBeTruthy();
+    expect(within(marketRow).getByText('Débito · Categoria: Alimentação')).toBeTruthy();
   });
 
   test('explains a negative safe-spend estimate with text and the first insufficient date', async () => {
@@ -406,22 +469,29 @@ describe('app movement journeys', () => {
 
   test('filters movements by status, direction, and description, then restores the defaults', async () => {
     await tap('tab-movements');
-    await enter('Buscar movimentações', 'Mercado');
-
-    expect(screen.getByTestId('movement-row-demo-market')).toBeTruthy();
-    expect(screen.getByTestId('movement-row-demo-groceries')).toBeTruthy();
-    expect(screen.queryByTestId('movement-row-demo-salary')).toBeNull();
-
-    await tap('filter-nature-forecast');
-    expect(screen.getByTestId('movement-row-demo-groceries')).toBeTruthy();
-    expect(screen.queryByTestId('movement-row-demo-market')).toBeNull();
-
-    await tap('filter-direction-income');
-    expect(screen.getByText('Nenhum resultado')).toBeTruthy();
-
-    await tap('reset-movement-filters-button');
+    await tap('movement-filter-open-button');
+    await enter('Buscar movimentações', 'Descartar este rascunho');
+    await tap('close-movement-filters-button');
     expect(screen.getByTestId('movement-row-demo-market')).toBeTruthy();
     expect(screen.getByTestId('movement-row-demo-salary')).toBeTruthy();
+
+    await tap('movement-filter-open-button');
+    expect(screen.getByLabelText('Buscar movimentações').props.value).toBe('');
+    await enter('Buscar movimentações', 'Mercado');
+    await tap('filter-nature-forecast');
+    await tap('filter-direction-income');
+    expect(screen.getByTestId('movement-row-demo-market')).toBeTruthy();
+    expect(screen.getByTestId('movement-row-demo-groceries')).toBeTruthy();
+    expect(screen.getByTestId('movement-row-demo-salary')).toBeTruthy();
+    await tap('apply-movement-filters-button');
+    expect(screen.getByText('Nenhum resultado')).toBeTruthy();
+
+    await tap('movement-filter-open-button');
+    await tap('reset-movement-filters-button');
+    await tap('apply-movement-filters-button');
+    expect(screen.getByTestId('movement-row-demo-market')).toBeTruthy();
+    expect(screen.getByTestId('movement-row-demo-salary')).toBeTruthy();
+    expect(screen.getByTestId('movement-filter-open-button').props.accessibilityLabel).toBe('Abrir filtros de movimentações');
   });
 
   test('changes chronological order while keeping the newest-first default', async () => {
@@ -430,9 +500,12 @@ describe('app movement journeys', () => {
     const rowIds = () => screen.getAllByTestId(/^movement-row-/).map((row) => row.props.testID);
     expect(rowIds()[0]).toBe('movement-row-demo-electricity');
 
-    await tap('movement-sort-button');
-    expect(screen.getByText('Antigas ↑')).toBeTruthy();
+    await tap('movement-filter-open-button');
+    await tap('filter-sort-oldest');
+    expect(rowIds()[0]).toBe('movement-row-demo-electricity');
+    await tap('apply-movement-filters-button');
     expect(rowIds()[0]).toBe('movement-row-demo-rent');
+    expect(screen.getByTestId('movement-filter-open-button').props.accessibilityLabel).toBe('Abrir filtros de movimentações, 1 ativos');
   });
 
   test('propagates a retroactive expense without inventing a historical opening balance and projects beyond next month', async () => {
@@ -536,5 +609,28 @@ describe('app movement journeys', () => {
     await openMovement('movement-row-demo-rent');
     expect(screen.getByLabelText('Data do fato').props.value).toBe('05/10/2026');
     expect(screen.getByLabelText('Data prevista para o caixa').props.value).toBe('27/10/2026');
+  });
+});
+
+describe('credit card registration from a movement', () => {
+  test('shows Crédito and registers its card without leaving the movement form', async () => {
+    const store = new FinanceStore(emptyBook('2026-10'));
+    await render(<App store={store} />);
+    await fireEvent.press(screen.getByTestId('add-movement-button'));
+    await fireEvent(screen.getByTestId('movement-form-modal'), 'show');
+    await fireEvent.press(screen.getByTestId('movement-details-toggle'));
+    await fireEvent.changeText(screen.getByLabelText('Descrição'), 'Compra no cartão');
+    await fireEvent.changeText(screen.getByLabelText('Valor em reais'), '25,00');
+    await fireEvent.press(screen.getByTestId('movement-payment-credit-card'));
+
+    expect(screen.getByLabelText('Nome do cartão')).toBeTruthy();
+    expect(screen.getByTestId('movement-payment-credit-card').props.accessibilityState.selected).toBe(true);
+    await fireEvent.changeText(screen.getByLabelText('Nome do cartão'), 'Cartão principal');
+    await fireEvent.press(screen.getByTestId('movement-create-card'));
+
+    expect(screen.queryByLabelText('Nome do cartão')).toBeNull();
+    expect(screen.getByText('Cartão principal')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('movement-save-button'));
+    expect(within(screen.getByTestId('movement-row-movement-1')).getByText('Crédito · Cartão principal')).toBeTruthy();
   });
 });

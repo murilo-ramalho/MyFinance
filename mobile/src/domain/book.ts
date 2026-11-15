@@ -43,7 +43,12 @@ export function categoriesWithDefaults(categories: readonly Category[]): Categor
   }
   return result;
 }
-export interface BookProject { id: string; name: string; description: string }
+export interface BookProject {
+  id: string; name: string; description: string;
+  /** Null or omitted only for projects created before lifecycle dates were introduced. */
+  effectiveFrom?: CivilDate | null;
+  closedOn?: CivilDate | null;
+}
 export interface CreditCard { id: string; name: string }
 export interface Preference { id: 'time-zone' | 'safe-horizon' | 'profile-name'; value: string }
 export interface Operation {
@@ -153,6 +158,7 @@ export type FinanceCommand =
   | { kind: 'save-account'; account: Account }
   | { kind: 'save-category'; category: Category }
   | { kind: 'save-project'; project: BookProject }
+  | { kind: 'close-project'; projectId: string; closedOn: CivilDate }
   | { kind: 'save-card'; card: CreditCard }
   | { kind: 'create-operation'; operation: OperationInput }
   | { kind: 'edit-operation'; operationId: string; title: string; categoryId: string | null; projectId: string | null; occurredOn: CivilDate | null }

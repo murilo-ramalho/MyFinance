@@ -1,88 +1,9 @@
 import { BOOK_TABLES, validateBook } from '../domain/bookCommands.ts';
-import { DEFAULT_CATEGORIES, emptyBook, type Category, type FinanceBook } from '../domain/book.ts';
+import { emptyBook, type FinanceBook } from '../domain/book.ts';
+import { SCHEMA_MIGRATIONS } from './migrations/index.ts';
+import type { BookDatabase } from './migrations/types.ts';
 
-export type SqlValue = string | number | null;
-export interface BookDatabase {
-  execSync(sql: string): void;
-  runSync(sql: string, ...parameters: SqlValue[]): unknown;
-  getAllSync<T>(sql: string, ...parameters: SqlValue[]): T[];
-  getFirstSync<T>(sql: string, ...parameters: SqlValue[]): T | null;
-  closeSync(): void;
-}
-
-const RELATIONS: Partial<Record<typeof BOOK_TABLES[number], Record<string, string>>> = {
-  movements: { accountId: 'accounts', categoryId: 'categories', projectId: 'projects', cardId: 'cards' },
-  operations: { accountId: 'accounts', categoryId: 'categories', projectId: 'projects', cardId: 'cards', planId: 'plans' },
-  obligations: { operationId: 'operations' },
-  settlements: { obligationId: 'obligations', accountId: 'accounts', creditRefundId: 'refunds' },
-  refunds: { operationId: 'operations', accountId: 'accounts', cardId: 'cards' },
-  transfers: { fromAccountId: 'accounts', toAccountId: 'accounts' },
-  reserves: { accountId: 'accounts' }, plans: { projectId: 'projects', convertedOperationId: 'operations' },
-  budgets: { categoryId: 'categories' }, recurrenceRules: { accountId: 'accounts', categoryId: 'categories', projectId: 'projects' },
-  recurrenceExceptions: { ruleId: 'recurrenceRules' }, stockLots: { itemId: 'stockItems', operationId: 'operations' },
-  stockUses: { itemId: 'stockItems', projectId: 'projects' },
-  productionCosts: { projectId: 'projects', saleOperationId: 'operations' }, trades: { assetId: 'assets', accountId: 'accounts' },
-  tools: { operationId: 'operations' },
-};
-const MONEY_FIELDS: Partial<Record<typeof BOOK_TABLES[number], string>> = {
-  movements: 'amountMinor', operations: 'amountMinor', obligations: 'amountMinor', settlements: 'amountMinor',
-  refunds: 'amountMinor', transfers: 'amountMinor', reserves: 'amountMinor', plans: 'estimatedMinor',
-  budgets: 'amountMinor', stockLots: 'costMinor', productionCosts: 'amountMinor', trades: 'amountMinor',
-};
-
-function createSchemaV1(database: BookDatabase): void {
-  database.execSync(`CREATE TABLE book_meta (
-    id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL CHECK(version = 1),
-    opening_month TEXT NOT NULL, cushion_minor INTEGER NOT NULL CHECK(cushion_minor >= 0),
-    baseline_json TEXT NOT NULL CHECK(json_valid(baseline_json)), revision INTEGER NOT NULL CHECK(revision >= 0)
-  )`);
-  // Identifiers and JSON paths below come exclusively from this fixed schema, never user input.
-  for (const table of BOOK_TABLES) {
-    const relations = Object.entries(RELATIONS[table] ?? {}).map(([field, target]) =>
-      `${field} TEXT GENERATED ALWAYS AS (json_extract(payload, '$.${field}')) STORED REFERENCES ${target}(id) DEFERRABLE INITIALLY DEFERRED`);
-    const money = MONEY_FIELDS[table];
-    const constraints = money ? [`CHECK(json_extract(payload, '$.${money}') IS NULL OR
-      (typeof(json_extract(payload, '$.${money}')) = 'integer' AND json_extract(payload, '$.${money}') BETWEEN 0 AND 9007199254740991))`] : [];
-    database.execSync(`CREATE TABLE ${table} (id TEXT PRIMARY KEY NOT NULL,
-      payload TEXT NOT NULL CHECK(json_valid(payload)) CHECK(json_extract(payload, '$.id') = id)
-      ${[...relations, ...constraints].map((entry) => `, ${entry}`).join('')})`);
-  }
-  database.execSync(`CREATE TABLE book_requests (id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL);
-    CREATE TABLE book_audit (request_id TEXT PRIMARY KEY NOT NULL REFERENCES book_requests(id) DEFERRABLE INITIALLY DEFERRED,
-      payload TEXT NOT NULL CHECK(json_valid(payload)))`);
-}
-
-function seedDefaultCategories(database: BookDatabase): void {
-  const rows = database.getAllSync<{ id: string; payload: string }>('SELECT id, payload FROM categories ORDER BY rowid');
-  const categories = rows.map((row) => ({ id: row.id, value: JSON.parse(row.payload) as Category }));
-  const byName = new Map(categories.map((entry) => [entry.value.name.trim().toLocaleLowerCase('pt-BR'), entry]));
-  const byId = new Map(categories.map((entry) => [entry.id, entry]));
-  for (const preset of DEFAULT_CATEGORIES) {
-    const existing = byName.get(preset.name.trim().toLocaleLowerCase('pt-BR'));
-    if (existing) {
-      if (!existing.value.type) {
-        const updated = { ...existing.value, type: preset.type };
-        database.runSync('UPDATE categories SET payload = ? WHERE id = ?', JSON.stringify(updated), existing.id);
-      }
-      continue;
-    }
-    const sameId = byId.get(preset.id);
-    if (sameId) {
-      if (!sameId.value.type) {
-        const updated = { ...sameId.value, type: preset.type };
-        database.runSync('UPDATE categories SET payload = ? WHERE id = ?', JSON.stringify(updated), sameId.id);
-      }
-      continue;
-    }
-    database.runSync('INSERT INTO categories (id, payload) VALUES (?, ?)', preset.id, JSON.stringify(preset));
-  }
-}
-
-/** Add new, numbered, transactional migrations here; never rewrite an existing migration. */
-const SCHEMA_MIGRATIONS: readonly { version: number; apply(database: BookDatabase): void }[] = [
-  { version: 1, apply: createSchemaV1 },
-  { version: 2, apply: seedDefaultCategories },
-];
+export type { BookDatabase, SqlValue } from './migrations/types.ts';
 
 function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
