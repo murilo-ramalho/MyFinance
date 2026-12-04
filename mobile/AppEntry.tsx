@@ -162,7 +162,16 @@ export default function AppEntry() {
           <Button label="Desbloquear com senha" onPress={unlock} />
           <Button label="Desbloquear com biometria" onPress={() => { void (async () => {
             try { await acceptSession(await (await import('./src/platform/vault')).unlockWithBiometrics()); }
-            catch { setError('Biometria cancelada, indisponível ou alterada. Use a senha local.'); }
+            catch (failure) {
+              const safeMessages = [
+                'Não foi possível concluir a autenticação biométrica. Tente novamente ou use sua senha local.',
+                'A biometria não está ativada ou precisa ser reativada. Use sua senha local.',
+                'A autenticação foi concluída, mas não foi possível abrir o cofre. Tente com sua senha local.',
+                'Não foi possível proteger a tela. A sessão permaneceu bloqueada.',
+              ];
+              setError(failure instanceof Error && safeMessages.includes(failure.message)
+                ? failure.message : 'Não foi possível desbloquear o cofre. Use sua senha local.');
+            }
           })(); }} />
         </> : existing === false ? <>
           <Button label="Criar perfil local" onPress={() => create()} />

@@ -61,7 +61,15 @@ O domínio usa centavos inteiros, quantidades exatas e comandos atômicos/idempo
 
 ## Rodar e atualizar no emulador do Android Studio
 
-Instale Node.js 22.13 ou mais recente, npm, Android Studio com Android SDK/Platform Tools e um JDK. No Android Studio, abra **Tools → Device Manager** e inicie um AVD. No terminal, confirme que o `adb` o reconhece:
+Instale Node.js 22.13 ou mais recente, npm, Android Studio com Android SDK/Platform Tools e um JDK. Se o Gradle informar `SDK location not found`, configure o caminho exibido em **Android Studio → Settings → Languages & Frameworks → Android SDK**. No Linux, com o SDK no caminho padrão, prepare o terminal assim (ajuste o caminho se necessário):
+
+```sh
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+```
+
+Também é possível definir `sdk.dir=/caminho/para/Android/Sdk` em `mobile/android/local.properties`; esse arquivo é local e ignorado pelo Git. No Android Studio, abra **Tools → Device Manager** e inicie um AVD. Confirme que o `adb` o reconhece:
 
 ```sh
 adb devices

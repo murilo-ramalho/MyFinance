@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BookRepository, openCipherRepository, type BookDatabase, type SqlValue } from '../src/persistence/bookRepository.ts';
 import { createDemoBook } from '../src/demo/demoData.ts';
+import { emptyBook } from '../src/domain/book.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
 import { accountBalance } from '../src/domain/bookSelectors.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
@@ -115,6 +116,60 @@ test('synthetic data survive a SQLite close/reopen; this is a schema test, not S
       assert.deepEqual(second.load(), book);
       assert.equal(accountBalance(second.load()!, 'digital', '2026-10-25'), 533600);
     } finally { second.close(); }
+  } finally { unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a movement retains distinct economic and cash dates after edits and SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-dates-'));
+  const file = join(directory, 'test.sqlite');
+  const book = createDemoBook('2026-10', '2026-10-25');
+  const movement = { ...book.movements[0], id: 'date-persistence', title: 'Teste de datas',
+    occurredOn: '2026-10-10' as const, settledOn: '2026-10-10' as const };
+  try {
+    const first = new BookRepository(adapter(new DatabaseSync(file)));
+    first.initialize(); first.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => first.commit(next, previous, revision));
+    store.save({ ...context, requestId: 'date-create', movement });
+    store.save({ ...context, requestId: 'date-edit', movement: { ...movement,
+      occurredOn: '2026-10-08', settledOn: '2026-10-17' } });
+    const saved = store.snapshot();
+    first.close();
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      const result = loaded.movements.find((entry) => entry.id === movement.id)!;
+      assert.equal(result.occurredOn, '2026-10-08');
+      assert.equal(result.settledOn, '2026-10-17');
+      assert.equal(loaded.audit.length, book.audit.length + 2);
+      assert.equal(accountBalance(loaded, 'digital', '2026-10-16'), accountBalance(book, 'digital', '2026-10-16'));
+      assert.equal(accountBalance(loaded, 'digital', '2026-10-17'), accountBalance(book, 'digital', '2026-10-17') + movement.amountMinor);
+    } finally { reopened.close(); }
+  } finally { unlinkSync(file); rmdirSync(directory); }
+});
+
+test('retroactive accountless movement preserves its earlier ledger start after reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-retroactive-'));
+  const file = join(directory, 'test.sqlite');
+  const book = emptyBook('2026-10');
+  try {
+    const first = new BookRepository(adapter(new DatabaseSync(file)));
+    first.initialize(); first.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => first.commit(next, previous, revision));
+    store.save({ ...context, requestId: 'retroactive-save', movement: {
+      id: 'retroactive-movement', title: 'Movimento fictício', currency: 'BRL', direction: 'expense', moneyType: 'digital', amountMinor: 1234,
+      nature: 'realized', cardId: null, projectId: null, occurredOn: '2026-09-10', expectedOn: null, plannedSettlementOn: null, settledOn: '2026-09-10',
+    } });
+    const saved = store.snapshot();
+    first.close();
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      assert.deepEqual(reopened.load(), saved);
+      assert.equal(reopened.load()!.openingMonth, '2026-09');
+      assert.equal(reopened.load()!.movements[0].settledOn, '2026-09-10');
+    } finally { reopened.close(); }
   } finally { unlinkSync(file); rmdirSync(directory); }
 });
 

@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { KeyboardAwareScrollView } from './KeyboardAwareScrollView';
+import { DateCalendar } from './DateCalendar';
 import { getActiveThemeMode, paletteFor, type ThemeMode } from './theme';
 
 export interface EditorField {
@@ -37,7 +39,7 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
   };
   return (
     <Modal visible transparent animationType="slide" onRequestClose={onClose} testID="record-editor">
-      <View style={editorStyles.backdrop}>
+      <KeyboardAvoidingView style={editorStyles.backdrop} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <View style={editorStyles.sheet} testID="record-editor-sheet">
           <View style={editorStyles.header}>
             <Text style={editorStyles.title}>{definition.title}</Text>
@@ -46,7 +48,7 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
               <Text style={editorStyles.dismissText}>×</Text>
             </Pressable>
           </View>
-          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={editorStyles.content}>
+          <KeyboardAwareScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={editorStyles.content}>
             {definition.note ? <Text style={editorStyles.hint}>{definition.note}</Text> : null}
             {definition.fields.map((field) => (
               <View key={field.key} style={editorStyles.field}>
@@ -63,6 +65,7 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
                   autoCorrect={!field.secret} multiline={field.multiline} editable={!field.readOnly && !busy}
                   onChangeText={(value) => setValues((current) => ({ ...current, [field.key]: value }))}
                   style={[editorStyles.input, field.readOnly && editorStyles.readOnly]} maxLength={field.maxLength ?? (field.multiline ? 2000 : 160)} />}
+                {!field.choices && !field.readOnly && /^Data\b/i.test(field.label) ? <DateCalendar value={values[field.key]} onChange={(value) => setValues((current) => ({ ...current, [field.key]: value }))} /> : null}
                 {field.hint ? <Text style={editorStyles.hint}>{field.hint}</Text> : null}
               </View>
             ))}
@@ -74,9 +77,9 @@ export function RecordEditor({ definition, onClose }: { definition: EditorDefini
             <Pressable accessibilityRole="button" testID="record-editor-close" disabled={busy} onPress={onClose} style={editorStyles.close}>
               <Text style={editorStyles.closeText}>Voltar</Text>
             </Pressable>
-          </ScrollView>
+          </KeyboardAwareScrollView>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

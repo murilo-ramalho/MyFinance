@@ -108,3 +108,7 @@ Antes de dados reais: revisar segurança, dependências/plugins, permissões rem
 - [SQLCipher API](https://www.zetetic.net/sqlcipher/sqlcipher-api/): chave e verificação do runtime.
 - [Expo SecureStore](https://docs.expo.dev/versions/v58.0.0/sdk/securestore/): proteção/autenticação do material e invalidação biométrica.
 - [Quick Crypto](https://github.com/margelo/react-native-quick-crypto) e [introdução oficial](https://crypto.margelo.com/docs/introduction/quick-start): provedor nativo; APIs conferidas também no pacote instalado.
+
+O desbloqueio biométrico apresenta mensagens separadas para falha na autenticação, ausência do material protegido, falha posterior ao abrir o cofre e falha na proteção da tela. A mensagem não identifica a causa nativa exata de uma autenticação recusada; a sessão continua bloqueada e a senha local permanece como alternativa. O fluxo depende de validação nativa após reiniciar, inclusive biometria inválida ou alterada.
+
+O mês de abertura registrado no perfil é uma referência inicial: registros retroativos sem conta ou restaurações validadas podem alterar o mês do livro. O desbloqueio valida a chave, a integridade e as regras do livro sem exigir que esses meses permaneçam iguais; não reescreve datas ou saldos ao abrir.

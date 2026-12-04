@@ -62,7 +62,8 @@ async function openSession(material: Material): Promise<VaultSession> {
   let book: FinanceBook;
   try {
     book = await loadOrRecoverInitialBook(repository, pendingInitialBookStorage(), keyHex, nativeCrypto);
-    if (book.openingMonth !== openingMonth) throw new Error('O mês de abertura do perfil não corresponde ao livro salvo.');
+    // The book's opening month may change after retroactive entries or a validated restore.
+    // The original profile month is metadata, not an integrity check for the encrypted book.
     if (book.openingMonth > monthOf(deviceToday(bookTimeZone(book)))) throw new Error('A abertura desse livro está no futuro. Confira a data do aparelho.');
     assertBookAmounts(book, deviceToday(bookTimeZone(book)));
   } catch (error) { repository.close(); key.fill(0); throw error; }
@@ -145,10 +146,19 @@ export async function unlockVault(password: string): Promise<VaultSession> {
 }
 
 export async function unlockWithBiometrics(): Promise<VaultSession> {
-  const protectedMaterial = await SecureStore.getItemAsync(BIOMETRIC,
-    { ...STORE_OPTIONS, requireAuthentication: true, authenticationPrompt: 'Desbloquear registros locais' });
-  if (!protectedMaterial) throw new Error('Biometria indisponível ou alterada. Use sua senha.');
-  return openSession(parseMaterial(protectedMaterial));
+  let protectedMaterial: string | null;
+  try {
+    protectedMaterial = await SecureStore.getItemAsync(BIOMETRIC,
+      { ...STORE_OPTIONS, requireAuthentication: true, authenticationPrompt: 'Desbloquear registros locais' });
+  } catch {
+    throw new Error('Não foi possível concluir a autenticação biométrica. Tente novamente ou use sua senha local.');
+  }
+  if (!protectedMaterial) throw new Error('A biometria não está ativada ou precisa ser reativada. Use sua senha local.');
+  try {
+    return await openSession(parseMaterial(protectedMaterial));
+  } catch {
+    throw new Error('A autenticação foi concluída, mas não foi possível abrir o cofre. Tente com sua senha local.');
+  }
 }
 
 /** Recovery uses only the backup password. The device session must be reauthenticated before replacement. */

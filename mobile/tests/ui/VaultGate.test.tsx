@@ -7,9 +7,10 @@ import { emptyBook } from '../../src/domain/book';
 
 const mockHasVault = jest.fn();
 const mockUnlock = jest.fn();
+const mockBiometricUnlock = jest.fn();
 const mockCreateVault = jest.fn();
 const mockPreventCapture = jest.fn();
-jest.mock('../../src/platform/vault', () => ({ hasVault: (...args: unknown[]) => mockHasVault(...args), unlockVault: (...args: unknown[]) => mockUnlock(...args), createVault: (...args: unknown[]) => mockCreateVault(...args) }));
+jest.mock('../../src/platform/vault', () => ({ hasVault: (...args: unknown[]) => mockHasVault(...args), unlockVault: (...args: unknown[]) => mockUnlock(...args), unlockWithBiometrics: (...args: unknown[]) => mockBiometricUnlock(...args), createVault: (...args: unknown[]) => mockCreateVault(...args) }));
 jest.mock('expo-screen-capture', () => ({ preventScreenCaptureAsync: (...args: unknown[]) => mockPreventCapture(...args) }));
 jest.mock('../../src/platform/deviceDate', () => ({ deviceToday: () => '2026-10-25' }));
 
@@ -17,7 +18,7 @@ jest.mock('../../src/platform/deviceDate', () => ({ deviceToday: () => '2026-10-
 describe('protected-session host', () => {
   let onState: ((state: AppStateStatus) => void) | undefined;
   beforeEach(() => {
-    mockHasVault.mockReset().mockResolvedValue(true); mockUnlock.mockReset(); mockCreateVault.mockReset(); mockPreventCapture.mockReset().mockResolvedValue(undefined);
+    mockHasVault.mockReset().mockResolvedValue(true); mockUnlock.mockReset(); mockBiometricUnlock.mockReset(); mockCreateVault.mockReset(); mockPreventCapture.mockReset().mockResolvedValue(undefined);
     AppState.currentState = 'active';
     jest.spyOn(AppState, 'addEventListener').mockImplementation((_event, listener) => { onState = listener; return { remove: jest.fn() }; });
   });
@@ -44,6 +45,40 @@ describe('protected-session host', () => {
     expect(screen.queryByTestId('closing-balance-2026-10')).toBeNull();
     expect(screen.queryByText('DEMONSTRAÇÃO · dados temporários')).toBeNull();
     expect(mockPreventCapture).not.toHaveBeenCalled();
+  });
+
+  test('biometric rejection keeps the vault closed and offers password access', async () => {
+    mockBiometricUnlock.mockRejectedValue(new Error('Não foi possível concluir a autenticação biométrica. Tente novamente ou use sua senha local.'));
+    await render(<AppEntry />);
+    await waitFor(() => expect(screen.getByLabelText('Desbloquear com biometria')).toBeTruthy());
+    await press('Desbloquear com biometria');
+    expect(screen.getByRole('alert').props.children).toContain('autenticação biométrica');
+    expect(screen.getByLabelText('Desbloquear com senha')).toBeTruthy();
+    expect(screen.queryByTestId('closing-balance-2026-10')).toBeNull();
+  });
+
+  test('screen protection failure after biometric authorization is not reported as biometric failure', async () => {
+    const lock = jest.fn();
+    mockBiometricUnlock.mockResolvedValue({ username: 'Perfil fictício', store: new FinanceStore(emptyBook('2026-10')), lock });
+    mockPreventCapture.mockRejectedValue(new Error('capture unavailable'));
+    await render(<AppEntry />);
+    await waitFor(() => expect(screen.getByLabelText('Desbloquear com biometria')).toBeTruthy());
+    await press('Desbloquear com biometria');
+    expect(screen.getByRole('alert').props.children).toContain('Não foi possível proteger a tela');
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('closing-balance-2026-10')).toBeNull();
+  });
+
+  test('biometric authorization opens a protected session and locks on background', async () => {
+    const lock = jest.fn();
+    mockBiometricUnlock.mockResolvedValue({ username: 'Perfil fictício', store: new FinanceStore(emptyBook('2026-10')), lock });
+    await render(<AppEntry />);
+    await waitFor(() => expect(screen.getByLabelText('Desbloquear com biometria')).toBeTruthy());
+    await press('Desbloquear com biometria');
+    expect(screen.getByText('Seu histórico está vazio')).toBeTruthy();
+    await act(() => { onState?.('background'); });
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText('Desbloquear com senha')).toBeTruthy();
   });
 
   test('startup offers only protected local records and no mock-data route', async () => {

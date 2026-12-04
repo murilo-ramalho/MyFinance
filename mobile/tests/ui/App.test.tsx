@@ -9,6 +9,7 @@ import { formatBrl } from '../../src/domain/money';
 
 let openProfileSettings: jest.Mock;
 let lockProfile: jest.Mock;
+let store: FinanceStore;
 
 jest.mock('../../src/platform/deviceDate', () => ({
   deviceToday: () => '2026-10-25',
@@ -20,7 +21,7 @@ describe('app movement journeys', () => {
     lockProfile = jest.fn();
     const demoBook = createDemoBook('2026-10', '2026-10-25');
     demoBook.categories.push({ id: 'category-project-type', name: 'Projeto', type: 'project' });
-    const store = new FinanceStore(demoBook);
+    store = new FinanceStore(demoBook);
     await render(<App store={store} username="murilo" onSettings={openProfileSettings} onLock={lockProfile} />);
   });
 
@@ -29,7 +30,22 @@ describe('app movement journeys', () => {
   }
 
   async function enter(label: string, value: string): Promise<void> {
-    await fireEvent.changeText(screen.getByLabelText(label), value);
+    const field = screen.getByLabelText(label);
+    if (field.props.accessibilityRole !== 'button' || !label.startsWith('Data ')) {
+      await fireEvent.changeText(field, value);
+      return;
+    }
+    await fireEvent.press(field);
+    if (!value) { await fireEvent.press(screen.getByLabelText('Limpar data')); return; }
+    const [day, month, year] = value.split('/').map(Number);
+    const target = year * 12 + month - 1;
+    for (;;) {
+      const [shownMonth, shownYear] = screen.getByTestId('calendar-month-label').props.children.join('').split('/').map(Number);
+      const current = shownYear * 12 + shownMonth - 1;
+      if (current === target) break;
+      await fireEvent.press(screen.getByLabelText(current < target ? 'Próximo mês' : 'Mês anterior'));
+    }
+    await fireEvent.press(screen.getByLabelText(`Dia ${day}`));
   }
 
   async function openNewMovementForm(): Promise<void> {
@@ -134,6 +150,40 @@ describe('app movement journeys', () => {
     expect(screen.getByText('Categoria')).toBeTruthy();
     expect(screen.queryByTestId('movement-project-none')).toBeNull();
     expect(screen.queryByText(/^Débito · Conta:/)).toBeNull();
+  });
+
+  test('follows the event date until the cash date is changed, including calendar selection', async () => {
+    await openNewMovementForm();
+    await enter('Data do fato', '12/10/2026');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('12/10/2026');
+    await enter('Data do pagamento/recebimento', '14/10/2026');
+    await enter('Data do fato', '15/10/2026');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('14/10/2026');
+    await fireEvent.press(screen.getByLabelText('Data do fato'));
+    await fireEvent.press(screen.getByLabelText('Dia 16'));
+    expect(screen.getByLabelText('Data do fato').props.accessibilityValue.text).toBe('16/10/2026');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('14/10/2026');
+  });
+
+  test('calendar limits days to the selected month and synchronizes a selected date', async () => {
+    await openNewMovementForm();
+    await enter('Data do fato', '31/01/2027');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('31/01/2027');
+    await fireEvent.press(screen.getByLabelText('Data do fato'));
+    await fireEvent.press(screen.getByLabelText('Próximo mês'));
+    expect(screen.queryByLabelText('Dia 31')).toBeNull();
+    await fireEvent.press(screen.getByLabelText('Dia 28'));
+    expect(screen.getByLabelText('Data do fato').props.accessibilityValue.text).toBe('28/02/2027');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('28/02/2027');
+  });
+
+  test('choosing a date and closing the form does not change saved records', async () => {
+    const before = store.snapshot();
+    await openNewMovementForm();
+    await fireEvent.press(screen.getByLabelText('Data do fato'));
+    await fireEvent.press(screen.getByLabelText('Dia 16'));
+    await fireEvent.press(screen.getByLabelText('Fechar'));
+    expect(store.snapshot()).toEqual(before);
   });
 
   test('shows a conservative safe-spend estimate and lets the user compare the expected scenario', async () => {
@@ -409,7 +459,7 @@ describe('app movement journeys', () => {
     expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(487400));
   });
 
-  test('rejects an empty description and invalid dates without adding a movement', async () => {
+  test('rejects an empty description and invalid amount without adding a movement', async () => {
     await tap('tab-movements');
     await openNewMovementForm();
     await tap('movement-save-button');
@@ -422,11 +472,6 @@ describe('app movement journeys', () => {
     await tap('movement-save-button');
     expect(screen.getByRole('alert').props.children).toBe('Digite um valor válido, por exemplo 25,90.');
 
-    await enter('Valor em reais', '10,00');
-    await enter('Data do fato', '31/02/2026');
-    await tap('movement-save-button');
-
-    expect(screen.getByRole('alert').props.children).toBe('Confira as datas no formato DD/MM/AAAA.');
     expect(screen.queryByTestId('movement-row-movement-1')).toBeNull();
   });
 
@@ -436,8 +481,8 @@ describe('app movement journeys', () => {
 
     expect(screen.getByDisplayValue('Moradia')).toBeTruthy();
     expect(screen.getByDisplayValue('1600,00')).toBeTruthy();
-    expect(screen.getByLabelText('Data do fato').props.value).toBe('05/10/2026');
-    expect(screen.getByLabelText('Data do pagamento/recebimento').props.value).toBe('05/10/2026');
+    expect(screen.getByLabelText('Data do fato').props.accessibilityValue.text).toBe('05/10/2026');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('05/10/2026');
 
     await tap('movement-save-button');
     expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(474850));
@@ -445,8 +490,8 @@ describe('app movement journeys', () => {
     await openNewMovementForm();
     expect(screen.getByLabelText('Descrição').props.value).toBe('');
     expect(screen.getByLabelText('Valor em reais').props.value).toBe('');
-    expect(screen.getByLabelText('Data do fato').props.value).toBe('25/10/2026');
-    expect(screen.getByLabelText('Data do pagamento/recebimento').props.value).toBe('25/10/2026');
+    expect(screen.getByLabelText('Data do fato').props.accessibilityValue.text).toBe('25/10/2026');
+    expect(screen.getByLabelText('Data do pagamento/recebimento').props.accessibilityValue.text).toBe('25/10/2026');
   });
 
   test('keeps forecast event and planned cash dates distinct in the saved row', async () => {
@@ -594,8 +639,8 @@ describe('app movement journeys', () => {
     await enter('Data prevista do evento', '');
     await tap('movement-save-button');
     await openMovement('movement-row-movement-1');
-    expect(screen.getByLabelText('Data prevista do evento').props.value).toBe('');
-    expect(screen.getByLabelText('Data prevista para o caixa').props.value).toBe('25/10/2026');
+    expect(screen.getByLabelText('Data prevista do evento').props.accessibilityValue.text).toBe('Não informada');
+    expect(screen.getByLabelText('Data prevista para o caixa').props.accessibilityValue.text).toBe('25/10/2026');
     await tap('movement-save-button');
     expect(screen.getByTestId('movement-closing-balance-2026-10').props.children).toBe(formatBrl(473850));
   });
@@ -607,8 +652,8 @@ describe('app movement journeys', () => {
     await enter('Data prevista para o caixa', '27/10/2026');
     await tap('movement-save-button');
     await openMovement('movement-row-demo-rent');
-    expect(screen.getByLabelText('Data do fato').props.value).toBe('05/10/2026');
-    expect(screen.getByLabelText('Data prevista para o caixa').props.value).toBe('27/10/2026');
+    expect(screen.getByLabelText('Data do fato').props.accessibilityValue.text).toBe('05/10/2026');
+    expect(screen.getByLabelText('Data prevista para o caixa').props.accessibilityValue.text).toBe('27/10/2026');
   });
 });
 

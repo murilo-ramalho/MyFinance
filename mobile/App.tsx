@@ -1,3 +1,5 @@
+import { KeyboardAwareScrollView } from './src/ui/KeyboardAwareScrollView';
+import { DateCalendar } from './src/ui/DateCalendar';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SymbolView } from 'expo-symbols';
 import {
@@ -1146,7 +1148,7 @@ function MovementFiltersModal({ visible, filters, onChange, onClose, onReset, on
             </Pressable>
           </View>
 
-          <ScrollView style={styles.formBody} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={styles.filterContent}>
+          <KeyboardAwareScrollView style={styles.formBody} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={styles.filterContent}>
             <View style={styles.filterSection}>
               <Text style={styles.filterSectionTitle}>Situação</Text>
               <View style={styles.formChipRow}>
@@ -1188,7 +1190,7 @@ function MovementFiltersModal({ visible, filters, onChange, onClose, onReset, on
                 <FilterChip label="Antigas primeiro" selected={filters.sortOrder === 'oldest'} testID="filter-sort-oldest" onPress={() => update({ sortOrder: 'oldest' })} />
               </View>
             </View>
-          </ScrollView>
+          </KeyboardAwareScrollView>
 
           <View style={styles.filterFooter}>
             <Pressable accessibilityRole="button" testID="reset-movement-filters-button" onPress={onReset} style={styles.filterResetButton}>
@@ -1277,6 +1279,7 @@ function MovementForm({
   const [amountText, setAmountText] = useState('');
   const [eventDateText, setEventDateText] = useState('');
   const [cashDateText, setCashDateText] = useState('');
+  const [cashDateFollowsEvent, setCashDateFollowsEvent] = useState(true);
   const [direction, setDirection] = useState<MovementDirection>('expense');
   const [paymentMethod, setPaymentMethod] = useState<MovementPaymentMethod>('debit');
   const [nature, setNature] = useState<MovementNature>('realized');
@@ -1298,6 +1301,7 @@ function MovementForm({
       setAmountText(brlInputFromMinor(movement.amountMinor));
       setEventDateText(eventDate ? formatBrazilianDate(eventDate) : '');
       setCashDateText(cashDate ? formatBrazilianDate(cashDate) : '');
+      setCashDateFollowsEvent(eventDate === cashDate);
       setDirection(movement.direction);
       setPaymentMethod(paymentMethodForMovement(movement));
       setNature(movement.nature);
@@ -1314,6 +1318,7 @@ function MovementForm({
       setAmountText('');
       setEventDateText(todayText);
       setCashDateText(todayText);
+      setCashDateFollowsEvent(true);
       setDirection('expense');
       setPaymentMethod('debit');
       setNature('realized');
@@ -1326,6 +1331,15 @@ function MovementForm({
       setDetailsExpanded(false);
     }
     setError(null);
+  };
+
+  const changeEventDate = (value: string) => {
+    setEventDateText(value);
+    if (cashDateFollowsEvent && parseBrazilianDate(value)) setCashDateText(value);
+  };
+  const changeCashDate = (value: string) => {
+    setCashDateText(value);
+    setCashDateFollowsEvent(value === eventDateText);
   };
 
   const selectPaymentMethod = (method: MovementPaymentMethod) => {
@@ -1465,7 +1479,7 @@ function MovementForm({
             </Pressable>
           </View>
 
-          <ScrollView
+          <KeyboardAwareScrollView
             style={styles.formBody}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
@@ -1478,18 +1492,8 @@ function MovementForm({
               </View>
             </Field>
 
-            <Field label={eventFieldLabel} hint="Data do fato ou da expectativa · DD/MM/AAAA">
-              <TextInput
-                accessibilityLabel={eventFieldLabel}
-                testID="movement-event-date-input"
-                value={eventDateText}
-                onChangeText={setEventDateText}
-                placeholder="DD/MM/AAAA"
-                placeholderTextColor={COLORS.muted}
-                keyboardType="default"
-                style={styles.input}
-                maxLength={10}
-              />
+            <Field label={eventFieldLabel} hint="Toque para escolher no calendário.">
+              <DateCalendar label={eventFieldLabel} value={eventDateText} onChange={changeEventDate} allowClear />
             </Field>
 
             <Field label="Valor" hint="Em reais (R$)">
@@ -1529,17 +1533,7 @@ function MovementForm({
             </Field>
 
             <Field label={cashFieldLabel} hint="Data do caixa, que pode diferir da data do fato.">
-              <TextInput
-                accessibilityLabel={cashFieldLabel}
-                testID="movement-cash-date-input"
-                value={cashDateText}
-                onChangeText={setCashDateText}
-                placeholder="DD/MM/AAAA"
-                placeholderTextColor={COLORS.muted}
-                keyboardType="default"
-                style={styles.input}
-                maxLength={10}
-              />
+              <DateCalendar label={cashFieldLabel} value={cashDateText} onChange={changeCashDate} />
             </Field>
 
             <View style={styles.detailsCard}>
@@ -1643,7 +1637,7 @@ function MovementForm({
             </View>
 
             {onActions ? <Pressable accessibilityRole="button" testID="movement-actions" onPress={() => { try { onActions(); } catch (failure) { setError(failure instanceof Error ? failure.message : 'Não foi possível abrir as ações.'); } }} style={styles.formActionsButton}><Text>Pagamentos, parcelas e reembolsos</Text></Pressable> : null}
-          </ScrollView>
+          </KeyboardAwareScrollView>
           <View style={styles.formFooter}>
             {error ? <Text style={styles.formError} accessibilityRole="alert">{error}</Text> : null}
             <Pressable style={styles.saveButton} onPress={save} accessibilityRole="button" testID="movement-save-button">
@@ -1735,7 +1729,7 @@ function ProjectForm({
             </Pressable>
           </View>
 
-          <ScrollView
+          <KeyboardAwareScrollView
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.formScroll}
@@ -1765,6 +1759,7 @@ function ProjectForm({
                 style={styles.input}
                 maxLength={10}
               />
+              <DateCalendar value={effectiveFromText} onChange={setEffectiveFromText} />
             </Field>
 
             <Field label="Descrição">
@@ -1790,7 +1785,7 @@ function ProjectForm({
             <Text style={styles.formFootnote}>
               O projeto também é uma categoria. Ele só aparece para classificar eventos dentro da vigência; encerrar não apaga lançamentos nem custos anteriores.
             </Text>
-          </ScrollView>
+          </KeyboardAwareScrollView>
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -1889,7 +1884,7 @@ function createAppStyles(mode: ThemeMode) {
     greenSoft: themePalette.primarySoft, lime: themePalette.highlight, red: themePalette.danger,
   };
   return StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: COLORS.background },
+  safeArea: { flex: 1, backgroundColor: COLORS.background, paddingTop: Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 0 },
   appShell: { flex: 1 },
   topBar: {
     minHeight: 68,

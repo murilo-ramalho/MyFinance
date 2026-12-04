@@ -3,6 +3,7 @@
     "name": "myFinance",
     "slug": "myfinance-mobile-test",
     "version": "0.1.0",
+    "icon": "./assets/myfinance-icon.png",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "newArchEnabled": true,
@@ -16,6 +17,10 @@
     },
     "android": {
       "package": "com.myfinance.mobiletest",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/myfinance-icon.png",
+        "backgroundColor": "#F2D65C"
+      },
       "blockedPermissions": [
         "android.permission.INTERNET"
       ]

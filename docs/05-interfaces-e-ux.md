@@ -178,3 +178,7 @@ Folhas de formulário e detalhes exibem um botão `×` no topo, com rótulo aces
 **Não inventar hora:** campos de hora podem ser ocultos por padrão, mas devem ser editáveis quando úteis. Se registro importado não tiver hora, mostrar só data.
 
 Wireframes textuais detalhados e testes de UX estão em [13](13-movimentacoes-e-lista.md), [14](14-acoes-estornos-cancelamentos.md) e [15](15-recorrencias-condicionais-series.md).
+
+No registro, a data do caixa acompanha uma data do fato válida enquanto ambas estiverem vinculadas; ao escolher outra data de pagamento, ela permanece independente. Ao editar, datas já diferentes continuam independentes. No registro, as datas são escolhidas diretamente no calendário; é possível limpar a data do fato quando ela for desconhecida. Nos formulários de Organizar, o calendário também está disponível.
+
+As folhas de edição ajustam sua altura quando o teclado aparece e rolam para manter visível o campo em foco, inclusive campos de senha. Validar o comportamento com teclado nativo em dispositivo ou emulador.
