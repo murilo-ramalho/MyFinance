@@ -1,0 +1,35 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+android {
+    namespace 'br.com.myfinance.kotlin'
+    compileSdk 37
+    defaultConfig {
+        // This identity is isolated from the existing installation and its vault.
+        applicationId 'br.com.myfinance.kotlin.isolated'
+        minSdk 26
+        targetSdk 37
+        versionCode 1
+        versionName '0.1.0-incomplete'
+    }
+    buildFeatures { compose true }
+    sourceSets.main.kotlin.srcDir '../domain/src/main/kotlin'
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.compose.foundation:foundation:1.9.0'
+    implementation 'androidx.compose.ui:ui:1.9.0'
+    implementation 'androidx.core:core:1.17.0'
+    implementation 'androidx.tracing:tracing:1.2.0'
+    implementation 'androidx.autofill:autofill:1.3.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4'
+    implementation 'androidx.lifecycle:lifecycle-process:2.9.4'
+    implementation 'androidx.savedstate:savedstate-ktx:1.3.3'
+    debugImplementation 'net.zetetic:sqlcipher-android:4.21.0@aar'
+    debugImplementation 'androidx.sqlite:sqlite:2.7.0'
+}

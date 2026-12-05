@@ -40,6 +40,7 @@
 | 18 | [Fixtures JSON](docs/18-cenarios-de-aceite.json) | exemplos matemáticos testáveis |
 | 19 | [Revisão de consistência](docs/19-revisao-consistencia.md) | novas especificações, correções, cobertura e pendências |
 | 20 | [Implementação dos registros locais](docs/20-implementacao-registros-locais.md) | módulos, decisões do usuário, validação e limitações nativas |
+| 21 | [Migração para Kotlin e Android nativo](docs/21-migracao-kotlin-android.md) | mapeamento, preservação do cofre e etapas de migração |
 
 Também incluídos: [AGENTS.md](AGENTS.md), [CHANGELOG.md](CHANGELOG.md), `diagramas/*.puml`, [protótipo HTML](prototipo/index.html) e `ESPECIFICACAO_COMPLETA.md`.
 
