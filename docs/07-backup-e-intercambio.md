@@ -49,6 +49,14 @@ Entrada: tamanho máximo, limite de linhas/colunas, codificação, datas, númer
 
 MVP: exportação manual clara, lembrete após um intervalo configurável e teste de restauração. Automação para nuvem depende de integrações/limites de background de Android/iOS e não é promessa do MVP. Manter ao menos duas cópias em locais separados, com senha de backup fora do mesmo aparelho; oferecer teste de recuperação após backup.
 
+## Situação do protótipo Android Kotlin — 05/12/2026
+
+O protótipo isolado usa o envelope autenticado v1 já interoperável com o app TypeScript. A exportação lê e valida o livro SQLCipher e grava somente o JSON cifrado escolhido pelo usuário no seletor do Android; não exporta o arquivo SQLCipher nem cria cópia plaintext. A senha de recuperação é independente da senha local. O seletor usa URI fornecida pelo Storage Access Framework e o app não declara permissão ampla de armazenamento.
+
+A restauração abre apenas um arquivo que o usuário selecionou, limita a entrada a 20 MiB, autentica o envelope, valida o livro completo e apresenta uma prévia antes da criação do perfil. Ela só inicializa uma instalação sem perfil nem banco e nunca substitui um livro existente. O perfil e a base são criados com uma chave nova; a gravação inicial usa o restore transacional SQLCipher. Essa limitação mantém o caminho atual como transferência para um perfil novo, não como substituição ou merge de um perfil já aberto.
+
+No AVD Android 37, a atividade debug exercitou validação, criação de perfil a partir de um envelope sintético, comparação do livro restaurado, exportação cifrada, senha errada e recusa de sobrescrita. O seletor nativo abriu em smoke test. A interface completa com seleção de arquivo sintético gerado pela implementação TypeScript, gravação em destino do sistema e recuperação em outro aparelho ainda não passou de ponta a ponta. A revisão humana de criptografia, formato, armazenamento e migrations segue obrigatória antes de usar backup pessoal.
+
 ## Protocolo de compatibilidade
 
 `format_version`, `db_schema_version`, versão de serialização, parâmetros KDF e conjunto de anexos. Se futuro formato for desconhecido, recusar e orientar atualização do app; nunca restaurar parcialmente sem confirmação/regras. Testes de rollback entre versões suportadas.

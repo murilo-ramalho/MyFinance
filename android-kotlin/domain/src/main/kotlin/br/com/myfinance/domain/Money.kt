@@ -5,13 +5,17 @@ import java.math.BigInteger
 object Money {
     private val amount = Regex("^(?:\\d{1,3}(?:\\.\\d{3})+|\\d+)(?:,\\d{1,2})?$")
 
-    fun parseBrlToMinor(input: String): Long? {
+    fun parseBrlToMinor(input: String, allowNegative: Boolean = false, allowZero: Boolean = false): Long? {
         val value = input.trim()
-        if (!amount.matches(value)) return null
-        val parts = value.split(',')
+        val negative = value.startsWith('-')
+        if (negative && !allowNegative) return null
+        val unsigned = if (negative) value.substring(1) else value
+        if (!amount.matches(unsigned)) return null
+        val parts = unsigned.split(',')
         val cents = BigInteger(parts[0].replace(".", "")) * BigInteger.valueOf(100) +
             BigInteger(parts.getOrElse(1) { "" }.padEnd(2, '0'))
-        return if (cents.signum() > 0 && cents <= BigInteger.valueOf(Exact.MAX_SAFE_INTEGER)) cents.toLong() else null
+        if (cents.signum() == 0 && !allowZero || cents > BigInteger.valueOf(Exact.MAX_SAFE_INTEGER)) return null
+        return (if (negative) cents.negate() else cents).toLong()
     }
 
     fun brlInputFromMinor(minor: Long): String {

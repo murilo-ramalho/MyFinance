@@ -84,4 +84,26 @@ object LegacySchemaProof {
             check(index == audit.length() && index == requests.length())
         }
     }
+
+    fun verifyMigrated(db: SQLiteDatabase, fixtureText: String, onStage: (String) -> Unit = {}) {
+        val expected = JSONObject(fixtureText).getJSONObject("migratedBook")
+        onStage("migrated-snapshot-read")
+        val snapshot = LegacySnapshotReader.read(db)
+        onStage("migrated-version-check")
+        check(snapshot.schemaVersion == 3)
+        onStage("migrated-data-compare")
+        check(sameJson(snapshot.content, expected))
+        onStage("migrated-financial-validation")
+        BookStructureChecks.check(expected)
+    }
+
+    fun verifyRestored(db: SQLiteDatabase, expected: JSONObject) {
+        val snapshot = LegacySnapshotReader.read(db)
+        check(snapshot.schemaVersion == 3 && sameJson(snapshot.content, expected))
+        BookStructureChecks.check(snapshot.content)
+    }
+
+    fun verifyBookJson(actual: JSONObject, expected: JSONObject) {
+        check(sameJson(actual, expected))
+    }
 }
