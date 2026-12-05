@@ -73,3 +73,7 @@ Antes de aplicar, exibir contagem de atingidas e separá-las em «previstas», �
 - Financiamento com 12 parcelas, 4 pagas, 8 em aberto: cancelar as pendentes após confirmação preserva 4 pagamentos; eventuais créditos futuros não aparecem como caixa recebido.
 - Alteração de um item numa ocorrência não altera outras e não cria duplicidade na regeneração.
 - Regra de manutenção pós-execução reancora pelo dia **real** da última execução.
+
+## Repetição a partir de registro simples
+
+O cadastro pode criar atomicamente o registro e uma regra mensal limitada a 2–36 meses, contando o mês do fato. A primeira ocorrência é o registro original; as demais são projeções, sem pagamento automático. Para datas diferentes, o dia do fato e o dia previsto do caixa são projetados a partir de suas respectivas datas, aplicando a política de último dia em meses curtos. A regra admite caixa geral sem conta individual. Ao editar uma ocorrência pela lista, o vínculo é preservado e as demais não mudam. Operações em lote que alcançam ocorrências pendentes já editadas ainda não estão disponíveis; pagamentos históricos permanecem.

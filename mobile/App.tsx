@@ -532,7 +532,7 @@ export default function App({ store, username, onSettings, onLock, themeMode: in
 
   const openEditMovement = (movement: Movement) => {
     if (movement.operationId) { setSelectedOperationId(movement.operationId); setScreen('workspace'); return; }
-    if (movement.recurrenceKey || movement.flowKind === 'transfer' || movement.flowKind === 'investment') { setScreen('workspace'); return; }
+    if ((movement.recurrenceKey && !book.recurrenceRules.find((rule) => movement.recurrenceKey?.startsWith(`${rule.id}:`) && rule.simpleTemplate)) || movement.flowKind === 'transfer' || movement.flowKind === 'investment') { setScreen('workspace'); return; }
     pendingSave.current = null;
     setEditingMovement(movement);
     setFormOpen(true);
@@ -552,6 +552,7 @@ export default function App({ store, username, onSettings, onLock, themeMode: in
     settledTime: string | null;
     eventDate: Movement['occurredOn'];
     cashDate: NonNullable<Movement['settledOn']>;
+    repeatMonths: number;
   }) => {
     const newMovementId = () => {
       let candidate: string;
@@ -583,6 +584,7 @@ export default function App({ store, username, onSettings, onLock, themeMode: in
       projectId: input.projectId,
       accountId: input.accountId,
       categoryId: input.categoryId,
+      ...(editingMovement?.recurrenceKey ? { recurrenceKey: editingMovement.recurrenceKey } : {}),
       occurredTime: isRealized || editingMovement?.occurredOn ? input.occurredTime : null,
       settledTime: isRealized ? input.settledTime : null,
       occurredOn: isRealized || editingMovement?.occurredOn ? input.eventDate : null,
@@ -593,12 +595,13 @@ export default function App({ store, username, onSettings, onLock, themeMode: in
       settledOn: isRealized ? input.cashDate : null,
     };
 
-    ledger.store.save({
-      requestId: pendingSave.current.requestId,
-      recordedAt: pendingSave.current.recordedAt,
-      today,
-      movement: nextMovement,
-    });
+    const context = { requestId: pendingSave.current.requestId, recordedAt: pendingSave.current.recordedAt, today };
+    if (input.repeatMonths > 1 && !editingMovement) {
+      ledger.store.execute({ kind: 'save-movement-series', movement: nextMovement, months: input.repeatMonths,
+        ruleId: `${nextMovement.id}:series` }, context);
+    } else {
+      ledger.store.save({ ...context, movement: nextMovement });
+    }
     setBook(ledger.store.snapshot());
     setEditingMovement(null);
     setFormOpen(false);
@@ -976,7 +979,7 @@ export default function App({ store, username, onSettings, onLock, themeMode: in
         categories={book.categories}
         cards={book.cards}
         onCreateCard={saveCardFromMovement}
-        onActions={editingMovement ? () => {
+        onActions={editingMovement && !editingMovement.recurrenceKey ? () => {
           const movementId = editingMovement.id;
           ledger.store.execute({ kind: 'promote-movement', movementId }, { requestId: `promote-${Date.now()}-${nextRequestId.current++}`, recordedAt: new Date().toISOString(), today });
           setBook(ledger.store.snapshot()); setFormOpen(false); setEditingMovement(null); setSelectedOperationId(movementId); setScreen('workspace');
@@ -1273,6 +1276,7 @@ function MovementForm({
     settledTime: string | null;
     eventDate: Movement['occurredOn'];
     cashDate: NonNullable<Movement['settledOn']>;
+    repeatMonths: number;
   }) => void;
 }) {
   const [title, setTitle] = useState('');
@@ -1280,6 +1284,8 @@ function MovementForm({
   const [eventDateText, setEventDateText] = useState('');
   const [cashDateText, setCashDateText] = useState('');
   const [cashDateFollowsEvent, setCashDateFollowsEvent] = useState(true);
+  const [repeatMode, setRepeatMode] = useState<'none' | 'next' | 'until'>('none');
+  const [repeatMonths, setRepeatMonths] = useState(2);
   const [direction, setDirection] = useState<MovementDirection>('expense');
   const [paymentMethod, setPaymentMethod] = useState<MovementPaymentMethod>('debit');
   const [nature, setNature] = useState<MovementNature>('realized');
@@ -1330,6 +1336,7 @@ function MovementForm({
       setOccurredTime(''); setSettledTime('');
       setDetailsExpanded(false);
     }
+    setRepeatMode('none'); setRepeatMonths(2);
     setError(null);
   };
 
@@ -1394,6 +1401,14 @@ function MovementForm({
       setError('Digite um valor válido, por exemplo 25,90.');
       return;
     }
+    if (repeatMode !== 'none' && !eventDate) {
+      setError('Escolha a data do fato para repetir o registro.');
+      return;
+    }
+    if (repeatMode !== 'none' && eventDate) {
+      try { monthAtOffset(monthOf(eventDate), (repeatMode === 'next' ? 2 : repeatMonths) - 1); }
+      catch { setError('O mês final está fora do calendário disponível.'); return; }
+    }
     if (!cashDate || (eventDateText.trim() !== '' && !eventDate)) {
       setError('Confira as datas no formato DD/MM/AAAA.');
       return;
@@ -1426,9 +1441,16 @@ function MovementForm({
       settledTime: settledTime.trim() || null,
       eventDate,
       cashDate,
+      repeatMonths: repeatMode === 'none' ? 1 : repeatMode === 'next' ? 2 : repeatMonths,
     }); } catch (failure) { setError(failure instanceof Error ? failure.message : 'Não foi possível salvar o registro.'); }
   };
 
+  let repeatEndLabel = 'Escolha a data do fato';
+  const eventForRepeat = parseBrazilianDate(eventDateText);
+  if (eventForRepeat) {
+    try { repeatEndLabel = monthLabel(monthAtOffset(monthOf(eventForRepeat), repeatMonths - 1)); }
+    catch { repeatEndLabel = 'Mês final fora do calendário'; }
+  }
   const isRealized = nature === 'realized';
   const eventFieldLabel = movement?.occurredOn ? 'Data do fato' : cardId !== null
     ? 'Data prevista da compra'
@@ -1535,6 +1557,23 @@ function MovementForm({
             <Field label={cashFieldLabel} hint="Data do caixa, que pode diferir da data do fato.">
               <DateCalendar label={cashFieldLabel} value={cashDateText} onChange={changeCashDate} />
             </Field>
+
+            {!movement ? <Field label="Repetir registro" hint="As próximas ocorrências serão previsões, sem pagamento automático.">
+              <View style={styles.segmentRow}>
+                <SegmentButton label="Não repetir" active={repeatMode === 'none'} onPress={() => setRepeatMode('none')} />
+                <SegmentButton label="Próximo mês" active={repeatMode === 'next'} onPress={() => setRepeatMode('next')} />
+                <SegmentButton label="Até um mês" active={repeatMode === 'until'} onPress={() => setRepeatMode('until')} />
+              </View>
+              {repeatMode === 'until' ? <>
+                <Text accessibilityLabel="Mês final da repetição" style={styles.formFootnote}>{repeatEndLabel} · {repeatMonths} meses</Text>
+                <View style={styles.segmentRow}>
+                  <SegmentButton label="−12" active={false} onPress={() => setRepeatMonths((n) => Math.max(2, n - 12))} />
+                  <SegmentButton label="−" active={false} onPress={() => setRepeatMonths((n) => Math.max(2, n - 1))} />
+                  <SegmentButton label="+" active={false} onPress={() => setRepeatMonths((n) => Math.min(36, n + 1))} />
+                  <SegmentButton label="+12" active={false} onPress={() => setRepeatMonths((n) => Math.min(36, n + 12))} />
+                </View>
+              </> : null}
+            </Field> : null}
 
             <View style={styles.detailsCard}>
               <Pressable

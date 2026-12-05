@@ -9,7 +9,7 @@ import { BookRepository, openCipherRepository, type BookDatabase, type SqlValue 
 import { createDemoBook } from '../src/demo/demoData.ts';
 import { emptyBook } from '../src/domain/book.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
-import { accountBalance } from '../src/domain/bookSelectors.ts';
+import { accountBalance, bookMovements } from '../src/domain/bookSelectors.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
 import { SCRYPT_PROFILE, type CryptoProvider } from '../src/security/envelope.ts';
 import { loadOrRecoverInitialBook, stageInitialBook, type PendingBookStorage } from '../src/platform/pendingBook.ts';
@@ -171,6 +171,46 @@ test('retroactive accountless movement preserves its earlier ledger start after 
       assert.equal(reopened.load()!.movements[0].settledOn, '2026-09-10');
     } finally { reopened.close(); }
   } finally { unlinkSync(file); rmdirSync(directory); }
+});
+
+test('accountless monthly series commits atomically and survives SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-series-'));
+  const file = join(directory, 'test.sqlite');
+  const initial = emptyBook('2026-10');
+  try {
+    const first = new BookRepository(adapter(new DatabaseSync(file)));
+    first.initialize(); first.save(initial, null);
+    const store = new FinanceStore(initial, (next, revision, previous) => first.commit(next, previous, revision));
+    store.execute({ kind: 'save-movement-series', months: 3, ruleId: 'synthetic-series', movement: {
+      id: 'synthetic-record', title: 'Despesa fictícia', currency: 'BRL', direction: 'expense', moneyType: 'digital', amountMinor: 1234,
+      nature: 'realized', cardId: null, projectId: null, occurredOn: '2026-10-15', expectedOn: null, plannedSettlementOn: null, settledOn: '2026-10-15',
+    } }, { ...context, requestId: 'series-save' });
+    const saved = store.snapshot(); first.close();
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize(); const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(loaded.audit.length, 1);
+      assert.equal(loaded.accounts.length, 0);
+      assert.equal(bookMovements(loaded, '2026-12-31').length, 3);
+    } finally { reopened.close(); }
+  } finally { unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a failure while saving the series rolls back both the record and its rule', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize(); const book = emptyBook('2026-10'); repository.save(book, null);
+    database.exec("CREATE TRIGGER reject_series BEFORE INSERT ON recurrenceRules BEGIN SELECT RAISE(ABORT, 'synthetic series failure'); END");
+    const store = new FinanceStore(book, (next, revision, previous) => repository.commit(next, previous, revision));
+    assert.throws(() => store.execute({ kind: 'save-movement-series', months: 2, ruleId: 'synthetic-series', movement: {
+      id: 'synthetic-record', title: 'Fictício', currency: 'BRL', direction: 'expense', moneyType: 'digital', amountMinor: 100,
+      nature: 'realized', cardId: null, projectId: null, occurredOn: '2026-10-15', expectedOn: null, settledOn: '2026-10-15', plannedSettlementOn: null,
+    } }, { ...context, requestId: 'fail-series' }), /synthetic series failure/);
+    assert.deepEqual(repository.load(), book);
+    assert.deepEqual(store.snapshot(), book);
+  } finally { repository.close(); }
 });
 
 test('real foreign keys and integer constraints reject orphan references and fractional centavos', () => {

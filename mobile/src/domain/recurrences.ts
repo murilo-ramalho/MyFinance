@@ -1,5 +1,5 @@
 import { daysInMonth } from './dates.ts';
-import { monthAtOffset, monthOf, validateCivilDate, type CivilDate } from './movements.ts';
+import { monthAtOffset, monthOf, validateCivilDate, validateMovement, type CivilDate, type Movement } from './movements.ts';
 import { integer } from './exact.ts';
 
 export type ShortMonthPolicy = 'last-day' | 'skip' | 'next-month';
@@ -18,12 +18,13 @@ export interface RecurrenceRule {
   contractual: boolean;
   amountMinor: number;
   direction: 'income' | 'expense';
-  accountId: string;
+  accountId: string | null;
   categoryId: string | null;
   projectId: string | null;
   lastCompletedOn: CivilDate | null;
   completedCount: number;
   conditionNote: string | null;
+  simpleTemplate?: Movement;
   revisions?: { fromPosition: number; amountMinor: number; title: string }[];
 }
 export interface RecurrenceException {
@@ -71,7 +72,15 @@ export function addMonths(date: CivilDate, offset: number, policy: ShortMonthPol
 }
 
 export function validateRecurrence(rule: RecurrenceRule): void {
-  if (!rule.id.trim() || !rule.title.trim() || !rule.accountId.trim()) throw new TypeError('Informe série, título e conta.');
+  if (!rule.id.trim() || !rule.title.trim() || (!rule.simpleTemplate && !rule.accountId?.trim())) throw new TypeError('Informe série, título e conta.');
+  if (rule.simpleTemplate) {
+    validateMovement(rule.simpleTemplate);
+    if (rule.kind !== 'monthly' || rule.interval !== 1 || rule.contractual || rule.count === null || rule.count < 2 || rule.count > 36
+      || rule.anchorOn !== (rule.simpleTemplate.occurredOn ?? rule.simpleTemplate.expectedOn)
+      || rule.title !== rule.simpleTemplate.title || rule.amountMinor !== rule.simpleTemplate.amountMinor || rule.direction !== rule.simpleTemplate.direction
+      || rule.accountId !== (rule.simpleTemplate.accountId ?? null) || rule.categoryId !== (rule.simpleTemplate.categoryId ?? null)
+      || rule.projectId !== rule.simpleTemplate.projectId || rule.simpleTemplate.recurrenceKey) throw new TypeError('Série de registro inválida.');
+  }
   validateCivilDate(rule.anchorOn, 'Início');
   for (const date of [rule.endOn, rule.canceledFrom, rule.lastCompletedOn]) if (date !== null) validateCivilDate(date, 'Data da série');
   if (rule.endOn && rule.endOn < rule.anchorOn) throw new RangeError('O término não pode anteceder o início.');

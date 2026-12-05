@@ -1,6 +1,6 @@
 import type { Account, FinanceBook, Obligation } from './book.ts';
 import { QUANTITY_SCALE, integer, roundRatio, safeNumber } from './exact.ts';
-import { expandRecurrence } from './recurrences.ts';
+import { addMonths, expandRecurrence } from './recurrences.ts';
 import { cashDateOf, monthAtOffset, monthOf, summarizeMonth, validateCivilDate, type CivilDate, type Movement, type MovementNature } from './movements.ts';
 import { daysInMonth } from './dates.ts';
 import { openingCashForMonth } from './projections.ts';
@@ -216,9 +216,23 @@ export function bookMovements(book: FinanceBook, through: CivilDate, includeVirt
       trade.occurredOn, { flowKind: 'investment' }));
   }
   if (includeVirtual) {
-    const materialized = new Set(book.operations.map((entry) => entry.recurrenceKey).filter(Boolean));
+    const materialized = new Set([...book.operations, ...book.movements].map((entry) => entry.recurrenceKey).filter(Boolean));
     for (const rule of book.recurrenceRules) {
-      const account = accountFor(book, rule.accountId);
+      if (rule.simpleTemplate) {
+        const template = rule.simpleTemplate;
+        const cashAnchor = template.settledOn ?? template.plannedSettlementOn!;
+        const last = addMonths(rule.anchorOn, rule.count! - 1, 'last-day')!;
+        for (const occurrence of expandRecurrence(rule, book.recurrenceExceptions, rule.anchorOn, through > last ? through : last)) {
+          if (occurrence.position === 0 || materialized.has(occurrence.key)) continue;
+          const cash = cashAnchor === rule.anchorOn ? occurrence.date : addMonths(cashAnchor, occurrence.position, 'last-day')!;
+          if (occurrence.date > through && cash > through) continue;
+          records.push({ ...template, id: `recurrence:${occurrence.key}`, title: occurrence.title,
+            amountMinor: occurrence.amountMinor, recurrenceKey: occurrence.key, nature: 'forecast', occurredOn: null,
+            expectedOn: occurrence.date, plannedSettlementOn: cash, settledOn: null, occurredTime: null, settledTime: null });
+        }
+        continue;
+      }
+      const account = accountFor(book, rule.accountId!);
       for (const occurrence of expandRecurrence(rule, book.recurrenceExceptions, `${book.openingMonth}-01`, through)) {
         if (materialized.has(occurrence.key)) continue;
         records.push(movementFrom(account, `recurrence:${occurrence.key}`, `${occurrence.title} · recorrência`,
@@ -373,10 +387,11 @@ export function recurrenceCancellationPreview(book: FinanceBook, ruleId: string,
   if (!rule) throw new TypeError('Série inexistente.');
   const inScope = (position: number) => scope === 'rule' || scope === 'pending' || (scope === 'this' ? position === fromPosition : position >= fromPosition);
   const materialized = book.operations.filter((entry) => entry.recurrenceKey?.startsWith(`${rule.id}:`) && inScope(Number(entry.recurrenceKey.split(':').at(-1))));
-  const keys = new Set(materialized.map((entry) => entry.recurrenceKey));
+  const simple = book.movements.filter((entry) => entry.recurrenceKey?.startsWith(`${rule.id}:`) && inScope(Number(entry.recurrenceKey.split(':').at(-1))));
+  const keys = new Set([...materialized, ...simple].map((entry) => entry.recurrenceKey));
   const virtual = expandRecurrence(rule, book.recurrenceExceptions, `${book.openingMonth}-01`, through).filter((entry) => inScope(entry.position) && !keys.has(entry.key));
   const materialIds = new Set(materialized.map((entry) => entry.id));
   const obligations = book.obligations.filter((entry) => materialIds.has(entry.operationId));
-  return { virtualCount: virtual.length, openCount: obligations.filter((entry) => remainingMinor(book, entry) > 0).length,
-    paidCount: obligations.filter((entry) => paidMinor(book, entry.id) > 0).length, contractual: rule.contractual };
+  return { virtualCount: virtual.length, openCount: obligations.filter((entry) => remainingMinor(book, entry) > 0).length + simple.filter((entry) => entry.nature !== 'realized').length,
+    paidCount: obligations.filter((entry) => paidMinor(book, entry.id) > 0).length + simple.filter((entry) => entry.nature === 'realized').length, contractual: rule.contractual };
 }

@@ -116,6 +116,7 @@ function createOperation(book: FinanceBook, input: OperationInput, context: Comm
 
 function promote(book: FinanceBook, movementId: string, context: CommandContext): void {
   const movement = reference(book.movements, movementId, 'Movimentação');
+  if (movement.recurrenceKey) throw new TypeError('Edite esta ocorrência pela lista para preservar o vínculo da série.');
   if (movement.flowKind && movement.flowKind !== 'external') throw new TypeError('Abra a operação de origem desse evento.');
   const account = movement.accountId ? reference(book.accounts, movement.accountId, 'Conta')
     : book.accounts.find((entry) => entry.kind === 'cash' && entry.moneyType === movement.moneyType);
@@ -324,7 +325,27 @@ export function validateBook(book: FinanceBook): void {
     if (budgetKeys.has(key)) throw new TypeError('Já existe orçamento para essa categoria e mês.');
     budgetKeys.add(key);
   }
-  for (const rule of book.recurrenceRules) { validateRecurrence(rule); operationReferences(book, rule); }
+  for (const rule of book.recurrenceRules) {
+    validateRecurrence(rule);
+    if (!rule.simpleTemplate) operationReferences(book, { ...rule, accountId: rule.accountId! });
+    else {
+      const template = rule.simpleTemplate;
+      const source = reference(book.movements, template.id, 'Registro inicial da série');
+      if (source.recurrenceKey !== `${rule.id}:0`) throw new TypeError('Vínculo do registro inicial da série inválido.');
+      const keys = new Set<string>();
+      for (const entry of book.movements.filter((movement) => movement.recurrenceKey?.startsWith(`${rule.id}:`))) {
+        if (keys.has(entry.recurrenceKey!)) throw new TypeError('Ocorrência de série duplicada.');
+        keys.add(entry.recurrenceKey!);
+      }
+      if (template.accountId) {
+        const account = reference(book.accounts, template.accountId, 'Conta');
+        if (account.kind !== 'cash' || account.moneyType !== template.moneyType) throw new TypeError('Conta incompatível com a série.');
+      }
+      if (template.categoryId) reference(book.categories, template.categoryId, 'Categoria');
+      if (template.projectId) reference(book.projects, template.projectId, 'Projeto');
+      if (template.cardId) reference(book.cards, template.cardId, 'Cartão');
+    }
+  }
   const exceptionKeys = new Set<string>();
   for (const exception of book.recurrenceExceptions) {
     const rule = reference(book.recurrenceRules, exception.ruleId, 'Série');
@@ -418,8 +439,41 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       }
       break;
     }
+    case 'save-movement-series': {
+      const movement = command.movement;
+      validateMovement(movement);
+      if (movement.recurrenceKey || movement.operationId || !movement.id.trim()) throw new TypeError('Série exige um novo registro simples.');
+      if (next.movements.some((entry) => entry.id === movement.id) || next.operations.some((entry) => entry.id === movement.id)) throw new TypeError('Registro já existente.');
+      integer(command.months, 'Meses', true);
+      if (command.months < 2 || command.months > 36) throw new RangeError('Escolha entre 2 e 36 meses, incluindo o primeiro.');
+      const anchor = movement.occurredOn ?? movement.expectedOn;
+      if (!anchor) throw new TypeError('Informe a data do fato para repetir.');
+      if (movement.nature === 'realized') actualDate(movement.settledOn!, context);
+      if (movement.occurredOn) actualDate(movement.occurredOn, context);
+      const template = { ...movement };
+      const rule = { id: command.ruleId, title: movement.title, version: 1, kind: 'monthly' as const,
+        anchorOn: anchor, interval: 1, endOn: null, count: command.months, shortMonthPolicy: 'last-day' as const,
+        canceledFrom: null, contractual: false, amountMinor: movement.amountMinor, direction: movement.direction,
+        accountId: movement.accountId ?? null, categoryId: movement.categoryId ?? null, projectId: movement.projectId,
+        lastCompletedOn: null, completedCount: 0, conditionNote: null, simpleTemplate: template };
+      fresh(next.recurrenceRules, rule);
+      fresh(next.movements, { ...movement, recurrenceKey: `${rule.id}:0` });
+      includeUnassignedCashMonth(next, movement);
+      break;
+    }
     case 'save-movement': {
       validateMovement(command.movement);
+      const existingMovement = next.movements.find((entry) => entry.id === command.movement.id);
+      if (existingMovement?.recurrenceKey && existingMovement.recurrenceKey !== command.movement.recurrenceKey) throw new TypeError('O vínculo da série deve ser preservado.');
+      if (command.movement.recurrenceKey) {
+        const key = command.movement.recurrenceKey;
+        const rule = next.recurrenceRules.find((entry) => entry.simpleTemplate && key.startsWith(`${entry.id}:`));
+        if (!rule) throw new TypeError('Série da movimentação não encontrada.');
+        const position = Number(key.slice(rule.id.length + 1));
+        const end = addMonths(rule.anchorOn, rule.count! - 1, 'last-day')!;
+        if (!Number.isSafeInteger(position) || position < 0 || position >= rule.count! || (!existingMovement && !expandRecurrence(rule, next.recurrenceExceptions, rule.anchorOn, end).some((entry) => entry.key === key && entry.position === position))) throw new TypeError('Ocorrência da série inválida ou cancelada.');
+        if (next.movements.some((entry) => entry.id !== command.movement.id && entry.recurrenceKey === key)) throw new TypeError('Ocorrência já registrada.');
+      }
       if (command.movement.nature === 'realized') actualDate(command.movement.settledOn!, context);
       if (command.movement.occurredOn) actualDate(command.movement.occurredOn, context);
       if (next.operations.some((entry) => entry.id === command.movement.id)) throw new TypeError('Edite a operação de origem.');
@@ -590,6 +644,7 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
     }
     case 'revise-recurrence': {
       const rule = reference(next.recurrenceRules, command.ruleId, 'Série');
+      if (rule.simpleTemplate && next.movements.some((entry) => entry.recurrenceKey?.startsWith(`${rule.id}:`) && entry.nature !== 'realized' && Number(entry.recurrenceKey.split(':').at(-1)) >= command.fromPosition)) throw new TypeError('Altere as ocorrências já editadas individualmente antes de revisar a série.');
       integer(command.fromPosition, 'Posição'); integer(command.amountMinor, 'Valor', true); required(command.title, 'título');
       if (command.fromPosition < 0) throw new RangeError('Posição inválida.');
       rule.revisions ??= [];
@@ -609,6 +664,7 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
       const key = `${command.exception.ruleId}:${command.exception.position}`;
       if (next.operations.some((entry) => entry.recurrenceKey === key && operationPaidMinor(next, entry.id) > 0)) throw new TypeError('Ocorrência com pagamento histórico não pode ser reescrita pela série.');
       const rule = reference(next.recurrenceRules, command.exception.ruleId, 'Série');
+      if (rule.simpleTemplate && next.movements.some((entry) => entry.recurrenceKey === key)) throw new TypeError('Esta ocorrência já foi registrada; altere-a individualmente.');
       if (command.exception.action === 'skip' && rule.contractual) throw new TypeError('Não é permitido ignorar dívida contratada.');
       put(next.recurrenceExceptions, command.exception);
       for (const operation of next.operations.filter((entry) => entry.recurrenceKey === key)) {
@@ -631,12 +687,13 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
     }
     case 'materialize-occurrence': {
       const rule = reference(next.recurrenceRules, command.ruleId, 'Série');
+      if (rule.simpleTemplate) throw new TypeError('Abra esta ocorrência pela lista de movimentações.');
       const occurrence = expandRecurrence(rule, next.recurrenceExceptions, rule.anchorOn, command.through).find((entry) => entry.position === command.position);
       if (!occurrence) throw new TypeError('Ocorrência fora da janela ou encerrada.');
       if (next.operations.some((entry) => entry.recurrenceKey === occurrence.key)) break;
       createOperation(next, { id: `occurrence:${occurrence.key}`, title: occurrence.title, direction: rule.direction,
         amountMinor: occurrence.amountMinor, nature: rule.contractual ? 'commitment' : 'forecast', occurredOn: null,
-        expectedOn: occurrence.date, accountId: rule.accountId, projectId: rule.projectId, categoryId: rule.categoryId,
+        expectedOn: occurrence.date, accountId: rule.accountId!, projectId: rule.projectId, categoryId: rule.categoryId,
         cardId: null, dueOn: occurrence.date, installmentCount: 1, shortMonthPolicy: rule.shortMonthPolicy }, context);
       reference(next.operations, `occurrence:${occurrence.key}`, 'Ocorrência').recurrenceKey = occurrence.key;
       break;
@@ -644,6 +701,7 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
     case 'cancel-recurrence': {
       const rule = reference(next.recurrenceRules, command.ruleId, 'Série');
       validateCivilDate(command.from, 'Início do alcance');
+      if (rule.simpleTemplate && next.movements.some((entry) => entry.recurrenceKey?.startsWith(`${rule.id}:`) && entry.nature !== 'realized' && (command.scope === 'rule' || command.scope === 'pending' || (command.scope === 'this' ? entry.recurrenceKey === `${rule.id}:${command.position}` : Number(entry.recurrenceKey.split(':').at(-1)) >= command.position)))) throw new TypeError('Cancelamento em lote indisponível para ocorrências pendentes já editadas.');
       if (!['this', 'future', 'pending', 'rule'].includes(command.scope)) throw new TypeError('Escolha o alcance.');
       if (rule.contractual && !command.legalReleaseConfirmed) throw new TypeError('Confirme a dispensa real das obrigações.');
       const selected = next.operations.filter((entry) => entry.recurrenceKey?.startsWith(`${rule.id}:`)
@@ -658,7 +716,7 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
           const occurrence = expandRecurrence(rule, next.recurrenceExceptions, rule.anchorOn, command.from).find((entry) => entry.position === command.position);
           if (occurrence && !selected.length) {
             createOperation(next, { id: `occurrence:${occurrence.key}`, title: occurrence.title, direction: rule.direction, amountMinor: occurrence.amountMinor,
-              nature: 'commitment', occurredOn: null, expectedOn: occurrence.date, accountId: rule.accountId, projectId: rule.projectId,
+              nature: 'commitment', occurredOn: null, expectedOn: occurrence.date, accountId: rule.accountId!, projectId: rule.projectId,
               categoryId: rule.categoryId, cardId: null, dueOn: occurrence.date, installmentCount: 1, shortMonthPolicy: rule.shortMonthPolicy }, context);
             reference(next.operations, `occurrence:${occurrence.key}`, 'Ocorrência').recurrenceKey = occurrence.key;
             reference(next.obligations, `occurrence:${occurrence.key}:installment:1`, 'Obrigação').status = 'waived';

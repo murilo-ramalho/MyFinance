@@ -493,3 +493,69 @@ test('withdrawing a pending refund removes only the expectation, preserving the 
   book = apply(book, { kind: 'request-refund', refund: { ...refund, id: 'complete', amountMinor: 16900, status: 'received', receivedOn: '2026-10-25' } });
   assert.throws(() => apply(book, { kind: 'cancel-refund', refundId: 'complete' }));
 });
+
+test('monthly repetition preserves accountless history, distinct dates, short months and idempotency', () => {
+  const book = emptyBook('2026-10');
+  const movement = { id: 'simple-sale', title: 'Venda', currency: 'BRL' as const, direction: 'income' as const,
+    moneyType: 'digital' as const, paymentMethod: 'pix' as const, amountMinor: 10000, nature: 'realized' as const,
+    cardId: null, projectId: null, occurredOn: '2026-10-31' as const, expectedOn: null,
+    settledOn: '2026-11-05' as const, plannedSettlementOn: null };
+  const command = { kind: 'save-movement-series' as const, movement, months: 4, ruleId: 'sale-series' };
+  const created = applyFinanceCommand(book, command, context('simple-series'));
+  assert.equal(created.movements.length, 1);
+  assert.equal(created.recurrenceRules.length, 1);
+  assert.strictEqual(applyFinanceCommand(created, command, context('simple-series')), created);
+  const projections = bookMovements(created, '2027-02-28');
+  assert.equal(projections.length, 4);
+  assert.deepEqual(projections.map((entry) => entry.occurredOn ?? entry.expectedOn), ['2026-10-31', '2026-11-30', '2026-12-31', '2027-01-31']);
+  assert.deepEqual(projections.map((entry) => entry.settledOn ?? entry.plannedSettlementOn), ['2026-11-05', '2026-12-05', '2027-01-05', '2027-02-05']);
+  assert.deepEqual(projections.map((entry) => entry.nature), ['realized', 'forecast', 'forecast', 'forecast']);
+  assert.equal(projections[1].paymentMethod, 'pix');
+  const modified = apply(created, { kind: 'recurrence-exception', exception: { id: 'skip-one', ruleId: 'sale-series', position: 1,
+    action: 'skip', date: null, amountMinor: null } }, 'skip-simple');
+  assert.deepEqual(bookMovements(modified, '2027-02-28').map((entry) => entry.occurredOn ?? entry.expectedOn), ['2026-10-31', '2026-12-31', '2027-01-31']);
+  assert.throws(() => applyFinanceCommand(book, { ...command, months: 37 }, context('invalid-series')), /36/);
+  assert.equal(book.movements.length, 0);
+});
+
+test('editing one virtual occurrence stores it once and leaves other months intact', () => {
+  const movement = { id: 'simple-expense', title: 'Conta', currency: 'BRL' as const, direction: 'expense' as const,
+    moneyType: 'digital' as const, amountMinor: 5000, nature: 'realized' as const, cardId: null, projectId: null,
+    occurredOn: '2026-10-15' as const, expectedOn: null, settledOn: '2026-10-15' as const, plannedSettlementOn: null };
+  let book = apply(emptyBook('2026-10'), { kind: 'save-movement-series', movement, months: 3, ruleId: 'expense-series' }, 'create-simple');
+  const virtual = bookMovements(book, '2026-12-31').find((entry) => entry.recurrenceKey === 'expense-series:1')!;
+  book = apply(book, { kind: 'save-movement', movement: { ...virtual, amountMinor: 6000 } }, 'edit-one');
+  const occurrences = bookMovements(book, '2026-12-31');
+  assert.equal(occurrences.length, 3);
+  assert.equal(occurrences.find((entry) => entry.recurrenceKey === 'expense-series:1')!.amountMinor, 6000);
+  assert.equal(occurrences.find((entry) => entry.recurrenceKey === 'expense-series:2')!.amountMinor, 5000);
+  assert.throws(() => apply(book, { kind: 'save-movement', movement: { ...virtual, id: 'duplicate' } }, 'duplicate-cycle'), /já registrada/);
+});
+
+test('canceling future simple recurrences preserves and permits correcting the paid original', () => {
+  const movement = { id: 'paid-original', title: 'Conta', currency: 'BRL' as const, direction: 'expense' as const,
+    moneyType: 'digital' as const, amountMinor: 5000, nature: 'realized' as const, cardId: null, projectId: null,
+    occurredOn: '2026-10-15' as const, expectedOn: null, settledOn: '2026-10-15' as const, plannedSettlementOn: null };
+  let book = apply(emptyBook('2026-10'), { kind: 'save-movement-series', movement, months: 3, ruleId: 'series-cancel' }, 'create-cancel');
+  book = apply(book, { kind: 'cancel-recurrence', ruleId: 'series-cancel', from: '2026-11-15', position: 1, scope: 'future', legalReleaseConfirmed: false }, 'cancel-future');
+  assert.deepEqual(bookMovements(book, '2026-12-31').map((entry) => entry.id), ['paid-original']);
+  book = apply(book, { kind: 'save-movement', movement: { ...book.movements[0], amountMinor: 5100 } }, 'correct-paid');
+  assert.equal(bookMovements(book, '2026-12-31')[0].amountMinor, 5100);
+  assert.equal(book.movements[0].settledOn, '2026-10-15');
+});
+
+test('monthly card forecasts retain card and separate cash dates without creating payments', () => {
+  const movement = { id: 'card-recurring', title: 'Serviço', currency: 'BRL' as const, direction: 'expense' as const,
+    moneyType: 'digital' as const, paymentMethod: 'credit-card' as const, amountMinor: 2500, nature: 'commitment' as const,
+    cardId: 'card', projectId: null, occurredOn: null, expectedOn: '2026-10-20' as const,
+    settledOn: null, plannedSettlementOn: '2026-11-05' as const };
+  const book = apply(initial(), { kind: 'save-movement-series', movement, months: 2, ruleId: 'card-series' }, 'create-card-series');
+  const entries = bookMovements(book, '2026-12-31').filter((entry) => entry.recurrenceKey?.startsWith('card-series:'));
+  assert.equal(entries.length, 2);
+  assert.equal(entries[1].expectedOn, '2026-11-20');
+  assert.equal(entries[1].plannedSettlementOn, '2026-12-05');
+  assert.equal(entries[1].cardId, 'card');
+  assert.equal(entries[1].nature, 'forecast');
+  assert.equal(entries[1].settledOn, null);
+  assert.equal(book.settlements.length, 0);
+});

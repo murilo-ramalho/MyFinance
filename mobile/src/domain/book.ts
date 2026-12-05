@@ -154,6 +154,7 @@ export interface OperationInput {
 
 export type FinanceCommand =
   | { kind: 'save-movement'; movement: Movement }
+  | { kind: 'save-movement-series'; movement: Movement; months: number; ruleId: string }
   | { kind: 'import-movements'; movements: Movement[] }
   | { kind: 'save-account'; account: Account }
   | { kind: 'save-category'; category: Category }
