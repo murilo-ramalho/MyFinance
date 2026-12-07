@@ -12,14 +12,26 @@ import br.com.myfinance.domain.Nature
 import br.com.myfinance.domain.PaymentMethod
 import br.com.myfinance.domain.RecurrenceKind
 import br.com.myfinance.domain.RecurrenceRule
+import br.com.myfinance.domain.RecurrenceException
+import br.com.myfinance.domain.ExceptionAction
 import br.com.myfinance.domain.Recurrences
 import br.com.myfinance.domain.ShortMonthPolicy
+import br.com.myfinance.domain.SafeSpendScenario
 import br.com.myfinance.kotlin.commands.CommandContext
 import br.com.myfinance.kotlin.commands.BookCommandService
 import br.com.myfinance.kotlin.commands.OperationInput
 import br.com.myfinance.kotlin.commands.AccountInput
 import br.com.myfinance.kotlin.commands.ReserveInput
 import br.com.myfinance.kotlin.commands.ProjectInput
+import br.com.myfinance.kotlin.commands.ProjectEditInput
+import br.com.myfinance.kotlin.commands.BudgetInput
+import br.com.myfinance.kotlin.commands.CategoryInput
+import br.com.myfinance.kotlin.commands.CardInput
+import br.com.myfinance.kotlin.commands.AcquisitionPlanInput
+import br.com.myfinance.kotlin.commands.ToolInput
+import br.com.myfinance.kotlin.commands.InvestmentAssetInput
+import br.com.myfinance.kotlin.commands.InvestmentTradeInput
+import br.com.myfinance.kotlin.commands.InvestmentTradeKind
 import br.com.myfinance.kotlin.commands.StockItemInput
 import br.com.myfinance.kotlin.commands.StockLotInput
 import br.com.myfinance.kotlin.commands.StockUseInput
@@ -27,20 +39,27 @@ import br.com.myfinance.kotlin.commands.ProductionCostInput
 import br.com.myfinance.kotlin.commands.RefundDestination
 import br.com.myfinance.kotlin.commands.RefundInput
 import br.com.myfinance.kotlin.commands.RefundStatus
+import br.com.myfinance.kotlin.commands.RecurrenceScope
 import br.com.myfinance.kotlin.commands.SettlementInput
 import br.com.myfinance.kotlin.commands.SettlementMethod
 import br.com.myfinance.kotlin.commands.TransferInput
 import br.com.myfinance.kotlin.compatibility.LegacyBookBackup
+import br.com.myfinance.kotlin.compatibility.MovementCsv
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import br.com.myfinance.kotlin.queries.BookMovementQueries
 import br.com.myfinance.kotlin.queries.BookFinancialQueries
 import br.com.myfinance.kotlin.queries.BookOperationQueries
 import br.com.myfinance.kotlin.queries.BookProjectQueries
 import br.com.myfinance.kotlin.queries.BookStockQueries
+import br.com.myfinance.kotlin.queries.BookBudgetQueries
+import br.com.myfinance.kotlin.queries.BookInvestmentQueries
+import br.com.myfinance.kotlin.queries.BookSafeSpendQueries
+import br.com.myfinance.kotlin.queries.BookToolQueries
 import br.com.myfinance.kotlin.queries.MovementListQueries
 import br.com.myfinance.kotlin.vault.VaultService
 import net.zetetic.database.DatabaseErrorHandler
 import net.zetetic.database.sqlcipher.SQLiteDatabase
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -62,7 +81,10 @@ class CipherProofActivity : Activity() {
         view.text = "Prova sintética: startup"
         setContentView(view)
         Thread {
-            val result = try { prove(); "SQLCIPHER_PROOF_PASSED" } catch (error: Throwable) { "SQLCIPHER_PROOF_FAILED_${proofStage}_${error.javaClass.simpleName}" }
+            val result = try { prove(); "SQLCIPHER_PROOF_PASSED" } catch (error: Throwable) {
+                android.util.Log.e("MyFinanceProof", "Synthetic proof failed at $proofStage", error)
+                "SQLCIPHER_PROOF_FAILED_${proofStage}_${error.javaClass.simpleName}"
+            }
             runOnUiThread { view.text = result }
         }.start()
     }
@@ -182,6 +204,13 @@ class CipherProofActivity : Activity() {
 
             proofStage = "backup-book-load"
             val book = JSONObject(fixture).getJSONObject("book")
+            proofStage = "safe-spend-query"
+            val safeConservative = BookSafeSpendQueries.estimate(book, "2026-10-23", SafeSpendScenario.CONSERVATIVE)
+                ?: error("A fixture sintética deve conter entrada prevista no horizonte escolhido.")
+            val safeExpected = BookSafeSpendQueries.estimate(book, "2026-10-23", SafeSpendScenario.EXPECTED)
+                ?: error("A fixture sintética deve conter entrada prevista no horizonte escolhido.")
+            check(safeConservative.horizonDate == "2026-10-27"
+                && safeExpected.spendableMinor >= safeConservative.spendableMinor)
             proofStage = "backup-encrypt"
             val encryptionPassword = freshPassword()
             val decryptionPassword = encryptionPassword.copyOf()
@@ -233,7 +262,7 @@ class CipherProofActivity : Activity() {
             proofStage = "operation-command-commit"
             SqlCipherBookDatabase.open(file, random).use { operationDb ->
                 val commands = BookCommandService(operationDb)
-                val initialFlows = BookMovementQueries.cashFlows(operationDb.loadBook() ?: error("Livro sintético ausente."))
+                val initialFlows = BookMovementQueries.cashFlows(operationDb.loadBook() ?: error("Livro sintético ausente."), "2027-01-31")
                 val pendingFixtureRefund = initialFlows.single { it.movement.id == "refund:synthetic-refund-pending" }.movement
                 val receivedFixtureRefund = initialFlows.single { it.movement.id == "refund:synthetic-refund-received" }.movement
                 val fixtureCashPayment = initialFlows.single { it.movement.id == "payment:synthetic-cash:initial:1" }.movement
@@ -245,9 +274,14 @@ class CipherProofActivity : Activity() {
                 check(fixtureCashPayment.nature == Nature.REALIZED && fixtureCashPayment.settledOn == "2026-10-20"
                     && fixtureCashPayment.amountMinor == 5000L)
                 check(fixtureCardObligation.amountMinor == 7500L && fixtureCardObligation.plannedSettlementOn == "2026-11-10")
-                check(initialFlows.size == 22)
+                val projectedSeries = initialFlows.filter { it.movement.recurrenceKey?.startsWith("synthetic-series:") == true }
+                    .sortedBy { it.movement.recurrenceKey }
+                check(initialFlows.size == 24)
+                check(projectedSeries.map { it.movement.recurrenceKey } == listOf("synthetic-series:0", "synthetic-series:2"))
+                check(projectedSeries.map { it.movement.expectedOn } == listOf("2026-11-02", "2027-01-02"))
+                check(projectedSeries.all { it.movement.amountMinor == 2500L && it.movement.nature == Nature.FORECAST })
                 proofStage = "project-flow-query"
-                val foodProjectFlow = BookProjectQueries.cashFlow(operationDb.loadBook()!!, "food")
+                val foodProjectFlow = BookProjectQueries.cashFlow(operationDb.loadBook()!!, "food", "2027-01-31")
                 check(foodProjectFlow.realizedExpenseMinor == 48500L && foodProjectFlow.forecastExpenseMinor == 42000L)
                 check(foodProjectFlow.realizedIncomeMinor == 0L && foodProjectFlow.commitmentIncomeMinor == 0L
                     && foodProjectFlow.commitmentExpenseMinor == 0L && foodProjectFlow.forecastIncomeMinor == 0L)
@@ -258,12 +292,12 @@ class CipherProofActivity : Activity() {
                     && octoberSummary.lowestBalanceTime == null)
                 check(BookFinancialQueries.historicalMonthSummary(operationDb.loadBook()!!, "2026-09") == null)
                 val projectedMonths = BookFinancialQueries.projectCashMonths(operationDb.loadBook()!!, "2026-10-25", "2026-12")
-                check(projectedMonths.map { it.openingBalanceMinor } == listOf(350000L, 466350L, 631700L))
+                check(projectedMonths.map { it.openingBalanceMinor } == listOf(350000L, 466350L, 629200L))
                 check(projectedMonths.map { it.inflowMinor } == listOf(428000L, 420000L, 0L))
-                check(projectedMonths.map { it.outflowMinor } == listOf(311650L, 254650L, 0L))
-                check(projectedMonths.map { it.closingBalanceMinor } == listOf(466350L, 631700L, 631700L))
-                check(projectedMonths.map { it.lowestBalanceMinor } == listOf(350000L, 466350L, 631700L))
-                check(projectedMonths.map { it.lowestBalanceOn } == listOf("2026-10-01", "2026-11-01", "2026-12-01"))
+                check(projectedMonths.map { it.outflowMinor } == listOf(311650L, 257150L, 0L))
+                check(projectedMonths.map { it.closingBalanceMinor } == listOf(466350L, 629200L, 629200L))
+                check(projectedMonths.map { it.lowestBalanceMinor } == listOf(350000L, 463850L, 629200L))
+                check(projectedMonths.map { it.lowestBalanceOn } == listOf("2026-10-01", "2026-11-02", "2026-12-01"))
                 val octoberList = MovementListQueries.forMonth(operationDb.loadBook()!!, "2026-10")
                 check(octoberList.any { it.movement.id == "demo-salary" && it.editable })
                 check(octoberList.any { it.movement.id == "refund:synthetic-refund-pending" && !it.editable })
@@ -324,7 +358,7 @@ class CipherProofActivity : Activity() {
                 )
                 val afterProjectMovement = commands.saveMovement(projectMovement,
                     projectContext.copy(requestId = "request-project-flow", recordedAt = "2026-12-05T16:12:07.000Z"))
-                check(BookProjectQueries.cashFlow(afterProjectMovement, project.id).realizedIncomeMinor == 1234L)
+                check(BookProjectQueries.cashFlow(afterProjectMovement, project.id, "2026-12-31").realizedIncomeMinor == 1234L)
                 val cashAfterProjectMovement = BookFinancialQueries.cashPosition(afterProjectMovement, "2026-12-05")
                 val projectFlowAuditCount = afterProjectMovement.getJSONArray("audit").length()
                 val outsideVigencyRejected = try {
@@ -346,7 +380,7 @@ class CipherProofActivity : Activity() {
                 val closedProject = commands.closeProject(project.id, "2026-12-05",
                     projectContext.copy(requestId = "request-project-close", recordedAt = "2026-12-05T16:12:11.000Z"))
                 check(closedProject.getJSONArray("projects").getJSONObject(2).getString("closedOn") == "2026-12-05")
-                check(BookProjectQueries.cashFlow(closedProject, project.id).realizedIncomeMinor == 1234L)
+                check(BookProjectQueries.cashFlow(closedProject, project.id, "2026-12-31").realizedIncomeMinor == 1234L)
                 val closeAuditCount = closedProject.getJSONArray("audit").length()
                 val repeatedClose = commands.closeProject(project.id, "2026-12-05",
                     projectContext.copy(requestId = "request-project-close", recordedAt = "2026-12-05T16:12:11.000Z"))
@@ -356,6 +390,27 @@ class CipherProofActivity : Activity() {
                         projectContext.copy(requestId = "request-project-reclose", recordedAt = "2026-12-05T16:12:12.000Z")); false
                 } catch (_: Exception) { true }
                 check(recloseRejected && operationDb.loadBook()!!.getJSONArray("audit").length() == closeAuditCount)
+                val editProjectInput = ProjectEditInput(project.id, "Projeto sintético revisado", "Descrição revisada.")
+                val afterProjectEdit = commands.editProject(editProjectInput,
+                    projectContext.copy(requestId = "request-project-edit", recordedAt = "2026-12-05T16:12:37.000Z"))
+                val editedProject = (0 until afterProjectEdit.getJSONArray("projects").length())
+                    .map { afterProjectEdit.getJSONArray("projects").getJSONObject(it) }
+                    .single { it.getString("id") == project.id }
+                check(editedProject.getString("name") == editProjectInput.name
+                    && editedProject.getString("description") == editProjectInput.description
+                    && editedProject.getString("effectiveFrom") == project.effectiveFrom
+                    && editedProject.getString("closedOn") == "2026-12-05"
+                    && BookProjectQueries.cashFlow(afterProjectEdit, project.id, "2026-12-31").realizedIncomeMinor == 1234L
+                    && BookFinancialQueries.cashPosition(afterProjectEdit, "2026-12-05") == cashAfterProjectMovement)
+                val projectEditAuditCount = afterProjectEdit.getJSONArray("audit").length()
+                val repeatedProjectEdit = commands.editProject(editProjectInput,
+                    projectContext.copy(requestId = "request-project-edit", recordedAt = "2026-12-05T16:12:37.000Z"))
+                check(repeatedProjectEdit.getJSONArray("audit").length() == projectEditAuditCount)
+                val duplicateProjectNameRejected = try {
+                    commands.editProject(editProjectInput.copy(name = "Alimentação"),
+                        projectContext.copy(requestId = "request-project-duplicate-edit", recordedAt = "2026-12-05T16:12:38.000Z")); false
+                } catch (_: Exception) { true }
+                check(duplicateProjectNameRejected && operationDb.loadBook()!!.getJSONArray("audit").length() == projectEditAuditCount)
 
                 proofStage = "account-command-commit"
                 val accountContext = CommandContext("request-account-proof", "2026-12-05", "2026-12-05T16:12:04.000Z")
@@ -505,6 +560,224 @@ class CipherProofActivity : Activity() {
                 check(excessiveInitialPaymentRejected && skippedShortMonthRejected)
                 check(afterRejects.getJSONArray("audit").length() == auditCount && afterRejects.getJSONArray("requests").length() == requestCount)
 
+                proofStage = "operation-revision-preserves-history"
+                val revisedOperationInput = operation.copy(title = "Parcelamento revisado", amountMinor = 10002)
+                val revisionContext = operationContext.copy(requestId = "request-operation-revision-proof",
+                    recordedAt = "2026-12-05T16:10:03.000Z")
+                val afterOperationRevision = commands.reviseOperation(revisedOperationInput, revisionContext)
+                val revisedOperation = afterOperationRevision.getJSONArray("operations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == operation.id }
+                }
+                val revisedObligations = afterOperationRevision.getJSONArray("obligations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.filter { it.optString("operationId") == operation.id }
+                        .sortedBy { it.optInt("position") }
+                }
+                check(revisedOperation.optString("title") == "Parcelamento revisado"
+                    && revisedOperation.getLong("amountMinor") == 10002L
+                    && revisedOperation.getLong("baselineAmountMinor") == 10001L)
+                check(revisedObligations.map { it.getLong("amountMinor") } == listOf(3334L, 3334L, 3334L)
+                    && revisedObligations.map { it.optString("dueOn") } == savedObligations.map { it.optString("dueOn") })
+                check(afterOperationRevision.getJSONArray("settlements").length() == afterOperation.getJSONArray("settlements").length())
+                val revisionAuditCount = afterOperationRevision.getJSONArray("audit").length()
+                val duplicateRevision = commands.reviseOperation(revisedOperationInput, revisionContext)
+                check(duplicateRevision.getJSONArray("audit").length() == revisionAuditCount)
+                val revisionBelowPaidRejected = try {
+                    commands.reviseOperation(revisedOperationInput.copy(amountMinor = 9999),
+                        revisionContext.copy(requestId = "request-operation-revision-below-paid-proof", recordedAt = "2026-12-05T16:10:04.000Z")); false
+                } catch (_: Exception) { true }
+                check(revisionBelowPaidRejected && commands.reviseOperation(revisedOperationInput, revisionContext)
+                    .getJSONArray("audit").length() == revisionAuditCount)
+
+                proofStage = "obligation-reschedule-waive"
+                val rescheduleContext = operationContext.copy(requestId = "request-reschedule-proof", recordedAt = "2026-12-05T16:10:05.000Z")
+                val beforeReschedulePaymentCount = afterOperationRevision.getJSONArray("settlements").length()
+                val afterReschedule = commands.rescheduleObligation(revisedObligations.last().getString("id"), "2026-04-03", rescheduleContext)
+                val rescheduled = afterReschedule.getJSONArray("obligations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == revisedObligations.last().getString("id") }
+                }
+                check(rescheduled.optString("dueOn") == "2026-03-31" && rescheduled.optString("plannedOn") == "2026-04-03")
+                val pendingObligationIds = revisedObligations.drop(1).map { it.getString("id") }
+                val missingLegalReleaseRejected = try {
+                    commands.waiveObligations(pendingObligationIds, false,
+                        rescheduleContext.copy(requestId = "request-waive-unconfirmed-proof", recordedAt = "2026-12-05T16:10:06.000Z")); false
+                } catch (_: Exception) { true }
+                check(missingLegalReleaseRejected && commands.rescheduleObligation(revisedObligations.last().getString("id"), "2026-04-03", rescheduleContext)
+                    .getJSONArray("settlements").length() == beforeReschedulePaymentCount)
+                val afterWaive = commands.waiveObligations(pendingObligationIds, true,
+                    rescheduleContext.copy(requestId = "request-waive-confirmed-proof", recordedAt = "2026-12-05T16:10:07.000Z"))
+                val waived = afterWaive.getJSONArray("obligations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.filter { it.optString("id") in pendingObligationIds }
+                }
+                val partialSettlementRetained = afterWaive.getJSONArray("settlements").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("obligationId") == revisedObligations[1].getString("id") }
+                }
+                check(waived.size == 2 && waived.all { it.optString("status") == "waived" }
+                    && partialSettlementRetained.getLong("amountMinor") == 666L
+                    && afterWaive.getJSONArray("settlements").length() == beforeReschedulePaymentCount)
+
+                proofStage = "composite-operation-cancel-preserves-four-paid-installments"
+                val twelvePartOperation = OperationInput(
+                    id = "operation-twelve-parts-cancel-proof", title = "Operação sintética de doze parcelas",
+                    direction = Direction.EXPENSE, amountMinor = 12000, nature = Nature.COMMITMENT,
+                    occurredOn = null, expectedOn = "2026-01-31", accountId = "digital", categoryId = null,
+                    projectId = null, cardId = null, dueOn = "2026-01-31", installmentCount = 12,
+                    shortMonthPolicy = ShortMonthPolicy.LAST_DAY, paymentMethod = PaymentMethod.PIX,
+                    initialPaidMinor = 4000, settledOn = "2026-02-02",
+                )
+                val twelvePartContext = operationContext.copy(requestId = "request-twelve-parts-create-proof",
+                    recordedAt = "2026-12-05T16:10:08.000Z")
+                val beforeCompositeCancel = commands.createOperation(twelvePartOperation, twelvePartContext)
+                val beforeCompositeSettlements = beforeCompositeCancel.getJSONArray("settlements").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("obligationId").startsWith("${twelvePartOperation.id}:installment:") }
+                }
+                check(beforeCompositeSettlements.size == 4
+                    && beforeCompositeSettlements.map { it.optLong("amountMinor") }.sum() == 4000L)
+                val compositeAuditCount = beforeCompositeCancel.getJSONArray("audit").length()
+                val missingOperationReleaseRejected = try {
+                    commands.cancelOperation(twelvePartOperation.id, false,
+                        operationContext.copy(requestId = "request-twelve-parts-unconfirmed-proof", recordedAt = "2026-12-05T16:10:09.000Z")); false
+                } catch (_: Exception) { true }
+                check(missingOperationReleaseRejected && operationDb.loadBook()!!.getJSONArray("audit").length() == compositeAuditCount)
+                val compositeCancelContext = operationContext.copy(requestId = "request-twelve-parts-cancel-proof",
+                    recordedAt = "2026-12-05T16:10:10.000Z")
+                val afterCompositeCancel = commands.cancelOperation(twelvePartOperation.id, true, compositeCancelContext)
+                val canceledTwelvePartObligations = afterCompositeCancel.getJSONArray("obligations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("operationId") == twelvePartOperation.id }
+                }
+                val retainedTwelvePartPayments = afterCompositeCancel.getJSONArray("settlements").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("obligationId").startsWith("${twelvePartOperation.id}:installment:") }
+                }
+                check(canceledTwelvePartObligations.size == 12
+                    && canceledTwelvePartObligations.take(4).all { it.optString("status") == "open" }
+                    && canceledTwelvePartObligations.drop(4).all { it.optString("status") == "waived" }
+                    && retainedTwelvePartPayments.map { it.optString("id") to it.optLong("amountMinor") }
+                        == beforeCompositeSettlements.map { it.optString("id") to it.optLong("amountMinor") }
+                    && afterCompositeCancel.getJSONArray("audit").length() == compositeAuditCount + 1)
+                val retriedCompositeCancel = commands.cancelOperation(twelvePartOperation.id, true, compositeCancelContext)
+                check(retriedCompositeCancel.getJSONArray("audit").length() == compositeAuditCount + 1
+                    && retriedCompositeCancel.getJSONArray("settlements").length() == afterCompositeCancel.getJSONArray("settlements").length())
+                val secondCompositeCancelRejected = try {
+                    commands.cancelOperation(twelvePartOperation.id, true,
+                        compositeCancelContext.copy(requestId = "request-twelve-parts-cancel-again-proof", recordedAt = "2026-12-05T16:10:11.000Z")); false
+                } catch (_: Exception) { true }
+                check(secondCompositeCancelRejected && operationDb.loadBook()!!.getJSONArray("audit").length() == compositeAuditCount + 1)
+
+                proofStage = "recurrence-scope-pending-preserves-settlements-and-active-rule"
+                val pendingScopeRule = RecurrenceRule(
+                    id = "recurrence-pending-scope-proof", title = "Previsão recorrente sintética", version = 1,
+                    kind = RecurrenceKind.MONTHLY, anchorOn = "2026-10-01", interval = 1, count = 4,
+                    shortMonthPolicy = ShortMonthPolicy.LAST_DAY, contractual = false, amountMinor = 2000,
+                    direction = Direction.EXPENSE, accountId = "digital",
+                )
+                val recurrenceScopeContext = operationContext.copy(requestId = "request-pending-scope-rule-proof",
+                    recordedAt = "2026-12-05T16:10:12.000Z")
+                var pendingScopeBook = commands.saveRecurrenceRule(pendingScopeRule, recurrenceScopeContext)
+                val plannedDates = listOf("2026-10-01", "2026-11-01", "2026-12-01")
+                plannedDates.forEachIndexed { index, through ->
+                    pendingScopeBook = commands.materializeRecurrenceOccurrence(pendingScopeRule.id, index.toLong(), through,
+                        recurrenceScopeContext.copy(requestId = "request-pending-scope-materialize-$index",
+                            recordedAt = "2026-12-05T16:10:${(13 + index).toString().padStart(2, '0')}.000Z"))
+                }
+                val fullyPaidPendingId = "occurrence:${pendingScopeRule.id}:0:installment:1"
+                val partlyPaidPendingId = "occurrence:${pendingScopeRule.id}:1:installment:1"
+                pendingScopeBook = commands.settlePayment(SettlementInput(
+                    id = "settlement-pending-scope-full-proof", obligationId = fullyPaidPendingId,
+                    amountMinor = 2000, settledOn = "2026-12-04", accountId = "digital", method = SettlementMethod.CASH,
+                    creditRefundId = null, paymentMethod = PaymentMethod.PIX,
+                ), recurrenceScopeContext.copy(requestId = "request-pending-scope-full-payment-proof", recordedAt = "2026-12-05T16:10:16.000Z"))
+                pendingScopeBook = commands.settlePayment(SettlementInput(
+                    id = "settlement-pending-scope-partial-proof", obligationId = partlyPaidPendingId,
+                    amountMinor = 500, settledOn = "2026-12-04", accountId = "digital", method = SettlementMethod.CASH,
+                    creditRefundId = null, paymentMethod = PaymentMethod.PIX,
+                ), recurrenceScopeContext.copy(requestId = "request-pending-scope-partial-payment-proof", recordedAt = "2026-12-05T16:10:17.000Z"))
+                val pendingScopeAuditCount = pendingScopeBook.getJSONArray("audit").length()
+                val pendingScopeCancelContext = recurrenceScopeContext.copy(requestId = "request-pending-scope-cancel-proof",
+                    recordedAt = "2026-12-05T16:10:18.000Z")
+                val afterPendingScope = commands.cancelRecurrence(pendingScopeRule.id, RecurrenceScope.PENDING, 0, null, false, pendingScopeCancelContext)
+                val pendingScopeObligations = afterPendingScope.getJSONArray("obligations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("operationId").startsWith("occurrence:${pendingScopeRule.id}:") }
+                        .sortedBy { it.optString("operationId") }
+                }
+                val pendingScopeRuleRow = afterPendingScope.getJSONArray("recurrenceRules").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == pendingScopeRule.id }
+                }
+                val preservedScopeSettlements = afterPendingScope.getJSONArray("settlements").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("id").startsWith("settlement-pending-scope-") }
+                }
+                val pendingScopeFlows = BookMovementQueries.cashFlows(afterPendingScope, "2027-01-31").map { it.movement }
+                check(pendingScopeObligations.size == 3 && pendingScopeObligations[0].optString("status") == "open"
+                    && pendingScopeObligations.drop(1).all { it.optString("status") == "cancelled-forecast" }
+                    && preservedScopeSettlements.map { it.optString("id") }.toSet() == setOf("settlement-pending-scope-full-proof", "settlement-pending-scope-partial-proof")
+                    && pendingScopeRuleRow.isNull("canceledFrom")
+                    && pendingScopeFlows.any { it.recurrenceKey == "${pendingScopeRule.id}:3" }
+                    && pendingScopeFlows.none { it.id == "obligation:occurrence:${pendingScopeRule.id}:1:installment:1" }
+                    && pendingScopeFlows.none { it.id == "obligation:occurrence:${pendingScopeRule.id}:2:installment:1" })
+                val pendingScopeRetried = commands.cancelRecurrence(pendingScopeRule.id, RecurrenceScope.PENDING, 0, null, false, pendingScopeCancelContext)
+                check(pendingScopeRetried.getJSONArray("audit").length() == pendingScopeAuditCount + 1)
+
+                proofStage = "recurrence-scope-this-and-future-preserve-exception"
+                val rangeScopeRule = pendingScopeRule.copy(id = "recurrence-range-scope-proof", title = "Série de alcance sintética")
+                val rangeScopeContext = recurrenceScopeContext.copy(requestId = "request-range-scope-rule-proof", recordedAt = "2026-12-05T16:10:19.000Z")
+                commands.saveRecurrenceRule(rangeScopeRule, rangeScopeContext)
+                val afterThisScope = commands.cancelRecurrence(rangeScopeRule.id, RecurrenceScope.THIS, 1, "2026-11-01", false,
+                    rangeScopeContext.copy(requestId = "request-range-scope-this-proof", recordedAt = "2026-12-05T16:10:20.000Z"))
+                val afterFutureScope = commands.cancelRecurrence(rangeScopeRule.id, RecurrenceScope.FUTURE, 2, "2026-12-01", false,
+                    rangeScopeContext.copy(requestId = "request-range-scope-future-proof", recordedAt = "2026-12-05T16:10:21.000Z"))
+                val rangeScopeRows = BookMovementQueries.cashFlows(afterFutureScope, "2027-01-31").map { it.movement }
+                    .filter { it.recurrenceKey?.startsWith("${rangeScopeRule.id}:") == true }
+                val savedSkip = afterFutureScope.getJSONArray("recurrenceExceptions").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == "${rangeScopeRule.id}:exception:1" }
+                }
+                val savedRangeRule = afterFutureScope.getJSONArray("recurrenceRules").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == rangeScopeRule.id }
+                }
+                check(afterThisScope.getJSONArray("recurrenceExceptions").length() > 0
+                    && savedSkip.optString("action") == "skip" && savedRangeRule.optString("canceledFrom") == "2026-12-01"
+                    && rangeScopeRows.map { it.recurrenceKey } == listOf("${rangeScopeRule.id}:0"))
+
+                proofStage = "recurrence-scope-contract-requires-confirmation-and-preserves-partial-payment"
+                val contractualScopeRule = pendingScopeRule.copy(
+                    id = "recurrence-contract-scope-proof", title = "Compromisso recorrente sintético", count = 2, contractual = true,
+                )
+                val contractualScopeContext = recurrenceScopeContext.copy(requestId = "request-contract-scope-rule-proof",
+                    recordedAt = "2026-12-05T16:10:22.000Z")
+                commands.saveRecurrenceRule(contractualScopeRule, contractualScopeContext)
+                commands.materializeRecurrenceOccurrence(contractualScopeRule.id, 0, "2026-10-01",
+                    contractualScopeContext.copy(requestId = "request-contract-scope-first-proof", recordedAt = "2026-12-05T16:10:23.000Z"))
+                commands.materializeRecurrenceOccurrence(contractualScopeRule.id, 1, "2026-11-01",
+                    contractualScopeContext.copy(requestId = "request-contract-scope-second-proof", recordedAt = "2026-12-05T16:10:24.000Z"))
+                val contractualObligation = "occurrence:${contractualScopeRule.id}:0:installment:1"
+                val contractualPaid = commands.settlePayment(SettlementInput(
+                    id = "settlement-contract-scope-partial-proof", obligationId = contractualObligation,
+                    amountMinor = 500, settledOn = "2026-12-04", accountId = "digital", method = SettlementMethod.CASH,
+                    creditRefundId = null, paymentMethod = PaymentMethod.PIX,
+                ), contractualScopeContext.copy(requestId = "request-contract-scope-partial-proof", recordedAt = "2026-12-05T16:10:25.000Z"))
+                val contractualBeforeCancelAudit = contractualPaid.getJSONArray("audit").length()
+                val contractualReleaseRequired = try {
+                    commands.cancelRecurrence(contractualScopeRule.id, RecurrenceScope.RULE, 0, null, false,
+                        contractualScopeContext.copy(requestId = "request-contract-scope-unconfirmed-proof", recordedAt = "2026-12-05T16:10:26.000Z")); false
+                } catch (_: Exception) { true }
+                val contractualAfterCancel = commands.cancelRecurrence(contractualScopeRule.id, RecurrenceScope.RULE, 0, null, true,
+                    contractualScopeContext.copy(requestId = "request-contract-scope-cancel-proof", recordedAt = "2026-12-05T16:10:27.000Z"))
+                val contractualRows = contractualAfterCancel.getJSONArray("obligations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("operationId").startsWith("occurrence:${contractualScopeRule.id}:") }
+                }
+                check(contractualReleaseRequired && operationDb.loadBook()!!.getJSONArray("audit").length() == contractualBeforeCancelAudit + 1
+                    && contractualRows.size == 2 && contractualRows.all { it.optString("status") == "waived" }
+                    && contractualAfterCancel.getJSONArray("settlements").let { rows ->
+                        (0 until rows.length()).any { rows.getJSONObject(it).optString("id") == "settlement-contract-scope-partial-proof" }
+                    }
+                    && contractualAfterCancel.getJSONArray("recurrenceRules").let { rows ->
+                        (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == contractualScopeRule.id }
+                            .optString("canceledFrom") == contractualScopeRule.anchorOn
+                    })
+
                 proofStage = "settlement-command-commit"
                 val settlementContext = operationContext.copy(requestId = "request-settlement-proof", recordedAt = "2026-12-05T16:11:00.000Z")
                 val settlement = SettlementInput(
@@ -607,7 +880,7 @@ class CipherProofActivity : Activity() {
                     (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.getString("id") == refund.id }
                 }
                 check(pendingRefund.getString("status") == "pending" && pendingRefund.isNull("receivedOn"))
-                val pendingRefundFlow = BookMovementQueries.cashFlows(afterRefundRequest).single { it.movement.id == "refund:${refund.id}" }
+                val pendingRefundFlow = BookMovementQueries.cashFlows(afterRefundRequest, "2026-10-31").single { it.movement.id == "refund:${refund.id}" }
                 check(pendingRefundFlow.movement.nature == Nature.COMMITMENT && pendingRefundFlow.movement.settledOn == null
                     && pendingRefundFlow.movement.plannedSettlementOn == refund.plannedOn)
                 val receiveRefundContext = operationContext.copy(requestId = "request-receive-refund-proof",
@@ -617,7 +890,7 @@ class CipherProofActivity : Activity() {
                     (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.getString("id") == refund.id }
                 }
                 check(receivedRefund.getString("status") == "received" && receivedRefund.getString("receivedOn") == "2026-10-28")
-                val receivedRefundFlow = BookMovementQueries.cashFlows(afterRefundReceive).single { it.movement.id == "refund:${refund.id}" }
+                val receivedRefundFlow = BookMovementQueries.cashFlows(afterRefundReceive, "2026-10-31").single { it.movement.id == "refund:${refund.id}" }
                 check(receivedRefundFlow.movement.nature == Nature.REALIZED
                     && receivedRefundFlow.movement.settledOn == "2026-10-28"
                     && receivedRefundFlow.movement.plannedSettlementOn == null)
@@ -644,6 +917,247 @@ class CipherProofActivity : Activity() {
                 check(repeatedReceiveRejected && cancelReceivedRejected && refundOverLimitRejected)
                 check(afterRefundRejects.getJSONArray("audit").length() == refundAuditCount
                     && afterRefundRejects.getJSONArray("requests").length() == refundRequestCount)
+
+                proofStage = "budget-spending-sources"
+                val budgetContext = CommandContext("request-budget-spend", "2026-12-05", "2026-12-05T16:12:21.000Z")
+                val budgetMovement = Movement(
+                    id = "budget-spend-proof", title = "Despesa efetiva do orçamento", direction = Direction.EXPENSE,
+                    moneyType = MoneyType.DIGITAL, amountMinor = 3000, nature = Nature.REALIZED,
+                    occurredOn = "2026-12-05", settledOn = "2026-12-05", paymentMethod = PaymentMethod.PIX,
+                    flowKind = FlowKind.EXTERNAL, accountId = "digital", categoryId = "food",
+                )
+                commands.saveMovement(budgetMovement, budgetContext)
+                val budgetOperation = OperationInput(
+                    id = "budget-operation-proof", title = "Compra classificada no orçamento", direction = Direction.EXPENSE,
+                    amountMinor = 2500, nature = Nature.COMMITMENT, occurredOn = "2026-12-05", expectedOn = null,
+                    accountId = "digital", categoryId = "food", projectId = null, cardId = null, dueOn = "2026-12-05",
+                    installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                )
+                val afterBudgetSpending = commands.createOperation(budgetOperation,
+                    budgetContext.copy(requestId = "request-budget-operation", recordedAt = "2026-12-05T16:12:22.000Z"))
+                val budgetCashBefore = BookFinancialQueries.cashPosition(afterBudgetSpending, "2026-12-05")
+                val budget = BudgetInput("monthly-budget-proof", "food", "2026-12", 5000)
+                val budgetCountBefore = afterBudgetSpending.getJSONArray("budgets").length()
+                val afterBudget = commands.saveBudget(budget, budgetContext.copy(requestId = "request-save-budget", recordedAt = "2026-12-05T16:12:23.000Z"))
+                val budgetSummary = BookBudgetQueries.summary(afterBudget, budget.id)
+                check(afterBudget.getJSONArray("budgets").length() == budgetCountBefore + 1
+                    && budgetSummary.baselineMinor == 5000L && budgetSummary.plannedMinor == 5000L
+                    && budgetSummary.spentMinor == 5500L && budgetSummary.deviationMinor == 500L
+                    && budgetSummary.deviationBasisPoints == 1000L
+                    && BookFinancialQueries.cashPosition(afterBudget, "2026-12-05") == budgetCashBefore)
+                val budgetAuditCount = afterBudget.getJSONArray("audit").length()
+                val repeatedBudget = commands.saveBudget(budget,
+                    budgetContext.copy(requestId = "request-save-budget", recordedAt = "2026-12-05T16:12:23.000Z"))
+                check(repeatedBudget.getJSONArray("audit").length() == budgetAuditCount)
+                proofStage = "budget-revision"
+                val revisedBudget = commands.saveBudget(budget.copy(amountMinor = 6000),
+                    budgetContext.copy(requestId = "request-revise-budget", recordedAt = "2026-12-05T16:12:24.000Z"))
+                val revisedSummary = BookBudgetQueries.summary(revisedBudget, budget.id)
+                check(revisedSummary.baselineMinor == 5000L && revisedSummary.plannedMinor == 6000L
+                    && revisedSummary.spentMinor == 5500L && revisedSummary.deviationMinor == -500L
+                    && revisedSummary.deviationBasisPoints == -833L)
+                proofStage = "budget-zero-boundary"
+                val zeroBudget = BudgetInput("zero-month-budget-proof", "food", "2026-11", 0)
+                val afterZeroBudget = commands.saveBudget(zeroBudget,
+                    budgetContext.copy(requestId = "request-zero-budget", recordedAt = "2026-12-05T16:12:25.000Z"))
+                val zeroSummary = BookBudgetQueries.summary(afterZeroBudget, zeroBudget.id)
+                check(zeroSummary.baselineMinor == 0L && zeroSummary.plannedMinor == 0L && zeroSummary.deviationBasisPoints == null
+                    && BookFinancialQueries.cashPosition(afterZeroBudget, "2026-12-05") == budgetCashBefore)
+                val revisedBudgetAuditCount = afterZeroBudget.getJSONArray("audit").length()
+                val duplicateBudgetRejected = try {
+                    commands.saveBudget(budget.copy(id = "duplicate-month-budget-proof"),
+                        budgetContext.copy(requestId = "request-duplicate-budget", recordedAt = "2026-12-05T16:12:26.000Z")); false
+                } catch (_: Exception) { true }
+                val negativeBudgetRejected = try {
+                    commands.saveBudget(budget.copy(amountMinor = -1),
+                        budgetContext.copy(requestId = "request-negative-budget", recordedAt = "2026-12-05T16:12:27.000Z")); false
+                } catch (_: Exception) { true }
+                val invalidMonthBudgetRejected = try {
+                    commands.saveBudget(budget.copy(id = "invalid-month-budget-proof", month = "2026-13"),
+                        budgetContext.copy(requestId = "request-invalid-month-budget", recordedAt = "2026-12-05T16:12:28.000Z")); false
+                } catch (_: Exception) { true }
+                val missingCategoryBudgetRejected = try {
+                    commands.saveBudget(zeroBudget.copy(id = "missing-category-budget-proof", categoryId = "missing-category"),
+                        budgetContext.copy(requestId = "request-missing-category-budget", recordedAt = "2026-12-05T16:12:29.000Z")); false
+                } catch (_: Exception) { true }
+                val unsafeBudgetRejected = try {
+                    commands.saveBudget(zeroBudget.copy(id = "unsafe-budget-proof", amountMinor = br.com.myfinance.domain.Exact.MAX_SAFE_INTEGER + 1),
+                        budgetContext.copy(requestId = "request-unsafe-budget", recordedAt = "2026-12-05T16:12:30.000Z")); false
+                } catch (_: Exception) { true }
+                val afterBudgetRejects = operationDb.loadBook()!!
+                check(duplicateBudgetRejected && negativeBudgetRejected && invalidMonthBudgetRejected
+                    && missingCategoryBudgetRejected && unsafeBudgetRejected
+                    && afterBudgetRejects.getJSONArray("budgets").length() == budgetCountBefore + 2
+                    && afterBudgetRejects.getJSONArray("audit").length() == revisedBudgetAuditCount)
+
+                proofStage = "investment-account-and-asset"
+                val investmentContext = CommandContext("request-investment-account", "2026-12-05", "2026-12-05T16:12:31.000Z")
+                val investmentBeforeAccount = BookFinancialQueries.financialPosition(afterBudgetRejects, "2026-12-05").investmentMinor
+                val investmentAccount = AccountInput(
+                    id = "investment-account-proof", name = "Conta de investimento sintética", kind = "investment",
+                    moneyType = "digital", openingOn = "2026-10-01", openingMinor = 20000, eligible = false,
+                )
+                val afterInvestmentAccount = commands.saveAccount(investmentAccount, investmentContext)
+                val asset = InvestmentAssetInput("investment-asset-proof", "Ativo sintético", 6000, "2026-12-05")
+                val afterInvestmentAsset = commands.saveInvestmentAsset(asset,
+                    investmentContext.copy(requestId = "request-investment-asset", recordedAt = "2026-12-05T16:12:32.000Z"))
+                check(BookInvestmentQueries.position(afterInvestmentAsset, asset.id).quantity == 0L
+                    && BookFinancialQueries.financialPosition(afterInvestmentAsset, "2026-12-05").investmentMinor == investmentBeforeAccount + 20000L)
+
+                proofStage = "investment-buy-and-query"
+                val buy = InvestmentTradeInput(
+                    id = "investment-buy-proof", assetId = asset.id, kind = InvestmentTradeKind.BUY,
+                    quantity = 2_000_000, amountMinor = 10000, costBasisMinor = 0,
+                    accountId = investmentAccount.id, occurredOn = "2026-12-03",
+                )
+                val cashBeforeInvestment = BookFinancialQueries.cashPosition(afterInvestmentAsset, "2026-12-05")
+                val afterBuy = commands.recordInvestmentTrade(buy,
+                    investmentContext.copy(requestId = "request-investment-buy", recordedAt = "2026-12-05T16:12:33.000Z"))
+                val boughtPosition = BookInvestmentQueries.position(afterBuy, asset.id)
+                check(boughtPosition.quantity == 2_000_000L && boughtPosition.costMinor == 10000L
+                    && boughtPosition.marketMinor == 12000L && boughtPosition.unrealizedGainMinor == 2000L
+                    && BookFinancialQueries.cashPosition(afterBuy, "2026-12-05") == cashBeforeInvestment)
+                val investmentAuditCount = afterBuy.getJSONArray("audit").length()
+                val repeatedBuy = commands.recordInvestmentTrade(buy,
+                    investmentContext.copy(requestId = "request-investment-buy", recordedAt = "2026-12-05T16:12:33.000Z"))
+                check(repeatedBuy.getJSONArray("audit").length() == investmentAuditCount)
+
+                proofStage = "investment-partial-sale"
+                val sale = InvestmentTradeInput(
+                    id = "investment-sale-proof", assetId = asset.id, kind = InvestmentTradeKind.SELL,
+                    quantity = 500_000, amountMinor = 4000, costBasisMinor = 2500,
+                    accountId = investmentAccount.id, occurredOn = "2026-12-04",
+                )
+                val afterSale = commands.recordInvestmentTrade(sale,
+                    investmentContext.copy(requestId = "request-investment-sale", recordedAt = "2026-12-05T16:12:34.000Z"))
+                val soldPosition = BookInvestmentQueries.position(afterSale, asset.id)
+                val positionSummary = BookFinancialQueries.financialPosition(afterSale, "2026-12-05")
+                check(soldPosition.quantity == 1_500_000L && soldPosition.costMinor == 7500L
+                    && soldPosition.marketMinor == 9000L && soldPosition.realizedGainMinor == 1500L
+                    && soldPosition.unrealizedGainMinor == 1500L && positionSummary.investmentMinor == investmentBeforeAccount + 23000L
+                    && positionSummary.cashMinor == cashBeforeInvestment)
+                val investmentTradeCount = afterSale.getJSONArray("trades").length()
+                val investmentFinalAuditCount = afterSale.getJSONArray("audit").length()
+                val oversellRejected = try {
+                    commands.recordInvestmentTrade(sale.copy(id = "investment-oversell-proof", quantity = 1_500_001),
+                        investmentContext.copy(requestId = "request-investment-oversell", recordedAt = "2026-12-05T16:12:35.000Z")); false
+                } catch (_: Exception) { true }
+                val fullSaleCostMismatchRejected = try {
+                    commands.recordInvestmentTrade(sale.copy(id = "investment-cost-mismatch-proof", quantity = 1_500_000, costBasisMinor = 7499),
+                        investmentContext.copy(requestId = "request-investment-cost-mismatch", recordedAt = "2026-12-05T16:12:36.000Z")); false
+                } catch (_: Exception) { true }
+                val afterInvestmentRejects = operationDb.loadBook()!!
+                check(oversellRejected && fullSaleCostMismatchRejected
+                    && afterInvestmentRejects.getJSONArray("trades").length() == investmentTradeCount
+                    && afterInvestmentRejects.getJSONArray("audit").length() == investmentFinalAuditCount)
+
+                proofStage = "category-card-plan-tool-commands"
+                val featureCommands = BookCommandService(operationDb)
+                val featureAccount = (0 until afterInvestmentRejects.getJSONArray("accounts").length())
+                    .map { afterInvestmentRejects.getJSONArray("accounts").getJSONObject(it) }
+                    .first { it.optString("kind") == "cash" }
+                val featureCategory = CategoryInput("feature-category-proof", "Categoria sintética", "custom")
+                val categoryContext = CommandContext("request-feature-category-proof", "2026-12-05", "2026-12-05T16:13:00.000Z")
+                val afterCategory = featureCommands.saveCategory(featureCategory, categoryContext)
+                check(afterCategory.getJSONArray("categories").getJSONObject(afterCategory.getJSONArray("categories").length() - 1)
+                    .getString("id") == featureCategory.id)
+                val card = CardInput("feature-card-proof", "Cartão sintético")
+                val afterCard = featureCommands.saveCard(card, categoryContext.copy(requestId = "request-feature-card-proof", recordedAt = "2026-12-05T16:13:01.000Z"))
+                check(afterCard.getJSONArray("cards").getJSONObject(afterCard.getJSONArray("cards").length() - 1).getString("id") == card.id)
+
+                val plan = AcquisitionPlanInput("feature-plan-proof", "Aquisição sintética", 4500, 4200, "Intenção sem caixa", null)
+                val planContext = categoryContext.copy(requestId = "request-feature-plan-proof", recordedAt = "2026-12-05T16:13:02.000Z")
+                val cashBeforePlan = BookFinancialQueries.cashPosition(afterCard, "2026-12-05")
+                val afterPlan = featureCommands.saveAcquisitionPlan(plan, planContext)
+                check(BookFinancialQueries.cashPosition(afterPlan, "2026-12-05") == cashBeforePlan)
+                val paymentMethod = if (featureAccount.optString("moneyType") == "physical") PaymentMethod.PHYSICAL_CASH else PaymentMethod.PIX
+                val plannedOperation = OperationInput(
+                    id = "feature-plan-operation-proof", title = "Compra sintética", direction = Direction.EXPENSE,
+                    amountMinor = 4000, nature = Nature.COMMITMENT, occurredOn = null, expectedOn = null,
+                    accountId = featureAccount.getString("id"), categoryId = featureCategory.id, projectId = null,
+                    cardId = null, dueOn = "2026-12-20", installmentCount = 2,
+                    shortMonthPolicy = ShortMonthPolicy.LAST_DAY, paymentMethod = paymentMethod,
+                )
+                val conversionContext = categoryContext.copy(requestId = "request-feature-conversion-proof", recordedAt = "2026-12-05T16:13:03.000Z")
+                val converted = featureCommands.convertPlan(plan.id, plannedOperation, conversionContext)
+                val convertedAuditCount = converted.getJSONArray("audit").length()
+                val conversionRetry = featureCommands.convertPlan(plan.id, plannedOperation, conversionContext)
+                check(conversionRetry.getJSONArray("audit").length() == convertedAuditCount)
+                check(converted.getJSONArray("operations").getJSONObject(converted.getJSONArray("operations").length() - 1).getString("planId") == plan.id)
+                check(converted.getJSONArray("plans").getJSONObject(converted.getJSONArray("plans").length() - 1).getString("convertedOperationId") == plannedOperation.id)
+                val duplicateConversionRejected = try {
+                    featureCommands.convertPlan(plan.id, plannedOperation.copy(id = "feature-second-operation-proof"),
+                        conversionContext.copy(requestId = "request-feature-second-conversion-proof", recordedAt = "2026-12-05T16:13:04.000Z")); false
+                } catch (_: Exception) { true }
+                check(duplicateConversionRejected)
+
+                val tool = ToolInput("feature-tool-proof", "Ferramenta sintética", plannedOperation.id, 501, 100, 0)
+                val afterTool = featureCommands.saveTool(tool,
+                    categoryContext.copy(requestId = "request-feature-tool-proof", recordedAt = "2026-12-05T16:13:05.000Z"))
+                check(BookToolQueries.rows(afterTool).single { it.id == tool.id }.costPerUseMinor == null)
+                val useContext = categoryContext.copy(requestId = "request-feature-tool-use-proof", recordedAt = "2026-12-05T16:13:06.000Z")
+                val afterUse = featureCommands.recordToolUse(tool.id, 2, useContext)
+                val featureUseAuditCount = afterUse.getJSONArray("audit").length()
+                val useRetry = featureCommands.recordToolUse(tool.id, 2, useContext)
+                check(useRetry.getJSONArray("audit").length() == featureUseAuditCount
+                    && BookToolQueries.rows(useRetry).single { it.id == tool.id }.costPerUseMinor == 2200L)
+
+                proofStage = "preferences-and-cushion-commands"
+                val afterCushion = featureCommands.setCushion(1200,
+                    categoryContext.copy(requestId = "request-feature-cushion-proof", recordedAt = "2026-12-05T16:13:07.000Z"))
+                val afterProfileName = featureCommands.setProfileName("Perfil sintético",
+                    categoryContext.copy(requestId = "request-feature-profile-name-proof", recordedAt = "2026-12-05T16:13:08.000Z"))
+                val configured = featureCommands.setPreferences("America/Sao_Paulo", "30-days",
+                    categoryContext.copy(requestId = "request-feature-preferences-proof", recordedAt = "2026-12-05T16:13:09.000Z"))
+                check(afterCushion.getLong("cushionMinor") == 1200L
+                    && (0 until afterProfileName.getJSONArray("preferences").length()).map { afterProfileName.getJSONArray("preferences").getJSONObject(it) }
+                        .any { it.optString("id") == "profile-name" && it.optString("value") == "Perfil sintético" }
+                    && (0 until configured.getJSONArray("preferences").length()).map { configured.getJSONArray("preferences").getJSONObject(it) }
+                        .any { it.optString("id") == "safe-horizon" && it.optString("value") == "30-days" })
+
+                proofStage = "csv-preview-import-export"
+                val csvSeed = Movement(
+                    id = "csv-seed-proof", title = "=SOMA(1;1)\nlinha com ; e \"aspas\"", direction = Direction.EXPENSE,
+                    moneyType = if (featureAccount.optString("moneyType") == "physical") MoneyType.PHYSICAL else MoneyType.DIGITAL,
+                    amountMinor = 250, nature = Nature.REALIZED, occurredOn = "2026-12-04", settledOn = "2026-12-05",
+                    paymentMethod = paymentMethod, flowKind = FlowKind.EXTERNAL, accountId = featureAccount.getString("id"),
+                    categoryId = featureCategory.id,
+                )
+                val exportedCsv = MovementCsv.export(listOf(csvSeed)).replace("\"csv-seed-proof\"", "\"csv-import-proof\"")
+                val csvBook = configured
+                val preview = MovementCsv.preview(exportedCsv, csvBook, "2026-12-05")
+                check(preview.records.single().title == csvSeed.title && preview.duplicateIds.isEmpty())
+                check(exportedCsv.contains("\"'=SOMA(1;1)\nlinha com ; e \"\"aspas\"\"\""))
+                val importContext = categoryContext.copy(requestId = "request-feature-csv-import-proof", recordedAt = "2026-12-05T16:13:10.000Z")
+                val afterImport = featureCommands.importMovements(preview.records, importContext)
+                val importedAuditCount = afterImport.getJSONArray("audit").length()
+                val duplicatePreview = MovementCsv.preview(exportedCsv, afterImport, "2026-12-05")
+                check(duplicatePreview.duplicateIds == listOf("csv-import-proof"))
+                val importRetry = featureCommands.importMovements(preview.records, importContext)
+                check(importRetry.getJSONArray("audit").length() == importedAuditCount)
+                val overwriteRejected = try {
+                    featureCommands.importMovements(
+                        listOf(preview.records.single().copy(title = "Título que não deve substituir")),
+                        importContext.copy(requestId = "request-feature-csv-overwrite-proof", recordedAt = "2026-12-05T16:13:11.000Z"),
+                    ); false
+                } catch (_: Exception) { true }
+                val afterOverwriteReject = operationDb.loadBook()!!
+                check(overwriteRejected
+                    && afterOverwriteReject.getJSONArray("movements").getJSONObject(afterOverwriteReject.getJSONArray("movements").length() - 1).getString("title") == csvSeed.title
+                    && afterOverwriteReject.getJSONArray("audit").length() == importedAuditCount)
+                val badCsvRejected = try { MovementCsv.preview("wrong;header\n1;2", afterImport, "2026-12-05"); false } catch (_: Exception) { true }
+                val repeatedIdRejected = try { MovementCsv.preview(exportedCsv + "\r\n" + exportedCsv.substringAfter("\n"), afterImport, "2026-12-05"); false } catch (_: Exception) { true }
+                val missingAccountRejected = try {
+                    MovementCsv.preview(exportedCsv.replace(featureAccount.getString("id"), "missing-account-proof"), afterImport, "2026-12-05"); false
+                } catch (_: Exception) { true }
+                val futureDateRejected = try {
+                    MovementCsv.preview(exportedCsv.replace("2026-12-04", "2026-12-06"), afterImport, "2026-12-05"); false
+                } catch (_: Exception) { true }
+                val oversizedFileRejected = try { MovementCsv.parse("x".repeat(2 * 1024 * 1024 + 1)); false } catch (_: Exception) { true }
+                val oversizedCellRejected = try { MovementCsv.parse("x".repeat(4001)); false } catch (_: Exception) { true }
+                val tooManyRowsRejected = try { MovementCsv.parse("row\n".repeat(10_002)); false } catch (_: Exception) { true }
+                check(badCsvRejected && repeatedIdRejected && missingAccountRejected && futureDateRejected
+                    && oversizedFileRejected && oversizedCellRejected && tooManyRowsRejected)
             }
 
             proofStage = "vault-profile-create"
@@ -704,16 +1218,188 @@ class CipherProofActivity : Activity() {
                 )
                 check(forecasts.map { it.expectedOn } == listOf("2026-02-28", "2026-03-31"))
                 proofStage = "monthly-series-cash-flow-query"
-                val derivedSeries = BookMovementQueries.cashFlows(afterSeries).map { it.movement }
+                val derivedSeries = BookMovementQueries.cashFlows(afterSeries, "2026-12-31").map { it.movement }
                     .filter { it.recurrenceKey?.startsWith("rule-series-proof:") == true }
                 check(derivedSeries.map { it.recurrenceKey } == listOf("rule-series-proof:0", "rule-series-proof:1", "rule-series-proof:2"))
                 check(derivedSeries.drop(1).map { it.expectedOn } == listOf("2026-02-28", "2026-03-31"))
                 check(derivedSeries.drop(1).map { it.plannedSettlementOn } == listOf("2026-03-02", "2026-04-02"))
+                proofStage = "simple-series-cancel-all-pending"
+                val simplePendingRuleId = "rule-simple-pending-proof"
+                val simplePendingContext = CommandContext("request-simple-pending-series-proof", "2026-12-05", "2026-12-05T16:00:04.000Z")
+                val simplePendingSeries = reopenedSession.saveMovementSeries(
+                    monthly.copy(id = "movement-simple-pending-proof"), "2026-03", simplePendingRuleId, simplePendingContext,
+                )
+                val simplePendingCancelContext = simplePendingContext.copy(
+                    requestId = "request-simple-pending-cancel-proof", recordedAt = "2026-12-05T16:00:04.500Z",
+                )
+                val afterSimplePendingCancel = reopenedSession.cancelRecurrence(
+                    simplePendingRuleId, RecurrenceScope.PENDING, 0, null, false, simplePendingCancelContext,
+                )
+                val simplePendingFlows = BookMovementQueries.cashFlows(afterSimplePendingCancel, "2026-12-31").map { it.movement }
+                    .filter { it.recurrenceKey?.startsWith("$simplePendingRuleId:") == true }
+                val simplePendingExceptions = afterSimplePendingCancel.getJSONArray("recurrenceExceptions").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }
+                        .filter { it.optString("ruleId") == simplePendingRuleId }
+                }
+                val simplePendingRule = afterSimplePendingCancel.getJSONArray("recurrenceRules").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("id") == simplePendingRuleId }
+                }
+                check(simplePendingFlows.map { it.recurrenceKey } == listOf("$simplePendingRuleId:0")
+                    && simplePendingExceptions.map { it.optLong("position") to it.optString("action") }
+                        .toSet() == setOf(1L to "skip", 2L to "skip")
+                    && simplePendingRule.isNull("canceledFrom"))
+                check(reopenedSession.cancelRecurrence(
+                    simplePendingRuleId, RecurrenceScope.PENDING, 0, null, false, simplePendingCancelContext,
+                ).getJSONArray("audit").length() == afterSimplePendingCancel.getJSONArray("audit").length())
+
+                proofStage = "recurrence-single-occurrence-skip"
+                val recurrenceActionContext = CommandContext("request-recurrence-skip-proof", "2026-12-05", "2026-12-05T16:00:05.000Z")
+                val skippedBook = reopenedSession.saveRecurrenceException(
+                    RecurrenceException("rule-series-proof:exception:1", "rule-series-proof", 1, ExceptionAction.SKIP), recurrenceActionContext,
+                )
+                val skippedSeries = BookMovementQueries.cashFlows(skippedBook, "2026-12-31").map { it.movement }
+                    .filter { it.recurrenceKey?.startsWith("rule-series-proof:") == true }
+                check(skippedSeries.map { it.recurrenceKey } == listOf("rule-series-proof:0", "rule-series-proof:2"))
+                val skipAuditCount = skippedBook.getJSONArray("audit").length()
+                check(reopenedSession.saveRecurrenceException(
+                    RecurrenceException("rule-series-proof:exception:1", "rule-series-proof", 1, ExceptionAction.SKIP), recurrenceActionContext,
+                ).getJSONArray("audit").length() == skipAuditCount)
+                val firstOccurrenceSkipRejected = try {
+                    reopenedSession.saveRecurrenceException(
+                        RecurrenceException("rule-series-proof:exception:0", "rule-series-proof", 0, ExceptionAction.SKIP),
+                        recurrenceActionContext.copy(requestId = "request-recurrence-first-skip-proof", recordedAt = "2026-12-05T16:00:06.000Z"),
+                    ); false
+                } catch (_: Exception) { true }
+                check(firstOccurrenceSkipRejected && reopenedSession.snapshot().getJSONArray("audit").length() == skipAuditCount)
+
+                proofStage = "recurrence-single-occurrence-override"
+                val overrideContext = recurrenceActionContext.copy(requestId = "request-recurrence-override-proof", recordedAt = "2026-12-05T16:00:07.000Z")
+                val override = RecurrenceException("rule-series-proof:exception:2", "rule-series-proof", 2, ExceptionAction.OVERRIDE,
+                    date = "2026-03-29", amountMinor = 3500, title = "Exceção sintética")
+                val overriddenBook = reopenedSession.saveRecurrenceException(override, overrideContext)
+                val overriddenOccurrence = BookMovementQueries.cashFlows(overriddenBook, "2026-12-31").map { it.movement }
+                    .single { it.recurrenceKey == "rule-series-proof:2" }
+                check(overriddenOccurrence.title == "Exceção sintética" && overriddenOccurrence.amountMinor == 3500L
+                    && overriddenOccurrence.expectedOn == "2026-03-29" && overriddenOccurrence.plannedSettlementOn == "2026-04-02")
+                val overrideAuditCount = overriddenBook.getJSONArray("audit").length()
+                check(reopenedSession.saveRecurrenceException(override, overrideContext).getJSONArray("audit").length() == overrideAuditCount)
+
+                proofStage = "recurrence-cancel-from-occurrence"
+                val cancelledFuture = reopenedSession.cancelSimpleRecurrence("rule-series-proof", RecurrenceScope.FUTURE, 2,
+                    recurrenceActionContext.copy(requestId = "request-recurrence-cancel-future-proof", recordedAt = "2026-12-05T16:00:08.000Z"))
+                val cancelledRule = cancelledFuture.getJSONArray("recurrenceRules").getJSONObject(0)
+                val remainingSeries = BookMovementQueries.cashFlows(cancelledFuture, "2026-12-31").map { it.movement }
+                    .filter { it.recurrenceKey?.startsWith("rule-series-proof:") == true }
+                check(cancelledRule.optString("canceledFrom") == "2026-03-31"
+                    && remainingSeries.map { it.recurrenceKey } == listOf("rule-series-proof:0"))
+
+                proofStage = "recurrence-after-completion-and-condition"
+                val recurrenceOpeningOn = "${reopenedSession.snapshot().getString("openingMonth")}-01"
+                val recurrenceAccount = AccountInput(
+                    id = "recurrence-proof-account", name = "Conta da recorrência sintética",
+                    kind = "cash", moneyType = "digital", openingOn = recurrenceOpeningOn, openingMinor = 0, eligible = true,
+                )
+                reopenedSession.saveAccount(recurrenceAccount,
+                    recurrenceActionContext.copy(requestId = "request-recurrence-account-proof", recordedAt = "2026-12-05T16:00:09.000Z"))
+                val completionRule = RecurrenceRule(
+                    id = "after-completion-proof", title = "Revisão após uso", version = 1,
+                    kind = RecurrenceKind.AFTER_COMPLETION, anchorOn = "2026-10-15", interval = 6,
+                    endOn = null, count = 3, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    canceledFrom = null, contractual = false, amountMinor = 2300,
+                    direction = Direction.INCOME, accountId = recurrenceAccount.id, categoryId = null, projectId = null,
+                    lastCompletedOn = null, completedCount = 0, conditionNote = null,
+                )
+                val completionContext = recurrenceActionContext.copy(
+                    requestId = "request-after-completion-rule", recordedAt = "2026-12-05T16:00:10.000Z",
+                )
+                val afterCompletionRule = reopenedSession.saveRecurrenceRule(completionRule, completionContext)
+                val ruleAuditCount = afterCompletionRule.getJSONArray("audit").length()
+                check(reopenedSession.saveRecurrenceRule(completionRule, completionContext).getJSONArray("audit").length() == ruleAuditCount)
+                val initialCompletionForecasts = BookMovementQueries.cashFlows(afterCompletionRule, "2026-12-31")
+                    .map { it.movement }.filter { it.recurrenceKey?.startsWith("after-completion-proof:") == true }
+                check(initialCompletionForecasts.map { it.recurrenceKey to it.expectedOn } == listOf("after-completion-proof:0" to "2026-10-15"))
+                val completeContext = recurrenceActionContext.copy(
+                    requestId = "request-after-completion-done", recordedAt = "2026-12-05T16:00:11.000Z",
+                )
+                val completedCycle = reopenedSession.completeRecurrence(completionRule.id, "2026-12-05", completeContext)
+                val completedRuleRow = completedCycle.getJSONArray("recurrenceRules").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.getString("id") == completionRule.id }
+                }
+                check(completedRuleRow.getString("lastCompletedOn") == "2026-12-05" && completedRuleRow.getLong("completedCount") == 1L)
+                check(reopenedSession.completeRecurrence(completionRule.id, "2026-12-05", completeContext).getJSONArray("audit").length()
+                    == completedCycle.getJSONArray("audit").length())
+                val nextCompletion = BookMovementQueries.cashFlows(completedCycle, "2027-06-30").map { it.movement }
+                    .single { it.recurrenceKey == "after-completion-proof:1" }
+                check(nextCompletion.expectedOn == "2027-06-05" && nextCompletion.nature == Nature.FORECAST)
+                val isolatedIncomeBook = JSONObject(completedCycle.toString())
+                    .put("movements", JSONArray()).put("operations", JSONArray()).put("obligations", JSONArray())
+                    .put("settlements", JSONArray()).put("refunds", JSONArray()).put("transfers", JSONArray()).put("trades", JSONArray())
+                    .put("recurrenceRules", JSONArray().put(completedRuleRow)).put("recurrenceExceptions", JSONArray())
+                check(BookMovementQueries.nextIncomeDate(isolatedIncomeBook, "2026-12-06") == "2027-06-05")
+                val materializeContext = recurrenceActionContext.copy(
+                    requestId = "request-after-completion-materialize", recordedAt = "2026-12-05T16:00:12.000Z",
+                )
+                val materializedCycle = reopenedSession.materializeRecurrenceOccurrence(
+                    completionRule.id, 1, "2027-06-30", materializeContext,
+                )
+                val materializedOperation = materializedCycle.getJSONArray("operations").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("recurrenceKey") == "after-completion-proof:1" }
+                }
+                check(materializedOperation.getString("nature") == "forecast" && materializedOperation.getLong("amountMinor") == 2300L)
+                val linkedForecast = BookMovementQueries.cashFlows(materializedCycle, "2027-06-30")
+                    .single { it.movement.recurrenceKey == "after-completion-proof:1" }
+                check(linkedForecast.movement.expectedOn == "2027-06-05" && linkedForecast.movement.amountMinor == 2300L)
+                val materializedAuditCount = materializedCycle.getJSONArray("audit").length()
+                check(reopenedSession.materializeRecurrenceOccurrence(completionRule.id, 1, "2027-06-30", materializeContext)
+                    .getJSONArray("audit").length() == materializedAuditCount)
+
+                val intervalRule = completionRule.copy(
+                    id = "interval-days-proof", title = "Filtro fictício", kind = RecurrenceKind.INTERVAL,
+                    anchorOn = "2026-12-05", interval = 15, count = 3, direction = Direction.EXPENSE,
+                    lastCompletedOn = null, completedCount = 0, conditionNote = null,
+                )
+                val intervalContext = recurrenceActionContext.copy(
+                    requestId = "request-interval-days-rule", recordedAt = "2026-12-05T16:00:13.000Z",
+                )
+                val withInterval = reopenedSession.saveRecurrenceRule(intervalRule, intervalContext)
+                val intervalForecasts = BookMovementQueries.cashFlows(withInterval, "2027-01-31")
+                    .map { it.movement }.filter { it.recurrenceKey?.startsWith("interval-days-proof:") == true }
+                    .sortedBy { it.expectedOn }
+                check(intervalForecasts.map { it.recurrenceKey to it.expectedOn } == listOf(
+                    "interval-days-proof:0" to "2026-12-05",
+                    "interval-days-proof:1" to "2026-12-20",
+                    "interval-days-proof:2" to "2027-01-04",
+                ))
+                check(Recurrences.nextOccurrence(intervalRule, emptyList(), "2026-12-18")?.let { it.key to it.date }
+                    == ("interval-days-proof:1" to "2026-12-20"))
+
+                val conditionRule = completionRule.copy(
+                    id = "condition-proof", title = "Estoque baixo", kind = RecurrenceKind.CONDITION,
+                    anchorOn = "2026-12-05", interval = 1, count = null, direction = Direction.EXPENSE,
+                    conditionNote = "Sugerir compra quando o estoque ficar abaixo de 2 unidades",
+                )
+                val conditionContext = recurrenceActionContext.copy(
+                    requestId = "request-condition-rule", recordedAt = "2026-12-05T16:00:14.000Z",
+                )
+                val withCondition = reopenedSession.saveRecurrenceRule(conditionRule, conditionContext)
+                check(BookMovementQueries.cashFlows(withCondition, "2027-12-31").none {
+                    it.movement.recurrenceKey?.startsWith("condition-proof:") == true
+                })
+                check(Recurrences.nextOccurrence(
+                    conditionRule, emptyList(), "2026-12-05",
+                ) == null)
+                val beforeInvalidCondition = withCondition.getJSONArray("audit").length()
+                val missingConditionRejected = try {
+                    reopenedSession.saveRecurrenceRule(conditionRule.copy(id = "condition-empty-proof", conditionNote = null),
+                        conditionContext.copy(requestId = "request-condition-empty", recordedAt = "2026-12-05T16:00:15.000Z")); false
+                } catch (_: Exception) { true }
+                check(missingConditionRejected && reopenedSession.snapshot().getJSONArray("audit").length() == beforeInvalidCondition)
+
                 val invalidSeriesRejected = try {
                     reopenedSession.saveMovementSeries(monthly.copy(id = "movement-too-long-proof"), "2029-02", "rule-too-long-proof",
-                        CommandContext("request-too-long-proof", "2026-12-05", "2026-12-05T16:00:04.000Z")); false
+                        CommandContext("request-too-long-proof", "2026-12-05", "2026-12-05T16:00:09.000Z")); false
                 } catch (_: Exception) { true }
-                check(invalidSeriesRejected && reopenedSession.snapshot().getJSONArray("audit").length() == 2)
+                check(invalidSeriesRejected && reopenedSession.snapshot().getJSONArray("audit").length() == beforeInvalidCondition)
             } finally { reopenedSession.close() }
             proofStage = "vault-wrong-password"
             val rejectedVaultPassword = try { vault.unlock(freshPassword(), "2026-12").close(); false } catch (_: Exception) { true }

@@ -6,11 +6,19 @@ import br.com.myfinance.kotlin.commands.BookCommandService
 import br.com.myfinance.kotlin.commands.CommandContext
 import br.com.myfinance.kotlin.commands.OperationInput
 import br.com.myfinance.kotlin.commands.ProjectInput
+import br.com.myfinance.kotlin.commands.ProjectEditInput
+import br.com.myfinance.kotlin.commands.BudgetInput
+import br.com.myfinance.kotlin.commands.InvestmentAssetInput
+import br.com.myfinance.kotlin.commands.InvestmentTradeInput
 import br.com.myfinance.kotlin.commands.StockItemInput
 import br.com.myfinance.kotlin.commands.StockLotInput
 import br.com.myfinance.kotlin.commands.StockUseInput
 import br.com.myfinance.kotlin.commands.ProductionCostInput
 import br.com.myfinance.kotlin.commands.AccountInput
+import br.com.myfinance.kotlin.commands.CategoryInput
+import br.com.myfinance.kotlin.commands.CardInput
+import br.com.myfinance.kotlin.commands.AcquisitionPlanInput
+import br.com.myfinance.kotlin.commands.ToolInput
 import br.com.myfinance.kotlin.commands.ReserveInput
 import br.com.myfinance.kotlin.commands.RefundInput
 import br.com.myfinance.kotlin.commands.SettlementInput
@@ -22,6 +30,10 @@ import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import org.json.JSONObject
 import br.com.myfinance.domain.Movement
+import br.com.myfinance.domain.Direction
+import br.com.myfinance.domain.RecurrenceException
+import br.com.myfinance.domain.RecurrenceRule
+import br.com.myfinance.kotlin.commands.RecurrenceScope
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -357,9 +369,79 @@ class VaultService(context: Context) {
             return BookCommandService(database).saveAccount(account, context)
         }
 
+        fun saveCategory(category: CategoryInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveCategory(category, context)
+        }
+
+        fun saveCard(card: CardInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveCard(card, context)
+        }
+
+        fun saveAcquisitionPlan(plan: AcquisitionPlanInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveAcquisitionPlan(plan, context)
+        }
+
+        fun convertPlan(planId: String, operation: OperationInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).convertPlan(planId, operation, context)
+        }
+
+        fun saveTool(tool: ToolInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveTool(tool, context)
+        }
+
+        fun recordToolUse(toolId: String, count: Long, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).recordToolUse(toolId, count, context)
+        }
+
+        fun setCushion(amountMinor: Long, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).setCushion(amountMinor, context)
+        }
+
+        fun setProfileName(name: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).setProfileName(name, context)
+        }
+
+        fun setPreferences(timeZone: String, horizon: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).setPreferences(timeZone, horizon, context)
+        }
+
+        fun importMovements(movements: List<Movement>, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).importMovements(movements, context)
+        }
+
         fun saveProject(project: ProjectInput, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).saveProject(project, context)
+        }
+
+        fun editProject(project: ProjectEditInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).editProject(project, context)
+        }
+
+        fun saveBudget(budget: BudgetInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveBudget(budget, context)
+        }
+
+        fun saveInvestmentAsset(asset: InvestmentAssetInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveInvestmentAsset(asset, context)
+        }
+
+        fun recordInvestmentTrade(trade: InvestmentTradeInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).recordInvestmentTrade(trade, context)
         }
 
         fun closeProject(projectId: String, closedOn: String, context: CommandContext): JSONObject {
@@ -392,9 +474,51 @@ class VaultService(context: Context) {
             return BookCommandService(database).saveMovementSeries(movement, endMonth, ruleId, context)
         }
 
+        fun saveRecurrenceException(exception: RecurrenceException, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveRecurrenceException(exception, context)
+        }
+
+        fun saveRecurrenceRule(rule: RecurrenceRule, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveRecurrenceRule(rule, context)
+        }
+
+        fun completeRecurrence(ruleId: String, completedOn: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).completeRecurrence(ruleId, completedOn, context)
+        }
+
+        fun materializeRecurrenceOccurrence(ruleId: String, position: Long, through: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).materializeRecurrenceOccurrence(ruleId, position, through, context)
+        }
+
+        fun cancelSimpleRecurrence(ruleId: String, scope: RecurrenceScope, position: Long, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).cancelSimpleRecurrence(ruleId, scope, position, context)
+        }
+
+        fun cancelRecurrence(
+            ruleId: String,
+            scope: RecurrenceScope,
+            position: Long,
+            occurrenceOn: String?,
+            legalReleaseConfirmed: Boolean,
+            context: CommandContext,
+        ): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).cancelRecurrence(ruleId, scope, position, occurrenceOn, legalReleaseConfirmed, context)
+        }
+
         fun createOperation(operation: OperationInput, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).createOperation(operation, context)
+        }
+
+        fun reviseOperation(operation: OperationInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).reviseOperation(operation, context)
         }
 
         fun settlePayment(settlement: SettlementInput, context: CommandContext): JSONObject {
@@ -430,6 +554,21 @@ class VaultService(context: Context) {
         fun cancelRefund(refundId: String, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).cancelRefund(refundId, context)
+        }
+
+        fun rescheduleObligation(obligationId: String, plannedOn: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).rescheduleObligation(obligationId, plannedOn, context)
+        }
+
+        fun waiveObligations(obligationIds: List<String>, legalReleaseConfirmed: Boolean, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).waiveObligations(obligationIds, legalReleaseConfirmed, context)
+        }
+
+        fun cancelOperation(operationId: String, legalReleaseConfirmed: Boolean, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).cancelOperation(operationId, legalReleaseConfirmed, context)
         }
 
         fun profilePayloadCopy(): ByteArray {

@@ -1,6 +1,6 @@
 # myFinance — Gestão financeira pessoal local (v2.0)
 
-> **Documentação:** revisada em 14/11/2026. **Estado:** implementação local para validação, com demonstração em memória e modo nativo SQLCipher, autenticação e backup cifrado. Usar dados fictícios até concluir revisão humana de segurança, migrações e pagamentos e as verificações pendentes em telefone físico.
+> **Documentação principal:** revisada em 14/11/2026; plano Kotlin e aceite Android atualizados em 06/12/2026. **Estado:** implementação local para validação, com demonstração em memória e modo nativo SQLCipher, autenticação e backup cifrado. Usar dados fictícios até concluir revisão humana de segurança, migrações e pagamentos e as verificações pendentes em telefone físico.
 
 **Objetivo:** saber quanto pode realmente gastar, isolando reservas e investimentos, mantendo previsão de custos/receitas, saldos diários e mensais, patrimônio e custos/rendimentos por projeto. Aplicativo mobile **offline-first**, **sem backend/API**, monólito modular em camadas sem rigidez excessiva, SQLite com SQLCipher e backup criptografado portátil.
 
@@ -27,7 +27,7 @@
 | 05 | [Telas e UX](docs/05-interfaces-e-ux.md) | interface simplificada |
 | 06 | [Segurança](docs/06-seguranca.md) | criptografia, autenticação, ameaças |
 | 07 | [Backup](docs/07-backup-e-intercambio.md) | importação/restauração |
-| 08 | [Testes](docs/08-testes-e-aceite.md) | CT-001–CT-072 |
+| 08 | [Testes](docs/08-testes-e-aceite.md) | CT-001–CT-088 |
 | 09 | [Roadmap](docs/09-roadmap.md) | implementação incremental |
 | 10 | [ADRs](docs/10-adrs.md) | decisões e pontos abertos |
 | 11 | [Referências](docs/11-referencias.md) | fontes oficiais |

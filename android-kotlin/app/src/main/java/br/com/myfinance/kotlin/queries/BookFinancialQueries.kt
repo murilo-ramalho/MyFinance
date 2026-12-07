@@ -12,6 +12,16 @@ import br.com.myfinance.domain.OpeningCash
 import org.json.JSONObject
 import java.math.BigDecimal
 import java.math.BigInteger
+import java.time.YearMonth
+
+data class FinancialPositionSummary(
+    val cashMinor: Long,
+    val investmentMinor: Long,
+    val debtMinor: Long,
+    val receivableMinor: Long,
+    val cardCreditsMinor: Long,
+    val netMinor: Long,
+)
 
 /** Read-only cash summaries over the same derived stream used by the movement list. */
 object BookFinancialQueries {
@@ -20,7 +30,7 @@ object BookFinancialQueries {
         Dates.monthAtOffset(openingMonth, 0)
         Dates.monthAtOffset(month, 0)
         if (month < openingMonth) return null
-        val cashFlows = BookMovementQueries.cashFlows(book).map { it.movement }
+        val cashFlows = BookMovementQueries.cashFlows(book, YearMonth.parse(month).atEndOfMonth().toString()).map { it.movement }
         val realized = cashFlows.filter { it.nature == br.com.myfinance.domain.Nature.REALIZED }
         val monthOpening = Movements.openingCashForMonth(
             realized,
@@ -34,7 +44,9 @@ object BookFinancialQueries {
     fun projectCashMonths(book: JSONObject, asOf: String, through: String): List<MonthSummary> {
         val openingMonth = book.getString("openingMonth")
         Dates.monthAtOffset(openingMonth, 0)
-        val cashFlows = BookMovementQueries.cashFlows(book).map { it.movement }
+        Dates.monthAtOffset(through, 0)
+        val throughDate = YearMonth.parse(through).atEndOfMonth().toString()
+        val cashFlows = BookMovementQueries.cashFlows(book, throughDate).map { it.movement }
         return Movements.projectCashMonths(
             cashFlows,
             BookMovementQueries.baselineMovements(book),
@@ -55,7 +67,7 @@ object BookFinancialQueries {
         Movements.validateDate(openingOn)
         require(asOf >= openingOn) { "Não há abertura conhecida para essa data." }
         val values = mutableListOf(accountLong(account, "openingMinor"))
-        for (record in BookMovementQueries.cashFlows(book).map { it.movement }) {
+        for (record in BookMovementQueries.cashFlows(book, asOf).map { it.movement }) {
             if (record.accountId == accountId && record.nature == Nature.REALIZED
                 && record.settledOn != null && record.settledOn <= asOf) {
                 values += signed(record.direction, record.amountMinor)
@@ -78,13 +90,83 @@ object BookFinancialQueries {
         Movements.validateDate(asOf)
         val accounts = rows(book, "accounts").filter { it.optString("kind") == "cash" }
         val assigned = safeSum(accounts.map { cashAccountBalance(book, it.getString("id"), asOf) })
-        val unassigned = BookMovementQueries.cashFlows(book).map { it.movement }.filter { record ->
+        val unassigned = BookMovementQueries.cashFlows(book, asOf).map { it.movement }.filter { record ->
             record.accountId == null && record.flowKind != FlowKind.INVESTMENT
                 && record.flowKind != FlowKind.TRANSFER
                 && record.nature == Nature.REALIZED
                 && record.settledOn != null && record.settledOn <= asOf
         }.map { signed(it.direction, it.amountMinor) }
         return safeSum(listOf(assigned) + unassigned)
+    }
+
+    /** Current balance of a brokerage or other investment account, including its internal transfers and trades. */
+    fun investmentAccountBalance(book: JSONObject, accountId: String, asOf: String): Long {
+        Movements.validateDate(asOf)
+        val account = rows(book, "accounts").firstOrNull { it.optString("id") == accountId }
+            ?: throw IllegalArgumentException("Conta inexistente.")
+        require(account.optString("kind") == "investment") { "A conta selecionada não é de investimento." }
+        val openingOn = account.getString("openingOn")
+        Movements.validateDate(openingOn)
+        require(asOf >= openingOn) { "Não há abertura conhecida para essa data." }
+        val values = mutableListOf(accountLong(account, "openingMinor"))
+        for (transfer in rows(book, "transfers")) {
+            if (transfer.getString("occurredOn") > asOf) continue
+            if (transfer.optString("fromAccountId") == accountId) values += -number(transfer, "amountMinor")
+            if (transfer.optString("toAccountId") == accountId) values += number(transfer, "amountMinor")
+        }
+        for (trade in rows(book, "trades")) {
+            if (trade.optString("accountId") != accountId || trade.getString("occurredOn") > asOf) continue
+            val amount = number(trade, "amountMinor")
+            values += if (trade.optString("kind") == "buy") -amount else amount
+        }
+        return safeSum(values)
+    }
+
+    /** Financial net worth keeps brokerage balances, marked assets, receivables and card credits distinct. */
+    fun financialPosition(book: JSONObject, asOf: String): FinancialPositionSummary {
+        Movements.validateDate(asOf)
+        val cash = cashPosition(book, asOf)
+        val investmentAccounts = rows(book, "accounts").filter { it.optString("kind") == "investment" }
+            .map { investmentAccountBalance(book, it.getString("id"), asOf) }
+        val assets = BookInvestmentQueries.positions(book).map { it.marketMinor }
+        val investments = safeSum(investmentAccounts + assets)
+
+        val commitments = rows(book, "operations").filter { it.optString("nature") == "commitment" }
+            .associateBy { it.getString("id") }
+        val settlementsByObligation = rows(book, "settlements").groupBy { it.getString("obligationId") }
+        fun remaining(obligation: JSONObject): Long {
+            if (obligation.optString("status") != "open") return 0L
+            val paid = safeSum(settlementsByObligation[obligation.getString("id")].orEmpty().map { number(it, "amountMinor") })
+            return Exact.safe(BigInteger.valueOf(number(obligation, "amountMinor")) - BigInteger.valueOf(paid))
+        }
+        val obligations = rows(book, "obligations")
+        val debtValues = obligations.mapNotNull { obligation ->
+            val operation = commitments[obligation.optString("operationId")]
+            if (operation?.optString("direction") == "expense") remaining(obligation) else null
+        } + rows(book, "movements").filter {
+            it.optString("nature") == "commitment" && it.optString("direction") == "expense"
+        }.map { number(it, "amountMinor") }
+        val debt = safeSum(debtValues)
+        val receivables = safeSum(obligations.mapNotNull { obligation ->
+            val operation = commitments[obligation.optString("operationId")]
+            if (operation?.optString("direction") == "income" && !operation.isNull("occurredOn")) remaining(obligation) else null
+        })
+        val cardCredits = safeSum(rows(book, "cards").map { card ->
+            val cardId = card.getString("id")
+            val received = rows(book, "refunds").filter {
+                it.optString("destination") == "card" && nullableText(it, "cardId") == cardId
+                    && it.optString("status") == "received"
+            }
+            val refundIds = received.map { it.getString("id") }.toSet()
+            val credits = received.map { number(it, "amountMinor") }
+            val used = rows(book, "settlements").filter { row ->
+                nullableText(row, "creditRefundId")?.let(refundIds::contains) == true
+            }
+                .map { -number(it, "amountMinor") }
+            safeSum(credits + used)
+        })
+        val net = safeSum(listOf(cash, investments, receivables, cardCredits, -debt))
+        return FinancialPositionSummary(cash, investments, debt, receivables, cardCredits, net)
     }
 
     private fun openingCash(book: JSONObject): OpeningCash {
@@ -118,6 +200,13 @@ object BookFinancialQueries {
         return try { BigDecimal(value.toString()).longValueExact().also { Exact.requireSafe(it) } }
         catch (_: Exception) { throw IllegalArgumentException("Saldo inicial inválido.") }
     }
+
+    private fun number(row: JSONObject, field: String): Long = try {
+        BigDecimal((row.get(field) as Number).toString()).longValueExact().also(Exact::requireSafe)
+    } catch (_: Exception) { throw IllegalArgumentException("Valor financeiro inválido.") }
+
+    private fun nullableText(row: JSONObject, field: String): String? =
+        if (!row.has(field) || row.isNull(field)) null else row.getString(field)
 
     private fun signed(direction: Direction, amountMinor: Long): Long =
         if (direction == Direction.INCOME) amountMinor else -amountMinor

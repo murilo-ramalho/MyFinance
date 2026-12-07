@@ -32,7 +32,63 @@ data class BookMovementRecord(
 object BookMovementQueries {
     fun baselineMovements(book: JSONObject): List<Movement> = rows(book, "baselineMovements").map(::parseMovement)
 
-    fun cashFlows(book: JSONObject): List<BookMovementRecord> {
+    /** Stored simple records only; excludes derived obligations, settlements, and virtual recurrence rows. */
+    fun storedMovements(book: JSONObject): List<Movement> = rows(book, "movements").map(::parseMovement)
+
+    /** Earliest expected cash inflow, including overdue forecasts and the next unmaterialized cycle. */
+    fun nextIncomeDate(book: JSONObject, asOf: String): String? {
+        Movements.validateDate(asOf)
+        val candidates = mutableListOf<String>()
+        val overdue = cashFlows(book, asOf).map { it.movement }.filter {
+            it.direction == Direction.INCOME && it.nature != Nature.REALIZED && it.plannedSettlementOn != null
+                && it.plannedSettlementOn <= asOf
+        }
+        if (overdue.isNotEmpty()) candidates += asOf
+
+        for (movement in rows(book, "movements").map(::parseMovement)) {
+            val date = movement.plannedSettlementOn
+            if (movement.direction == Direction.INCOME && movement.nature != Nature.REALIZED && date != null && date >= asOf) candidates += date
+        }
+
+        val obligations = rows(book, "obligations")
+        val settlements = rows(book, "settlements")
+        for (operation in rows(book, "operations")) {
+            if (text(operation, "direction") != "income" || text(operation, "nature") == "realized") continue
+            val operationId = text(operation, "id")
+            for (obligation in obligations.filter { text(it, "operationId") == operationId && text(it, "status") == "open" }) {
+                val obligationId = text(obligation, "id")
+                val paid = safeSum(settlements.filter { text(it, "obligationId") == obligationId }.map { number(it, "amountMinor") })
+                if (number(obligation, "amountMinor") <= paid) continue
+                val planned = nullableText(obligation, "plannedOn") ?: text(obligation, "dueOn")
+                candidates += maxOf(asOf, planned)
+            }
+        }
+
+        val operations = rows(book, "operations").associateBy { text(it, "id") }
+        for (refund in rows(book, "refunds").filter { text(it, "destination") == "account" && text(it, "status") == "pending" }) {
+            val original = operations[text(refund, "operationId")] ?: continue
+            if (text(original, "direction") == "expense") candidates += maxOf(asOf, text(refund, "plannedOn"))
+        }
+
+        val materialized = (rows(book, "movements") + rows(book, "operations")).mapNotNull { nullableText(it, "recurrenceKey") }.toSet()
+        val exceptions = rows(book, "recurrenceExceptions").map(::parseRecurrenceException)
+        for (row in rows(book, "recurrenceRules")) {
+            val rule = parseRecurrenceRule(row)
+            if (rule.direction != Direction.INCOME) continue
+            val occurrence = Recurrences.nextOccurrence(rule, exceptions, asOf, materialized) ?: continue
+            val template = rule.simpleTemplate
+            val date = if (template == null) occurrence.date else {
+                val cashAnchor = template.settledOn ?: template.plannedSettlementOn ?: continue
+                if (cashAnchor == rule.anchorOn) occurrence.date
+                else Recurrences.addMonths(cashAnchor, occurrence.position, ShortMonthPolicy.LAST_DAY) ?: continue
+            }
+            if (date >= asOf) candidates += date
+        }
+        return candidates.minOrNull()
+    }
+
+    fun cashFlows(book: JSONObject, through: String): List<BookMovementRecord> {
+        Movements.validateDate(through)
         val records = mutableListOf<BookMovementRecord>()
         val accounts = rows(book, "accounts").associateBy { text(it, "id") }
         val operations = rows(book, "operations").associateBy { text(it, "id") }
@@ -90,6 +146,7 @@ object BookMovementQueries {
                     occurredTime = occurredTime,
                     settledTime = nullableText(payment, "settledTime"),
                     paymentMethod = paymentMethod,
+                    recurrenceKey = nullableText(operation, "recurrenceKey"),
                 )
             }
 
@@ -127,6 +184,7 @@ object BookMovementQueries {
                     occurredTime = occurredTime,
                     cardId = cardId,
                     paymentMethod = paymentMethod,
+                    recurrenceKey = nullableText(operation, "recurrenceKey"),
                 )
             }
         }
@@ -205,13 +263,32 @@ object BookMovementQueries {
         val materializedKeys = (movementRows + rows(book, "operations")).mapNotNull { nullableText(it, "recurrenceKey") }.toSet()
         val exceptions = rows(book, "recurrenceExceptions").map(::parseRecurrenceException)
         for (row in rows(book, "recurrenceRules")) {
-            if (!row.has("simpleTemplate") || row.isNull("simpleTemplate")) continue
-            val rule = parseSimpleRecurrenceRule(row)
-            val template = requireNotNull(rule.simpleTemplate)
+            val rule = parseRecurrenceRule(row)
             val ruleExceptions = exceptions.filter { it.ruleId == rule.id }
-            val horizon = recurrenceHorizon(rule, template, ruleExceptions)
-            for (movement in Recurrences.simpleForecasts(rule, ruleExceptions, materializedKeys, horizon)) {
-                records += BookMovementRecord(movement, displayDate(movement), editable = false)
+            val template = rule.simpleTemplate
+            if (template != null) {
+                for (movement in Recurrences.simpleForecasts(rule, ruleExceptions, materializedKeys, through)) {
+                    records += BookMovementRecord(movement, displayDate(movement), editable = false)
+                }
+                continue
+            }
+            val account = accounts[requireNotNull(rule.accountId)] ?: throw IllegalArgumentException("Conta da série inexistente.")
+            for (occurrence in Recurrences.expand(rule, ruleExceptions, "${book.getString("openingMonth")}-01", through)) {
+                if (occurrence.key in materializedKeys) continue
+                val rowRecord = fromCashAccount(
+                    account = account,
+                    id = "recurrence:${occurrence.key}",
+                    title = "${occurrence.title} · recorrência",
+                    direction = rule.direction,
+                    amountMinor = occurrence.amountMinor,
+                    nature = if (rule.contractual) Nature.COMMITMENT else Nature.FORECAST,
+                    occurredOn = null,
+                    expectedOn = occurrence.date,
+                    cashDate = occurrence.date,
+                    categoryId = rule.categoryId,
+                    projectId = rule.projectId,
+                )
+                records += rowRecord.copy(movement = rowRecord.movement.copy(recurrenceKey = occurrence.key))
             }
         }
 
@@ -247,6 +324,7 @@ object BookMovementQueries {
         cardId: String? = null,
         paymentMethod: PaymentMethod? = null,
         flowKind: FlowKind? = null,
+        recurrenceKey: String? = null,
     ): BookMovementRecord {
         val realized = nature == Nature.REALIZED
         val movement = Movement(
@@ -269,6 +347,7 @@ object BookMovementQueries {
             displayOn = cashDate,
             accountId = text(account, "id"),
             categoryId = categoryId,
+            recurrenceKey = recurrenceKey,
         )
         Movements.validate(movement)
         return BookMovementRecord(movement, cashDate, operationId, obligationId)
@@ -292,7 +371,7 @@ object BookMovementQueries {
         return movement
     }
 
-    private fun parseSimpleRecurrenceRule(row: JSONObject): RecurrenceRule {
+    private fun parseRecurrenceRule(row: JSONObject): RecurrenceRule {
         val revisions = if (!row.has("revisions") || row.isNull("revisions")) emptyList() else {
             val values = row.getJSONArray("revisions")
             (0 until values.length()).map { index ->
@@ -300,7 +379,7 @@ object BookMovementQueries {
                 RecurrenceRevision(number(revision, "fromPosition"), number(revision, "amountMinor"), text(revision, "title"))
             }
         }
-        val templateRow = row.getJSONObject("simpleTemplate")
+        val templateRow = if (!row.has("simpleTemplate") || row.isNull("simpleTemplate")) null else row.getJSONObject("simpleTemplate")
         val rule = RecurrenceRule(
             id = text(row, "id"), title = text(row, "title"), version = number(row, "version"),
             kind = enumValue<RecurrenceKind>(text(row, "kind")), anchorOn = text(row, "anchorOn"),
@@ -311,7 +390,7 @@ object BookMovementQueries {
             accountId = nullableText(row, "accountId"), categoryId = nullableText(row, "categoryId"),
             projectId = nullableText(row, "projectId"), lastCompletedOn = nullableText(row, "lastCompletedOn"),
             completedCount = number(row, "completedCount"), conditionNote = nullableText(row, "conditionNote"),
-            simpleTemplate = parseMovement(templateRow), revisions = revisions,
+            simpleTemplate = templateRow?.let(::parseMovement), revisions = revisions,
         )
         Recurrences.validate(rule)
         return rule
@@ -322,14 +401,6 @@ object BookMovementQueries {
         action = enumValue<ExceptionAction>(text(row, "action")), date = nullableText(row, "date"),
         amountMinor = nullableNumber(row, "amountMinor"), title = nullableText(row, "title"),
     )
-
-    private fun recurrenceHorizon(rule: RecurrenceRule, template: Movement, exceptions: List<RecurrenceException>): String {
-        val count = requireNotNull(rule.count) { "Série simples exige um fim definido." }
-        val lastEvent = requireNotNull(Recurrences.addMonths(rule.anchorOn, count - 1, ShortMonthPolicy.LAST_DAY))
-        val cashAnchor = requireNotNull(template.settledOn ?: template.plannedSettlementOn)
-        val lastCash = requireNotNull(Recurrences.addMonths(cashAnchor, count - 1, ShortMonthPolicy.LAST_DAY))
-        return listOfNotNull(lastEvent, lastCash, exceptions.mapNotNull { it.date }.maxOrNull()).maxOrNull()!!
-    }
 
     private fun displayDate(movement: Movement): String = movement.displayOn ?: movement.settledOn
         ?: movement.plannedSettlementOn ?: movement.expectedOn ?: movement.occurredOn

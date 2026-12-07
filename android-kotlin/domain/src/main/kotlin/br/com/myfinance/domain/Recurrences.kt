@@ -1,7 +1,9 @@
 package br.com.myfinance.domain
 
 import java.time.DateTimeException
+import java.time.temporal.ChronoUnit
 import java.time.LocalDate
+import java.time.YearMonth
 
 enum class ShortMonthPolicy { LAST_DAY, SKIP, NEXT_MONTH }
 enum class RecurrenceKind { MONTHLY, INTERVAL, AFTER_COMPLETION, CONDITION }
@@ -114,5 +116,88 @@ object Recurrences {
             if (base > through && overrides.none { (index, value) -> index > position - 1 && value.date != null && value.date <= through }) break
         }
         return result.sortedWith(compareBy<RecurrenceOccurrence> { it.date }.thenBy { it.position })
+    }
+
+    /** Returns the next still-planned occurrence without expanding an unbounded series. */
+    fun nextOccurrence(
+        rule: RecurrenceRule,
+        exceptions: List<RecurrenceException>,
+        onOrAfter: String,
+        excludedKeys: Set<String> = emptySet(),
+    ): RecurrenceOccurrence? {
+        validate(rule); Movements.validateDate(onOrAfter)
+        if (rule.kind == RecurrenceKind.CONDITION) return null
+        if (rule.kind == RecurrenceKind.AFTER_COMPLETION && rule.count != null && rule.completedCount >= rule.count) return null
+
+        val overrides = mutableMapOf<Long, RecurrenceException>()
+        for (exception in exceptions.filter { it.ruleId == rule.id }) {
+            Exact.requireSafe(exception.position)
+            require(exception.position >= 0 && !overrides.containsKey(exception.position))
+            require(exception.action != ExceptionAction.SKIP || !rule.contractual)
+            exception.date?.let(Movements::validateDate)
+            exception.amountMinor?.let { Exact.requireSafe(it, true) }
+            overrides[exception.position] = exception
+        }
+
+        val completion = rule.kind == RecurrenceKind.AFTER_COMPLETION
+        val maximum = if (completion) 1L else minOf(rule.count ?: 120_000L, 120_000L)
+        val anchor = if (completion) rule.lastCompletedOn ?: rule.anchorOn else rule.anchorOn
+        val seed = when {
+            completion || onOrAfter <= anchor -> 0L
+            rule.kind == RecurrenceKind.INTERVAL -> {
+                val elapsed = ChronoUnit.DAYS.between(LocalDate.parse(anchor), LocalDate.parse(onOrAfter)).coerceAtLeast(0)
+                (elapsed / rule.interval).coerceAtMost(maximum)
+            }
+            else -> {
+                val fromMonth = YearMonth.parse(anchor.substring(0, 7))
+                val toMonth = YearMonth.parse(onOrAfter.substring(0, 7))
+                val elapsed = ChronoUnit.MONTHS.between(fromMonth, toMonth).coerceAtLeast(0)
+                (elapsed / rule.interval).coerceAtMost(maximum)
+            }
+        }
+
+        fun scheduledDate(position: Long): String? {
+            if (position < 0 || position >= maximum) return null
+            val offsetPosition = position + if (completion && rule.lastCompletedOn != null) 1 else 0
+            val offset = Exact.safe(java.math.BigInteger.valueOf(offsetPosition) * java.math.BigInteger.valueOf(rule.interval))
+            return if (rule.kind == RecurrenceKind.INTERVAL) addDays(anchor, offset)
+                else addMonths(anchor, offset, rule.shortMonthPolicy)
+        }
+
+        fun occurrenceAt(position: Long): RecurrenceOccurrence? {
+            if (position < 0 || position >= maximum) return null
+            val base = scheduledDate(position) ?: return null
+            if ((rule.endOn != null && base > rule.endOn) || (rule.canceledFrom != null && base >= rule.canceledFrom)) return null
+            val identity = if (completion) rule.completedCount + position else position
+            val exception = overrides[identity]
+            if (exception?.action == ExceptionAction.SKIP) return null
+            val date = exception?.date ?: base
+            return RecurrenceOccurrence("${rule.id}:$identity", rule.id, identity, date,
+                exception?.amountMinor ?: rule.revisions.filter { it.fromPosition <= identity }.maxByOrNull { it.fromPosition }?.amountMinor ?: rule.amountMinor,
+                exception?.title ?: rule.revisions.filter { it.fromPosition <= identity }.maxByOrNull { it.fromPosition }?.title ?: rule.title)
+        }
+
+        val candidates = mutableListOf<RecurrenceOccurrence>()
+        var position = seed
+        while (position < maximum) {
+            val base = scheduledDate(position)
+            if (base != null && ((rule.endOn != null && base > rule.endOn) || (rule.canceledFrom != null && base >= rule.canceledFrom))) break
+            val occurrence = occurrenceAt(position)
+            if (occurrence != null && occurrence.date >= onOrAfter && occurrence.key !in excludedKeys) {
+                candidates += occurrence
+                break
+            }
+            if (completion) break
+            position++
+        }
+
+        // An exception may move a far-future cycle into the requested window.
+        for ((identity, exception) in overrides) {
+            if (exception.action == ExceptionAction.SKIP || exception.date == null || exception.date < onOrAfter) continue
+            val occurrencePosition = if (completion) identity - rule.completedCount else identity
+            val occurrence = occurrenceAt(occurrencePosition) ?: continue
+            if (occurrence.key !in excludedKeys) candidates += occurrence
+        }
+        return candidates.minWithOrNull(compareBy<RecurrenceOccurrence> { it.date }.thenBy { it.position })
     }
 }

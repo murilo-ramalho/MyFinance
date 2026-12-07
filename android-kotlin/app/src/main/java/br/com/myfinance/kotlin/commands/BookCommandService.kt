@@ -2,15 +2,22 @@ package br.com.myfinance.kotlin.commands
 
 import br.com.myfinance.domain.Direction
 import br.com.myfinance.domain.Exact
+import br.com.myfinance.domain.FlowKind
 import br.com.myfinance.domain.Movement
 import br.com.myfinance.domain.Movements
 import br.com.myfinance.domain.Nature
 import br.com.myfinance.domain.PaymentMethod
 import br.com.myfinance.domain.Recurrences
+import br.com.myfinance.domain.RecurrenceException
+import br.com.myfinance.domain.RecurrenceKind
+import br.com.myfinance.domain.RecurrenceRule
+import br.com.myfinance.domain.RecurrenceRevision
+import br.com.myfinance.domain.ExceptionAction
 import br.com.myfinance.domain.ShortMonthPolicy
 import br.com.myfinance.kotlin.BookStructureChecks
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import br.com.myfinance.kotlin.queries.BookFinancialQueries
+import br.com.myfinance.kotlin.queries.BookInvestmentQueries
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -19,6 +26,7 @@ import java.math.BigInteger
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.format.DateTimeFormatterBuilder
 import java.util.Locale
 
@@ -28,9 +36,209 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
 
     fun createOperation(input: OperationInput, context: CommandContext): JSONObject = executeOperation(input, context)
 
+    /** Revises an existing operation while preserving its installment identities and payment history. */
+    fun reviseOperation(input: OperationInput, context: CommandContext): JSONObject {
+        val operationCommand = JSONObject()
+            .put("kind", "revise-operation")
+            .put("operationId", input.id)
+            .put("title", input.title)
+            .put("amountMinor", input.amountMinor)
+            .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
+            .put("expectedOn", input.expectedOn ?: JSONObject.NULL)
+            .put("accountId", input.accountId)
+            .put("categoryId", input.categoryId ?: JSONObject.NULL)
+            .put("projectId", input.projectId ?: JSONObject.NULL)
+            .put("occurredTime", input.occurredTime ?: JSONObject.NULL)
+            .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
+        return executeAuditedMutation("revise-operation", "operação", operationCommand, context) { next ->
+            val operation = findById(next.getJSONArray("operations"), input.id)
+                ?: throw IllegalArgumentException("Operação inexistente.")
+            require(input.title.isNotBlank()) { "Informe a descrição da operação." }
+            Exact.requireSafe(input.amountMinor, positive = true)
+            input.occurredOn?.let { actualDate(it, context.today) }
+            input.expectedOn?.let(Movements::validateDate)
+            val account = findById(next.getJSONArray("accounts"), input.accountId)
+                ?: throw IllegalArgumentException("Conta da operação inexistente.")
+            require(account.optString("kind") == "cash") { "Escolha uma conta de caixa." }
+            input.categoryId?.let { require(findById(next.getJSONArray("categories"), it) != null) { "Categoria inexistente." } }
+            input.projectId?.let { projectId ->
+                val fallbackDate = next.getJSONArray("obligations").let { obligations ->
+                    (0 until obligations.length()).map { obligations.getJSONObject(it) }
+                        .firstOrNull { it.optString("operationId") == input.id }
+                        ?.optString("dueOn")
+                }
+                validateProjectAssignment(next, projectId, input.occurredOn ?: input.expectedOn ?: fallbackDate
+                    ?: throw IllegalArgumentException("A operação não tem data para validar o projeto."))
+            }
+            input.paymentMethod?.let { method ->
+                require((method == PaymentMethod.PHYSICAL_CASH) == (account.optString("moneyType") == "physical")) {
+                    "Forma de pagamento incompatível com a conta escolhida."
+                }
+                require((method == PaymentMethod.CREDIT_CARD) == (nullableString(operation, "cardId") != null)) {
+                    "Forma de crédito precisa corresponder ao cartão cadastrado."
+                }
+                require(method !in listOf(PaymentMethod.DEBIT, PaymentMethod.CREDIT_CARD)
+                    || operation.optString("direction") == "expense") { "Esta forma de pagamento só vale para despesas." }
+                require(method != PaymentMethod.DIGITAL_OTHER || operation.optString("direction") == "income") {
+                    "Outro digital só vale para entradas."
+                }
+            }
+
+            val obligations = next.getJSONArray("obligations")
+            val installments = (0 until obligations.length()).map { obligations.getJSONObject(it) }
+                .filter { it.optString("operationId") == input.id }
+                .sortedBy { it.optInt("position") }
+            require(installments.isNotEmpty()) { "A operação não tem parcelas para revisar." }
+            val revisedAmounts = Exact.allocateMinor(input.amountMinor, installments.size)
+            installments.forEachIndexed { index, obligation ->
+                val paid = paidMinor(next, obligation.getString("id"))
+                require(revisedAmounts[index] >= paid) {
+                    "O total revisado não pode ficar abaixo dos pagamentos históricos. Corrija o pagamento ou registre uma devolução."
+                }
+                obligation.put("amountMinor", revisedAmounts[index])
+            }
+
+            operation.put("title", input.title.trim())
+                .put("amountMinor", input.amountMinor)
+                .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
+                .put("expectedOn", input.expectedOn ?: JSONObject.NULL)
+                .put("accountId", input.accountId)
+                .put("categoryId", input.categoryId ?: JSONObject.NULL)
+                .put("projectId", input.projectId ?: JSONObject.NULL)
+                .put("occurredTime", when {
+                    input.occurredOn == null -> JSONObject.NULL
+                    input.occurredTime != null -> input.occurredTime
+                    else -> nullableString(operation, "occurredTime") ?: JSONObject.NULL
+                })
+            input.paymentMethod?.let { operation.put("paymentMethod", paymentMethodJson(it)) }
+        }
+    }
+
     fun settlePayment(input: SettlementInput, context: CommandContext): JSONObject = executeSettlement(input, context, false)
 
     fun correctSettlement(input: SettlementInput, context: CommandContext): JSONObject = executeSettlement(input, context, true)
+
+    fun saveCategory(input: CategoryInput, context: CommandContext): JSONObject = executeAuditedMutation(
+        "save-category", "categoria", JSONObject().put("kind", "save-category").put("category", categoryJson(input)), context,
+    ) { next ->
+        require(input.type in CATEGORY_TYPES) { "Tipo de categoria inválido." }
+        require(input.id.isNotBlank() && input.name.isNotBlank()) { "Informe o nome da categoria." }
+        putById(next.getJSONArray("categories"), categoryJson(input.copy(name = input.name.trim())))
+    }
+
+    fun saveCard(input: CardInput, context: CommandContext): JSONObject = executeAuditedMutation(
+        "save-card", "cartão", JSONObject().put("kind", "save-card").put("card", cardJson(input)), context,
+    ) { next ->
+        require(input.id.isNotBlank() && input.name.isNotBlank()) { "Informe o nome do cartão." }
+        putById(next.getJSONArray("cards"), cardJson(input.copy(name = input.name.trim())))
+    }
+
+    fun saveAcquisitionPlan(input: AcquisitionPlanInput, context: CommandContext): JSONObject = executeAuditedMutation(
+        "save-plan", "aquisição", JSONObject().put("kind", "save-plan").put("plan", acquisitionPlanJson(input)), context,
+    ) { next ->
+        require(input.id.isNotBlank() && input.title.isNotBlank()) { "Informe o nome da aquisição." }
+        input.estimatedMinor?.let { Exact.requireSafe(it, positive = true) }
+        input.targetMinor?.let { Exact.requireSafe(it, positive = true) }
+        input.projectId?.let { require(findById(next.getJSONArray("projects"), it) != null) { "Projeto inexistente." } }
+        val existing = findById(next.getJSONArray("plans"), input.id)
+        require(existing == null || nullableString(existing, "convertedOperationId") == input.convertedOperationId) {
+            "O vínculo da aquisição convertida não pode ser removido."
+        }
+        putById(next.getJSONArray("plans"), acquisitionPlanJson(input.copy(title = input.title.trim(), notes = input.notes.trim())))
+    }
+
+    fun convertPlan(planId: String, input: OperationInput, context: CommandContext): JSONObject =
+        executeOperation(input, context, acquisitionPlanId = planId)
+
+    fun saveTool(input: ToolInput, context: CommandContext): JSONObject = executeAuditedMutation(
+        "save-tool", "ferramenta", JSONObject().put("kind", "save-tool").put("tool", toolJson(input)), context,
+    ) { next ->
+        require(input.id.isNotBlank() && input.name.isNotBlank()) { "Informe o nome da ferramenta." }
+        val operation = findById(next.getJSONArray("operations"), input.operationId)
+            ?: throw IllegalArgumentException("Compra da ferramenta inexistente.")
+        require(operation.optString("direction") == "expense") { "Escolha uma compra de despesa." }
+        Exact.requireSafe(input.attributedMinor); Exact.requireSafe(input.residualMinor); Exact.requireSafe(input.uses)
+        require(input.attributedMinor >= 0 && input.residualMinor >= 0 && input.uses >= 0) { "Custos e usos não podem ser negativos." }
+        require(input.residualMinor <= safeSum(listOf(operation.optLong("amountMinor"), input.attributedMinor))) {
+            "O valor residual excede o custo total da ferramenta."
+        }
+        val existing = findById(next.getJSONArray("tools"), input.id)
+        require(existing == null || existing.optString("operationId") == input.operationId) {
+            "A compra de origem da ferramenta não pode ser trocada."
+        }
+        putById(next.getJSONArray("tools"), toolJson(input.copy(name = input.name.trim())))
+    }
+
+    fun recordToolUse(toolId: String, count: Long, context: CommandContext): JSONObject = executeAuditedMutation(
+        "tool-use", "usos da ferramenta", JSONObject().put("kind", "tool-use").put("toolId", toolId).put("count", count), context,
+    ) { next ->
+        Exact.requireSafe(count, positive = true)
+        val tool = findById(next.getJSONArray("tools"), toolId) ?: throw IllegalArgumentException("Ferramenta inexistente.")
+        tool.put("uses", safeSum(listOf(tool.optLong("uses"), count)))
+    }
+
+    fun setCushion(amountMinor: Long, context: CommandContext): JSONObject = executeAuditedMutation(
+        "set-cushion", "margem de segurança", JSONObject().put("kind", "set-cushion").put("amountMinor", amountMinor), context,
+    ) { next ->
+        Exact.requireSafe(amountMinor)
+        require(amountMinor >= 0) { "A margem de segurança não pode ser negativa." }
+        next.put("cushionMinor", amountMinor)
+    }
+
+    fun setProfileName(name: String, context: CommandContext): JSONObject = executeAuditedMutation(
+        "set-profile-name", "nome de exibição", JSONObject().put("kind", "set-profile-name").put("name", name), context,
+    ) { next ->
+        val normalized = name.trim()
+        require(normalized.length <= 50 && normalized.none { it.code < 32 || it.code in 127..159 }) {
+            "O nome de exibição deve ter até 50 caracteres e não pode conter controles."
+        }
+        putById(next.getJSONArray("preferences"), JSONObject().put("id", "profile-name").put("value", normalized))
+    }
+
+    fun setPreferences(timeZone: String, horizon: String, context: CommandContext): JSONObject = executeAuditedMutation(
+        "set-preferences", "preferências", JSONObject().put("kind", "set-preferences").put("timeZone", timeZone).put("horizon", horizon), context,
+    ) { next ->
+        require(horizon in SAFE_HORIZONS) { "Horizonte do disponível inválido." }
+        require(timeZone == "device" || runCatching { ZoneId.of(timeZone) }.isSuccess) { "Fuso de planejamento inválido." }
+        putById(next.getJSONArray("preferences"), JSONObject().put("id", "time-zone").put("value", timeZone))
+        putById(next.getJSONArray("preferences"), JSONObject().put("id", "safe-horizon").put("value", horizon))
+    }
+
+    fun importMovements(movements: List<Movement>, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "import-movements").put("movements", JSONArray().apply {
+            movements.forEach { put(movementJson(it)) }
+        })
+        return executeAuditedMutation("import-movements", "importação de movimentos", command, context) { next ->
+            require(movements.isNotEmpty() && movements.size <= 10_000) { "Selecione de 1 a 10.000 movimentos para importar." }
+            val knownIds = (0 until next.getJSONArray("movements").length()).map { next.getJSONArray("movements").getJSONObject(it).optString("id") }
+                .toMutableSet()
+            val operationIds = (0 until next.getJSONArray("operations").length()).map { next.getJSONArray("operations").getJSONObject(it).optString("id") }.toSet()
+            for (movement in movements) {
+                Movements.validate(movement)
+                require(movement.recurrenceKey == null && movement.flowKind == FlowKind.EXTERNAL) {
+                    "Importe somente movimentos externos simples; operações compostas exigem o backup cifrado."
+                }
+                movement.occurredOn?.let { actualDate(it, context.today) }
+                if (movement.nature == Nature.REALIZED) actualDate(requireNotNull(movement.settledOn), context.today)
+                movement.accountId?.let { accountId ->
+                    val account = findById(next.getJSONArray("accounts"), accountId)
+                        ?: throw IllegalArgumentException("A conta do movimento importado não existe.")
+                    require(account.optString("kind") == "cash") { "Escolha uma conta de caixa para o movimento importado." }
+                    require((account.optString("moneyType") == "physical") == (movement.moneyType == br.com.myfinance.domain.MoneyType.PHYSICAL)) {
+                        "O meio de dinheiro do movimento não corresponde à conta escolhida."
+                    }
+                }
+                require(movement.occurredOn == null || movement.occurredOn <= context.today) { "Fato futuro deve permanecer previsto." }
+                require(movement.nature != Nature.REALIZED || movement.settledOn!! <= context.today) { "Pagamento futuro deve permanecer previsto." }
+                movement.categoryId?.let { require(findById(next.getJSONArray("categories"), it) != null) { "Categoria do movimento importado inexistente." } }
+                movement.projectId?.let { require(findById(next.getJSONArray("projects"), it) != null) { "Projeto do movimento importado inexistente." } }
+                movement.cardId?.let { require(findById(next.getJSONArray("cards"), it) != null) { "Cartão do movimento importado inexistente." } }
+                require(movement.id !in operationIds) { "O identificador importado pertence a uma operação." }
+                require(knownIds.add(movement.id)) { "Identificador repetido ou já existente no livro." }
+                next.getJSONArray("movements").put(movementJson(movement))
+            }
+        }
+    }
 
     fun saveProject(input: ProjectInput, context: CommandContext): JSONObject {
         val command = JSONObject().put("kind", "save-project").put("project", projectJson(input))
@@ -51,6 +259,24 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
     }
 
+    fun editProject(input: ProjectEditInput, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "edit-project").put("project", projectEditJson(input))
+        return executeAuditedMutation("edit-project", "projeto", command, context) { next ->
+            val project = findById(next.getJSONArray("projects"), input.id)
+                ?: throw IllegalArgumentException("Projeto inexistente.")
+            val name = input.name.trim()
+            val description = input.description.trim()
+            require(name.isNotBlank() && description.isNotBlank()) { "Informe o nome e a descrição do projeto." }
+            val duplicate = (0 until next.getJSONArray("projects").length()).any { index ->
+                val candidate = next.getJSONArray("projects").getJSONObject(index)
+                candidate.optString("id") != input.id && candidate.optString("name")
+                    .trim().lowercase(Locale.forLanguageTag("pt-BR")) == name.lowercase(Locale.forLanguageTag("pt-BR"))
+            }
+            require(!duplicate) { "Já existe um projeto com esse nome." }
+            project.put("name", name).put("description", description)
+        }
+    }
+
     fun closeProject(projectId: String, closedOn: String, context: CommandContext): JSONObject {
         val command = JSONObject().put("kind", "close-project").put("projectId", projectId).put("closedOn", closedOn)
         return executeAuditedMutation("close-project", "projeto", command, context) { next ->
@@ -63,6 +289,76 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                 "O encerramento do projeto não pode anteceder o início da vigência."
             }
             project.put("closedOn", closedOn)
+        }
+    }
+
+    fun saveBudget(input: BudgetInput, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "save-budget").put("budget", budgetJson(input))
+        return executeAuditedMutation("save-budget", "orçamento", command, context) { next ->
+            require(input.id.isNotBlank()) { "Informe o identificador do orçamento." }
+            require(MONTH_PATTERN.matches(input.month)) { "Informe um mês válido." }
+            YearMonth.parse(input.month)
+            Exact.requireSafe(input.amountMinor)
+            require(input.amountMinor >= 0) { "O orçamento não pode ser negativo." }
+            findById(next.getJSONArray("categories"), input.categoryId)
+                ?: throw IllegalArgumentException("Categoria do orçamento inexistente.")
+
+            val budgets = next.getJSONArray("budgets")
+            val duplicate = (0 until budgets.length()).any { index ->
+                val row = budgets.getJSONObject(index)
+                row.optString("id") != input.id && row.optString("categoryId") == input.categoryId
+                    && row.optString("month") == input.month
+            }
+            require(!duplicate) { "Já existe um orçamento para essa categoria e esse mês." }
+            val original = findById(budgets, input.id)
+            val baselineMinor = original?.let { safeLong(it, "baselineMinor") } ?: input.amountMinor
+            val budget = budgetJson(input).put("baselineMinor", baselineMinor)
+            val existingIndex = (0 until budgets.length()).firstOrNull { budgets.getJSONObject(it).optString("id") == input.id }
+            if (existingIndex == null) budgets.put(budget) else budgets.put(existingIndex, budget)
+        }
+    }
+
+    fun saveInvestmentAsset(input: InvestmentAssetInput, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "save-asset").put("asset", investmentAssetJson(input))
+        return executeAuditedMutation("save-asset", "ativo de investimento", command, context) { next ->
+            actualDate(input.valuedOn, context.today)
+            require(input.id.isNotBlank() && input.name.isNotBlank()) { "Informe o nome do ativo." }
+            Exact.requireSafe(input.marketUnitPriceMinor)
+            require(input.marketUnitPriceMinor >= 0) { "O preço de mercado não pode ser negativo." }
+            val assets = next.getJSONArray("assets")
+            val asset = investmentAssetJson(input.copy(name = input.name.trim()))
+            val existingIndex = (0 until assets.length()).firstOrNull { assets.getJSONObject(it).optString("id") == input.id }
+            if (existingIndex == null) assets.put(asset) else assets.put(existingIndex, asset)
+        }
+    }
+
+    fun recordInvestmentTrade(input: InvestmentTradeInput, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "trade").put("trade", investmentTradeJson(input))
+        return executeAuditedMutation("trade", "movimentação de investimento", command, context) { next ->
+            actualDate(input.occurredOn, context.today)
+            require(input.id.isNotBlank() && findById(next.getJSONArray("trades"), input.id) == null) {
+                "Este identificador de investimento já está em uso."
+            }
+            Exact.requireSafe(input.quantity, positive = true)
+            Exact.requireSafe(input.amountMinor, positive = true)
+            Exact.requireSafe(input.costBasisMinor)
+            require(input.costBasisMinor >= 0) { "O custo baixado não pode ser negativo." }
+            findById(next.getJSONArray("assets"), input.assetId)
+                ?: throw IllegalArgumentException("Ativo de investimento inexistente.")
+            findById(next.getJSONArray("accounts"), input.accountId)
+                ?: throw IllegalArgumentException("Conta do investimento inexistente.")
+            val (availableQuantity, availableCost) = BookInvestmentQueries.positionBeforeTrade(
+                next, input.assetId, input.kind.value, input.occurredOn, input.id,
+            )
+            when (input.kind) {
+                InvestmentTradeKind.BUY -> require(input.costBasisMinor == 0L) { "Aporte não baixa custo anterior." }
+                InvestmentTradeKind.SELL -> require(input.quantity <= availableQuantity
+                    && input.costBasisMinor <= availableCost
+                    && (input.quantity != availableQuantity || input.costBasisMinor == availableCost)) {
+                    "Resgate excede a posição ou a baixa de custo informada."
+                }
+            }
+            next.getJSONArray("trades").put(investmentTradeJson(input))
         }
     }
 
@@ -233,6 +529,366 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
     }
 
+    fun rescheduleObligation(obligationId: String, plannedOn: String, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "reschedule").put("obligationId", obligationId).put("plannedOn", plannedOn)
+        return executeAuditedMutation("reschedule-obligation", "obrigação", command, context) { next ->
+            Movements.validateDate(plannedOn)
+            val obligation = findById(next.getJSONArray("obligations"), obligationId)
+                ?: throw IllegalArgumentException("Obrigação inexistente.")
+            require(obligation.optString("status") == "open") { "Somente obrigações em aberto podem ser reagendadas." }
+            obligation.put("plannedOn", plannedOn)
+        }
+    }
+
+    fun waiveObligations(obligationIds: List<String>, legalReleaseConfirmed: Boolean, context: CommandContext): JSONObject {
+        val command = JSONObject()
+            .put("kind", "waive")
+            .put("obligationIds", JSONArray(obligationIds))
+            .put("legalReleaseConfirmed", legalReleaseConfirmed)
+        return executeAuditedMutation("waive-obligations", "obrigação", command, context) { next ->
+            require(obligationIds.isNotEmpty() && obligationIds.distinct().size == obligationIds.size) {
+                "Selecione obrigações distintas."
+            }
+            obligationIds.forEach { id ->
+                val obligation = findById(next.getJSONArray("obligations"), id)
+                    ?: throw IllegalArgumentException("Obrigação inexistente.")
+                require(obligation.optString("status") == "open") { "Somente obrigações em aberto podem ser dispensadas." }
+                val operation = findById(next.getJSONArray("operations"), obligation.getString("operationId"))
+                    ?: throw IllegalArgumentException("Operação inexistente.")
+                val paid = paidMinor(next, id)
+                val remaining = BigInteger.valueOf(obligation.getLong("amountMinor")) - BigInteger.valueOf(paid)
+                if (remaining.signum() <= 0) return@forEach
+                val isCommitment = operation.optString("nature") == "commitment"
+                require(!isCommitment || legalReleaseConfirmed) {
+                    "Confirme que a obrigação foi efetivamente dispensada pelo credor."
+                }
+                obligation.put("status", if (isCommitment) "waived" else "cancelled-forecast")
+            }
+        }
+    }
+
+    /** Cancels only the unpaid remainder of an operation, retaining every settlement. */
+    fun cancelOperation(operationId: String, legalReleaseConfirmed: Boolean, context: CommandContext): JSONObject {
+        val command = JSONObject()
+            .put("kind", "cancel-operation")
+            .put("operationId", operationId)
+            .put("legalReleaseConfirmed", legalReleaseConfirmed)
+        return executeAuditedMutation("cancel-operation", "operação", command, context) { next ->
+            require(operationId.isNotBlank()) { "Informe a operação a cancelar." }
+            val operation = findById(next.getJSONArray("operations"), operationId)
+                ?: throw IllegalArgumentException("Operação inexistente.")
+            val isCommitment = operation.optString("nature") == "commitment"
+            val pending = next.getJSONArray("obligations").let { obligations ->
+                (0 until obligations.length()).map { obligations.getJSONObject(it) }
+                    .filter { it.optString("operationId") == operationId && it.optString("status") == "open" }
+                    .filter { obligation ->
+                        BigInteger.valueOf(obligation.getLong("amountMinor"))
+                            .subtract(BigInteger.valueOf(paidMinor(next, obligation.getString("id"))))
+                            .signum() > 0
+                    }
+            }
+            require(pending.isNotEmpty()) { "A operação não tem obrigações pendentes para cancelar." }
+            require(!isCommitment || legalReleaseConfirmed) {
+                "Confirme que o credor dispensou as obrigações pendentes."
+            }
+            pending.forEach { obligation ->
+                obligation.put("status", if (isCommitment) "waived" else "cancelled-forecast")
+            }
+        }
+    }
+
+    fun saveRecurrenceException(input: RecurrenceException, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "recurrence-exception").put("exception", recurrenceExceptionJson(input))
+        return executeAuditedMutation("recurrence-exception", "série", command, context) { next ->
+            val rule = findById(next.getJSONArray("recurrenceRules"), input.ruleId)
+                ?: throw IllegalArgumentException("Série inexistente.")
+            require(rule.has("simpleTemplate") && !rule.isNull("simpleTemplate")) {
+                "A exceção pela interface está disponível para séries mensais simples."
+            }
+            validateSimpleOccurrence(rule, input.position)
+            require(!input.id.isBlank() && input.id == "${input.ruleId}:exception:${input.position}") {
+                "O identificador da exceção não corresponde à ocorrência."
+            }
+            require(input.position > 0) { "A primeira ocorrência está registrada no histórico e deve ser alterada individualmente." }
+            require(input.action != ExceptionAction.SKIP || rule.optBoolean("contractual").not()) {
+                "Não é permitido pular dívida contratada."
+            }
+            require(input.title == null || input.title.isNotBlank()) { "Informe um título excepcional válido." }
+            input.date?.let(Movements::validateDate)
+            input.amountMinor?.let { Exact.requireSafe(it, positive = true) }
+            require(input.action == ExceptionAction.SKIP || input.date != null || input.amountMinor != null || input.title != null) {
+                "Informe o que deve mudar nesta ocorrência."
+            }
+            val key = "${input.ruleId}:${input.position}"
+            require(!hasMaterializedSimpleOccurrence(next, key)) {
+                "Esta ocorrência já está registrada; altere-a individualmente."
+            }
+            val baseDate = recurrenceOccurrenceDate(rule, input.position)
+            val canceledFrom = nullableString(rule, "canceledFrom")
+            require(canceledFrom == null || baseDate < canceledFrom) {
+                "A série já foi encerrada antes desta ocorrência."
+            }
+            putRecurrenceException(next.getJSONArray("recurrenceExceptions"), input)
+        }
+    }
+
+    fun saveRecurrenceRule(input: RecurrenceRule, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "save-recurrence").put("rule", recurrenceRuleJson(input))
+        return executeAuditedMutation("save-recurrence", "série", command, context) { next ->
+            Recurrences.validate(input)
+            require(input.simpleTemplate == null) { "Séries ligadas a um registro são criadas pelo formulário de movimentação." }
+            require(findById(next.getJSONArray("recurrenceRules"), input.id) == null) { "Esta série já existe." }
+            val account = findById(next.getJSONArray("accounts"), input.accountId!!)
+                ?: throw IllegalArgumentException("Conta da série inexistente.")
+            require(account.optString("kind") == "cash") { "Escolha uma conta de caixa para a série." }
+            input.categoryId?.let { require(findById(next.getJSONArray("categories"), it) != null) { "Categoria inexistente." } }
+            input.projectId?.let { validateProjectAssignment(next, it, input.anchorOn) }
+            next.getJSONArray("recurrenceRules").put(recurrenceRuleJson(input))
+        }
+    }
+
+    fun completeRecurrence(ruleId: String, completedOn: String, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "complete-recurrence").put("ruleId", ruleId).put("completedOn", completedOn)
+        return executeAuditedMutation("complete-recurrence", "execução da série", command, context) { next ->
+            actualDate(completedOn, context.today)
+            val rule = findById(next.getJSONArray("recurrenceRules"), ruleId)
+                ?: throw IllegalArgumentException("Série inexistente.")
+            require(rule.optString("kind").uppercase(Locale.ROOT).replace('-', '_') == RecurrenceKind.AFTER_COMPLETION.name) {
+                "Esta série não depende de execução."
+            }
+            val count = nullableLong(rule, "count")
+            val completedCount = safeLong(rule, "completedCount")
+            require(count == null || completedCount < count) { "A série já atingiu a quantidade de ciclos definida." }
+            rule.put("lastCompletedOn", completedOn)
+                .put("completedCount", safeSum(listOf(completedCount, 1L)))
+                .put("version", safeSum(listOf(safeLong(rule, "version"), 1L)))
+        }
+    }
+
+    /** Materializes one non-simple forecast as an operation and obligation in a single commit. */
+    fun materializeRecurrenceOccurrence(ruleId: String, position: Long, through: String, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "materialize-occurrence").put("ruleId", ruleId)
+            .put("position", position).put("through", through)
+        return executeAuditedMutation("materialize-occurrence", "ocorrência", command, context) { next ->
+            Movements.validateDate(through)
+            Exact.requireSafe(position)
+            require(position >= 0) { "Posição da ocorrência inválida." }
+            val ruleRow = findById(next.getJSONArray("recurrenceRules"), ruleId)
+                ?: throw IllegalArgumentException("Série inexistente.")
+            val rule = recurrenceRuleFromJson(ruleRow)
+            require(rule.simpleTemplate == null) { "Abra esta ocorrência pela lista de movimentações." }
+            val exceptions = rows(next, "recurrenceExceptions").map(::recurrenceExceptionFromJson)
+            val occurrence = Recurrences.expand(rule, exceptions, rule.anchorOn, through)
+                .firstOrNull { it.position == position }
+                ?: throw IllegalArgumentException("Ocorrência fora da janela ou encerrada.")
+            val key = occurrence.key
+            if ((rows(next, "operations") + rows(next, "movements")).any { nullableString(it, "recurrenceKey") == key }) return@executeAuditedMutation
+            createRecurrenceOperation(next, rule, occurrence, context)
+        }
+    }
+
+    private fun createRecurrenceOperation(
+        book: JSONObject,
+        rule: RecurrenceRule,
+        occurrence: br.com.myfinance.domain.RecurrenceOccurrence,
+        context: CommandContext,
+    ): JSONObject {
+        val key = occurrence.key
+        val operation = OperationInput(
+            id = "occurrence:$key", title = occurrence.title, direction = rule.direction,
+            amountMinor = occurrence.amountMinor,
+            nature = if (rule.contractual) Nature.COMMITMENT else Nature.FORECAST,
+            occurredOn = null, expectedOn = occurrence.date, accountId = requireNotNull(rule.accountId),
+            categoryId = rule.categoryId, projectId = rule.projectId, cardId = null,
+            dueOn = occurrence.date, installmentCount = 1, shortMonthPolicy = rule.shortMonthPolicy,
+        )
+        validateOperation(operation, context, book)
+        require(findById(book.getJSONArray("operations"), operation.id) == null) { "Esta ocorrência já foi registrada." }
+        val saved = operationJson(operation).put("recurrenceKey", key)
+        book.getJSONArray("operations").put(saved)
+        book.getJSONArray("obligations").put(JSONObject()
+            .put("id", "${operation.id}:installment:1")
+            .put("operationId", operation.id)
+            .put("position", 1)
+            .put("amountMinor", occurrence.amountMinor)
+            .put("dueOn", occurrence.date)
+            .put("plannedOn", occurrence.date)
+            .put("status", "open"))
+        return saved
+    }
+
+    fun cancelRecurrence(
+        ruleId: String,
+        scope: RecurrenceScope,
+        position: Long,
+        occurrenceOn: String?,
+        legalReleaseConfirmed: Boolean,
+        context: CommandContext,
+    ): JSONObject {
+        val command = JSONObject().put("kind", "cancel-recurrence").put("ruleId", ruleId)
+            .put("scope", scope.value).put("position", position)
+            .put("occurrenceOn", occurrenceOn ?: JSONObject.NULL)
+            .put("legalReleaseConfirmed", legalReleaseConfirmed)
+        return executeAuditedMutation("cancel-recurrence", "série", command, context) { next ->
+            val ruleRow = findById(next.getJSONArray("recurrenceRules"), ruleId)
+                ?: throw IllegalArgumentException("Série inexistente.")
+            val rule = recurrenceRuleFromJson(ruleRow)
+            Recurrences.validate(rule)
+            val exceptions = rows(next, "recurrenceExceptions").map(::recurrenceExceptionFromJson)
+            val simple = rule.simpleTemplate != null
+            val selectedOccurrence = if (scope == RecurrenceScope.THIS || scope == RecurrenceScope.FUTURE) {
+                Exact.requireSafe(position)
+                require(position >= 0) { "Posição da ocorrência inválida." }
+                if (simple) validateSimpleOccurrence(ruleRow, position)
+                val through = occurrenceOn?.also(Movements::validateDate)
+                    ?: recurrenceScheduledDate(rule, position)
+                Recurrences.expand(rule, exceptions, rule.anchorOn, maxOf(rule.anchorOn, through))
+                    .firstOrNull { it.position == position }
+                    ?: throw IllegalArgumentException("Ocorrência fora da janela, pulada ou encerrada.")
+            } else null
+
+            if (scope == RecurrenceScope.THIS && simple && position == 0L) {
+                throw IllegalArgumentException("A primeira ocorrência permanece no histórico e deve ser alterada individualmente.")
+            }
+
+            fun included(occurrencePosition: Long): Boolean = when (scope) {
+                RecurrenceScope.THIS -> occurrencePosition == position
+                RecurrenceScope.FUTURE -> occurrencePosition >= position
+                RecurrenceScope.PENDING, RecurrenceScope.RULE -> true
+            }
+
+            fun recurrencePosition(key: String): Long? {
+                if (!key.startsWith("$ruleId:")) return null
+                return key.substringAfterLast(':').toLongOrNull()
+                    ?: throw IllegalArgumentException("Identificador de ocorrência inválido.")
+            }
+
+            val operations = rows(next, "operations")
+            val selectedOperations = operations.filter { operation ->
+                val key = nullableString(operation, "recurrenceKey") ?: return@filter false
+                recurrencePosition(key)?.let(::included) == true
+            }
+            val selectedOperationIds = selectedOperations.map { it.getString("id") }.toSet()
+            val obligations = rows(next, "obligations")
+            val pendingObligations = obligations.filter { obligation ->
+                if (obligation.optString("operationId") !in selectedOperationIds || obligation.optString("status") != "open") return@filter false
+                BigInteger.valueOf(obligation.getLong("amountMinor"))
+                    .subtract(BigInteger.valueOf(paidMinor(next, obligation.getString("id")))).signum() > 0
+            }
+
+            val movementRows = rows(next, "movements")
+            val selectedPendingMovements = movementRows.filter { movement ->
+                val key = nullableString(movement, "recurrenceKey") ?: return@filter false
+                val occurrencePosition = recurrencePosition(key) ?: return@filter false
+                occurrencePosition > 0 && included(occurrencePosition) && movement.optString("nature") != "realized"
+            }
+            val pendingVirtualOccurrences = if (scope != RecurrenceScope.PENDING) emptyList() else {
+                val materializedKeys = (operations + movementRows).mapNotNull { nullableString(it, "recurrenceKey") }.toSet()
+                if (simple) {
+                    val count = requireNotNull(rule.count)
+                    val finalDate = requireNotNull(Recurrences.addMonths(rule.anchorOn, count - 1, rule.shortMonthPolicy))
+                    Recurrences.expand(rule, exceptions, rule.anchorOn, finalDate)
+                        .filter { it.position > 0 && it.key !in materializedKeys }
+                } else {
+                    exceptions.filter { it.ruleId == ruleId && it.action == ExceptionAction.OVERRIDE }
+                        .mapNotNull { exception ->
+                            val scheduled = recurrenceScheduledDate(rule, exception.position, exception.date)
+                            val through = maxOf(rule.anchorOn, exception.date ?: scheduled)
+                            Recurrences.expand(rule, exceptions, rule.anchorOn, through)
+                                .firstOrNull { it.position == exception.position && it.key !in materializedKeys }
+                        }
+                }
+            }
+            val pendingSelectedCount = pendingObligations.size + selectedPendingMovements.size + pendingVirtualOccurrences.size
+            val hasContractualRemainder = pendingObligations.any { obligation ->
+                selectedOperations.first { it.getString("id") == obligation.getString("operationId") }.optString("nature") == "commitment"
+            } || selectedPendingMovements.any { it.optString("nature") == "commitment" }
+
+            if (scope == RecurrenceScope.PENDING) {
+                require(pendingSelectedCount > 0) { "A série não tem ocorrências materializadas pendentes para cancelar." }
+            }
+            if (scope != RecurrenceScope.THIS && rule.contractual && scope != RecurrenceScope.PENDING) {
+                require(legalReleaseConfirmed) { "Confirme que o credor dispensou as obrigações futuras da série." }
+            }
+            val contractualCancellationRequiresRelease = hasContractualRemainder ||
+                (rule.contractual && pendingVirtualOccurrences.isNotEmpty())
+            require(!contractualCancellationRequiresRelease || legalReleaseConfirmed) {
+                "Confirme que o credor dispensou as obrigações pendentes selecionadas."
+            }
+            require(!rule.contractual || selectedPendingMovements.isEmpty()) {
+                "Uma ocorrência contratada deve estar registrada como operação e obrigação antes de ser dispensada."
+            }
+
+            pendingObligations.forEach { obligation ->
+                val operation = selectedOperations.first { it.getString("id") == obligation.getString("operationId") }
+                val contractual = operation.optString("nature") == "commitment"
+                obligation.put("status", if (contractual) "waived" else "cancelled-forecast")
+            }
+
+            val selectedMovementIds = selectedPendingMovements.map { it.getString("id") }.toSet()
+            if (selectedMovementIds.isNotEmpty()) {
+                val kept = JSONArray()
+                movementRows.filterNot { it.optString("id") in selectedMovementIds }.forEach(kept::put)
+                next.put("movements", kept)
+            }
+
+            val ruleExceptions = next.getJSONArray("recurrenceExceptions")
+            selectedPendingMovements.forEach { movement ->
+                val key = requireNotNull(nullableString(movement, "recurrenceKey"))
+                val occurrencePosition = requireNotNull(recurrencePosition(key))
+                if (simple || scope == RecurrenceScope.THIS || scope == RecurrenceScope.PENDING) {
+                    putRecurrenceException(ruleExceptions, RecurrenceException(
+                        id = "$ruleId:exception:$occurrencePosition", ruleId = ruleId, position = occurrencePosition,
+                        action = ExceptionAction.SKIP,
+                    ))
+                }
+            }
+
+            pendingVirtualOccurrences.forEach { occurrence ->
+                if (rule.contractual) {
+                    val operation = createRecurrenceOperation(next, rule, occurrence, context)
+                    val obligation = findById(next.getJSONArray("obligations"), "${operation.getString("id")}:installment:1")
+                        ?: throw IllegalStateException("A obrigação da ocorrência não foi criada.")
+                    obligation.put("status", "waived")
+                } else {
+                    putRecurrenceException(ruleExceptions, RecurrenceException(
+                        id = "$ruleId:exception:${occurrence.position}", ruleId = ruleId,
+                        position = occurrence.position, action = ExceptionAction.SKIP,
+                    ))
+                }
+            }
+
+            if (scope == RecurrenceScope.THIS && selectedOperations.isEmpty() && selectedPendingMovements.isEmpty()) {
+                val occurrence = requireNotNull(selectedOccurrence)
+                if (rule.contractual) {
+                    require(legalReleaseConfirmed) { "Confirme que o credor dispensou esta obrigação." }
+                    val operation = createRecurrenceOperation(next, rule, occurrence, context)
+                    val obligation = findById(next.getJSONArray("obligations"), "${operation.getString("id")}:installment:1")
+                        ?: throw IllegalStateException("A obrigação da ocorrência não foi criada.")
+                    obligation.put("status", "waived")
+                } else {
+                    putRecurrenceException(ruleExceptions, RecurrenceException(
+                        id = "$ruleId:exception:$position", ruleId = ruleId, position = position,
+                        action = ExceptionAction.SKIP,
+                    ))
+                }
+            } else if (scope == RecurrenceScope.THIS && selectedOperations.isNotEmpty() && pendingObligations.isEmpty()) {
+                throw IllegalArgumentException("Esta ocorrência já foi liquidada e não tem saldo pendente para cancelar.")
+            }
+
+            if (scope == RecurrenceScope.FUTURE || scope == RecurrenceScope.RULE) {
+                val stop = if (scope == RecurrenceScope.RULE) rule.anchorOn
+                    else recurrenceScheduledDate(rule, position, selectedOccurrence?.date)
+                val oldStop = nullableString(ruleRow, "canceledFrom")
+                ruleRow.put("canceledFrom", if (oldStop == null || stop < oldStop) stop else oldStop)
+                    .put("version", safeSum(listOf(safeLong(ruleRow, "version"), 1L)))
+            }
+        }
+    }
+
+    fun cancelSimpleRecurrence(ruleId: String, scope: RecurrenceScope, position: Long, context: CommandContext): JSONObject =
+        cancelRecurrence(ruleId, scope, position, null, legalReleaseConfirmed = false, context)
+
     /** Creates a bounded monthly rule; the chosen end month includes the original occurrence. */
     fun saveMovementSeries(movement: Movement, endMonth: String, ruleId: String, context: CommandContext): JSONObject {
         val anchor = movement.occurredOn ?: movement.expectedOn
@@ -354,13 +1010,22 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         return database.loadBook() ?: throw IOException("O registro não foi confirmado no livro.")
     }
 
-    private fun executeOperation(input: OperationInput, context: CommandContext, stockLot: StockLotInput? = null): JSONObject {
+    private fun executeOperation(
+        input: OperationInput,
+        context: CommandContext,
+        stockLot: StockLotInput? = null,
+        acquisitionPlanId: String? = null,
+    ): JSONObject {
         validateContext(context)
         val current = database.loadBook() ?: throw IOException("O livro local ainda não foi inicializado.")
         validateOperation(input, context, current)
         val expectedRevision = current.getJSONArray("audit").length()
-        val command = stockLot?.let { JSONObject().put("kind", "purchase-stock").put("operation", operationJson(input)).put("lot", stockLotJson(it)) }
-            ?: operationCommandJson(input)
+        require(stockLot == null || acquisitionPlanId == null) { "A compra não pode converter uma aquisição e um lote na mesma ação." }
+        val command = when {
+            stockLot != null -> JSONObject().put("kind", "purchase-stock").put("operation", operationJson(input)).put("lot", stockLotJson(stockLot))
+            acquisitionPlanId != null -> JSONObject().put("kind", "convert-plan").put("planId", acquisitionPlanId).put("operation", operationJson(input))
+            else -> operationCommandJson(input)
+        }
         val content = canonical(JSONObject().put("command", command).put("context", contextJson(context)))
         val requests = current.getJSONArray("requests")
         for (index in 0 until requests.length()) {
@@ -370,11 +1035,17 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             return current
         }
         stockLot?.let { validateStockLot(input, it, context, current) }
+        val acquisitionPlan = acquisitionPlanId?.let { planId ->
+            findById(current.getJSONArray("plans"), planId) ?: throw IllegalArgumentException("Aquisição inexistente.")
+        }
+        require(acquisitionPlan == null || nullableString(acquisitionPlan, "convertedOperationId") == null) {
+            "Essa aquisição já foi convertida."
+        }
 
         val next = JSONObject(current.toString())
         val operations = next.getJSONArray("operations")
         require(findById(operations, input.id) == null && input.id.isNotBlank()) { "Este identificador já pertence a uma operação." }
-        val operation = operationJson(input)
+        val operation = operationJson(input, acquisitionPlanId)
         operations.put(operation)
 
         val obligations = next.getJSONArray("obligations")
@@ -425,8 +1096,17 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
 
         stockLot?.let { next.getJSONArray("stockLots").put(stockLotJson(it)) }
+        acquisitionPlanId?.let { planId ->
+            val plan = findById(next.getJSONArray("plans"), planId) ?: throw IllegalArgumentException("Aquisição inexistente.")
+            plan.put("convertedOperationId", input.id)
+        }
 
-        appendAudit(current, next, context, if (stockLot == null) "create-operation" else "purchase-stock", content)
+        val auditKind = when {
+            stockLot != null -> "purchase-stock"
+            acquisitionPlanId != null -> "convert-plan"
+            else -> "create-operation"
+        }
+        appendAudit(current, next, context, auditKind, content)
         try {
             BookStructureChecks.check(next)
         } catch (_: Exception) {
@@ -535,7 +1215,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             .put("occurredTime", input.occurredTime ?: JSONObject.NULL)
             .put("settledTime", input.settledTime ?: JSONObject.NULL))
 
-    private fun operationJson(input: OperationInput): JSONObject = JSONObject()
+    private fun operationJson(input: OperationInput, planId: String? = null): JSONObject = JSONObject()
         .put("id", input.id)
         .put("title", input.title)
         .put("currency", "BRL")
@@ -549,7 +1229,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         .put("categoryId", input.categoryId ?: JSONObject.NULL)
         .put("projectId", input.projectId ?: JSONObject.NULL)
         .put("cardId", input.cardId ?: JSONObject.NULL)
-        .put("planId", JSONObject.NULL)
+        .put("planId", planId ?: JSONObject.NULL)
         .put("recurrenceKey", JSONObject.NULL)
         .put("occurredTime", input.occurredTime ?: JSONObject.NULL)
         .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
@@ -692,6 +1372,63 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         catch (_: ArithmeticException) { throw IllegalArgumentException("Número inválido") }
     }
 
+    private fun paidMinor(book: JSONObject, obligationId: String): Long = safeSum(
+        (0 until book.getJSONArray("settlements").length()).map { book.getJSONArray("settlements").getJSONObject(it) }
+            .filter { it.optString("obligationId") == obligationId }
+            .map { safeLong(it, "amountMinor") },
+    )
+
+    private fun validateSimpleOccurrence(rule: JSONObject, position: Long) {
+        Exact.requireSafe(position)
+        val count = safeLong(rule, "count")
+        require(position >= 0 && position < count) { "Ocorrência da série inválida ou fora do término." }
+        recurrenceOccurrenceDate(rule, position)
+    }
+
+    private fun recurrenceOccurrenceDate(rule: JSONObject, position: Long): String {
+        val interval = safeLong(rule, "interval")
+        val offset = Exact.safe(BigInteger.valueOf(position) * BigInteger.valueOf(interval))
+        val policy = runCatching {
+            ShortMonthPolicy.valueOf(rule.getString("shortMonthPolicy").uppercase(Locale.ROOT).replace('-', '_'))
+        }.getOrElse { throw IllegalArgumentException("Política de mês curto inválida.") }
+        return Recurrences.addMonths(rule.getString("anchorOn"), offset, policy)
+            ?: throw IllegalArgumentException("Esta ocorrência não existe com a política de mês curto da série.")
+    }
+
+    private fun recurrenceScheduledDate(rule: RecurrenceRule, position: Long, fallback: String? = null): String {
+        Exact.requireSafe(position)
+        require(position >= 0) { "Posição da ocorrência inválida." }
+        val anchor = if (rule.kind == RecurrenceKind.AFTER_COMPLETION) rule.lastCompletedOn ?: rule.anchorOn else rule.anchorOn
+        val relativePosition = if (rule.kind == RecurrenceKind.AFTER_COMPLETION) position - rule.completedCount else position
+        if (relativePosition < 0) return fallback?.also(Movements::validateDate)
+            ?: throw IllegalArgumentException("A data-base da ocorrência histórica não está disponível.")
+        val offsetPosition = if (rule.kind == RecurrenceKind.AFTER_COMPLETION && rule.lastCompletedOn != null) relativePosition + 1 else relativePosition
+        val offset = Exact.safe(BigInteger.valueOf(offsetPosition) * BigInteger.valueOf(rule.interval))
+        return when (rule.kind) {
+            RecurrenceKind.INTERVAL -> Recurrences.addDays(anchor, offset)
+            RecurrenceKind.MONTHLY, RecurrenceKind.AFTER_COMPLETION -> Recurrences.addMonths(anchor, offset, rule.shortMonthPolicy)
+            RecurrenceKind.CONDITION -> null
+        } ?: throw IllegalArgumentException("A ocorrência não tem uma data programada.")
+    }
+
+    private fun hasMaterializedSimpleOccurrence(book: JSONObject, key: String): Boolean {
+        val movements = book.getJSONArray("movements")
+        return (0 until movements.length()).any { index ->
+            nullableString(movements.getJSONObject(index), "recurrenceKey") == key
+        }
+    }
+
+    private fun putRecurrenceException(rows: JSONArray, input: RecurrenceException) {
+        val duplicatePosition = (0 until rows.length()).firstOrNull { index ->
+            val row = rows.getJSONObject(index)
+            row.optString("ruleId") == input.ruleId && safeLong(row, "position") == input.position && row.optString("id") != input.id
+        }
+        require(duplicatePosition == null) { "Já existe outra exceção para esta ocorrência." }
+        val encoded = recurrenceExceptionJson(input)
+        val index = (0 until rows.length()).firstOrNull { rows.getJSONObject(it).optString("id") == input.id }
+        if (index == null) rows.put(encoded) else rows.put(index, encoded)
+    }
+
     private fun safeSum(values: Iterable<Long>): Long = Exact.safe(values.fold(BigInteger.ZERO) { total, value -> total + BigInteger.valueOf(value) })
 
     private fun executeAuditedMutation(
@@ -742,9 +1479,132 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         .put("id", input.id).put("name", input.name).put("amountMinor", input.amountMinor)
         .apply { input.accountId?.let { put("accountId", it) } }
 
+    private fun categoryJson(input: CategoryInput): JSONObject = JSONObject()
+        .put("id", input.id).put("name", input.name).put("type", input.type ?: "custom")
+
+    private fun cardJson(input: CardInput): JSONObject = JSONObject()
+        .put("id", input.id).put("name", input.name)
+
+    private fun acquisitionPlanJson(input: AcquisitionPlanInput): JSONObject = JSONObject()
+        .put("id", input.id).put("title", input.title).put("currency", "BRL")
+        .put("estimatedMinor", input.estimatedMinor ?: JSONObject.NULL)
+        .put("targetMinor", input.targetMinor ?: JSONObject.NULL)
+        .put("notes", input.notes).put("projectId", input.projectId ?: JSONObject.NULL)
+        .put("convertedOperationId", input.convertedOperationId ?: JSONObject.NULL)
+
+    private fun toolJson(input: ToolInput): JSONObject = JSONObject()
+        .put("id", input.id).put("name", input.name).put("operationId", input.operationId)
+        .put("attributedMinor", input.attributedMinor).put("residualMinor", input.residualMinor).put("uses", input.uses)
+
     private fun projectJson(input: ProjectInput): JSONObject = JSONObject()
         .put("id", input.id).put("name", input.name).put("description", input.description)
         .put("effectiveFrom", input.effectiveFrom).put("closedOn", JSONObject.NULL)
+
+    private fun projectEditJson(input: ProjectEditInput): JSONObject = JSONObject()
+        .put("id", input.id).put("name", input.name).put("description", input.description)
+
+    private fun recurrenceExceptionJson(input: RecurrenceException): JSONObject = JSONObject()
+        .put("id", input.id)
+        .put("ruleId", input.ruleId)
+        .put("position", input.position)
+        .put("action", input.action.name.lowercase(Locale.ROOT))
+        .put("date", input.date ?: JSONObject.NULL)
+        .put("amountMinor", input.amountMinor ?: JSONObject.NULL)
+        .put("title", input.title ?: JSONObject.NULL)
+
+    private fun recurrenceRuleJson(input: RecurrenceRule): JSONObject {
+        val json = JSONObject()
+            .put("id", input.id)
+            .put("title", input.title)
+            .put("version", input.version)
+            .put("kind", input.kind.name.lowercase(Locale.ROOT).replace('_', '-'))
+            .put("anchorOn", input.anchorOn)
+            .put("interval", input.interval)
+            .put("endOn", input.endOn ?: JSONObject.NULL)
+            .put("count", input.count ?: JSONObject.NULL)
+            .put("shortMonthPolicy", input.shortMonthPolicy.name.lowercase(Locale.ROOT).replace('_', '-'))
+            .put("canceledFrom", input.canceledFrom ?: JSONObject.NULL)
+            .put("contractual", input.contractual)
+            .put("amountMinor", input.amountMinor)
+            .put("direction", input.direction.name.lowercase(Locale.ROOT))
+            .put("accountId", input.accountId ?: JSONObject.NULL)
+            .put("categoryId", input.categoryId ?: JSONObject.NULL)
+            .put("projectId", input.projectId ?: JSONObject.NULL)
+            .put("lastCompletedOn", input.lastCompletedOn ?: JSONObject.NULL)
+            .put("completedCount", input.completedCount)
+            .put("conditionNote", input.conditionNote ?: JSONObject.NULL)
+            .put("revisions", JSONArray().apply {
+                input.revisions.forEach { revision -> put(JSONObject()
+                    .put("fromPosition", revision.fromPosition)
+                    .put("amountMinor", revision.amountMinor)
+                    .put("title", revision.title)) }
+            })
+        input.simpleTemplate?.let { json.put("simpleTemplate", movementJson(it)) }
+        return json
+    }
+
+    private fun recurrenceRuleFromJson(row: JSONObject): RecurrenceRule {
+        val revisions = if (!row.has("revisions") || row.isNull("revisions")) emptyList() else {
+            val values = row.getJSONArray("revisions")
+            (0 until values.length()).map { index ->
+                val revision = values.getJSONObject(index)
+                RecurrenceRevision(safeLong(revision, "fromPosition"), safeLong(revision, "amountMinor"), revision.getString("title"))
+            }
+        }
+        val shortMonth = row.getString("shortMonthPolicy").uppercase(Locale.ROOT).replace('-', '_')
+        return RecurrenceRule(
+            id = row.getString("id"), title = row.getString("title"), version = safeLong(row, "version"),
+            kind = RecurrenceKind.valueOf(row.getString("kind").uppercase(Locale.ROOT).replace('-', '_')),
+            anchorOn = row.getString("anchorOn"), interval = safeLong(row, "interval"),
+            endOn = nullableString(row, "endOn"), count = nullableLong(row, "count"),
+            shortMonthPolicy = ShortMonthPolicy.valueOf(shortMonth), canceledFrom = nullableString(row, "canceledFrom"),
+            contractual = row.getBoolean("contractual"), amountMinor = safeLong(row, "amountMinor"),
+            direction = Direction.valueOf(row.getString("direction").uppercase(Locale.ROOT)),
+            accountId = nullableString(row, "accountId"), categoryId = nullableString(row, "categoryId"),
+            projectId = nullableString(row, "projectId"), lastCompletedOn = nullableString(row, "lastCompletedOn"),
+            completedCount = safeLong(row, "completedCount"), conditionNote = nullableString(row, "conditionNote"),
+            simpleTemplate = if (!row.has("simpleTemplate") || row.isNull("simpleTemplate")) null else parseMovement(row.getJSONObject("simpleTemplate")),
+            revisions = revisions,
+        )
+    }
+
+    private fun recurrenceExceptionFromJson(row: JSONObject): RecurrenceException = RecurrenceException(
+        id = row.getString("id"), ruleId = row.getString("ruleId"), position = safeLong(row, "position"),
+        action = ExceptionAction.valueOf(row.getString("action").uppercase(Locale.ROOT).replace('-', '_')),
+        date = nullableString(row, "date"), amountMinor = nullableLong(row, "amountMinor"), title = nullableString(row, "title"),
+    )
+
+    private fun parseMovement(row: JSONObject): Movement = Movement(
+        id = row.getString("id"), title = row.getString("title"),
+        direction = Direction.valueOf(row.getString("direction").uppercase(Locale.ROOT)),
+        moneyType = br.com.myfinance.domain.MoneyType.valueOf(row.getString("moneyType").uppercase(Locale.ROOT)),
+        currency = row.optString("currency", "BRL"),
+        amountMinor = safeLong(row, "amountMinor"),
+        nature = Nature.valueOf(row.getString("nature").uppercase(Locale.ROOT)),
+        occurredOn = nullableString(row, "occurredOn"), expectedOn = nullableString(row, "expectedOn"),
+        plannedSettlementOn = nullableString(row, "plannedSettlementOn"), settledOn = nullableString(row, "settledOn"),
+        occurredTime = nullableString(row, "occurredTime"), settledTime = nullableString(row, "settledTime"),
+        cardId = nullableString(row, "cardId"), projectId = nullableString(row, "projectId"),
+        paymentMethod = nullableString(row, "paymentMethod")?.let { br.com.myfinance.domain.PaymentMethod.valueOf(it.uppercase(Locale.ROOT).replace('-', '_')) },
+        flowKind = nullableString(row, "flowKind")?.let { br.com.myfinance.domain.FlowKind.valueOf(it.uppercase(Locale.ROOT).replace('-', '_')) },
+        displayOn = nullableString(row, "displayOn"),
+        accountId = nullableString(row, "accountId"), categoryId = nullableString(row, "categoryId"),
+        recurrenceKey = nullableString(row, "recurrenceKey"),
+    )
+
+    private fun investmentAssetJson(input: InvestmentAssetInput): JSONObject = JSONObject()
+        .put("id", input.id).put("name", input.name).put("marketUnitPriceMinor", input.marketUnitPriceMinor)
+        .put("valuedOn", input.valuedOn)
+
+    private fun investmentTradeJson(input: InvestmentTradeInput): JSONObject = JSONObject()
+        .put("id", input.id).put("assetId", input.assetId).put("kind", input.kind.value)
+        .put("quantity", input.quantity).put("amountMinor", input.amountMinor)
+        .put("costBasisMinor", input.costBasisMinor).put("accountId", input.accountId)
+        .put("occurredOn", input.occurredOn)
+
+    private fun budgetJson(input: BudgetInput): JSONObject = JSONObject()
+        .put("id", input.id).put("categoryId", input.categoryId).put("month", input.month)
+        .put("amountMinor", input.amountMinor)
 
     private fun stockItemJson(input: StockItemInput): JSONObject = JSONObject()
         .put("id", input.id).put("name", input.name).put("unit", input.unit)
@@ -853,6 +1713,11 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
     private fun movementHasOperation(book: JSONObject, id: String): Boolean = findById(book.getJSONArray("operations"), id) != null
     private fun ruleIdIsFresh(rules: JSONArray, id: String): Boolean = id.isNotBlank() && findById(rules, id) == null
     private fun nullableString(row: JSONObject, key: String): String? = if (!row.has(key) || row.isNull(key)) null else row.getString(key)
+    private fun nullableLong(row: JSONObject, key: String): Long? = if (!row.has(key) || row.isNull(key)) null else safeLong(row, key)
+    private fun rows(book: JSONObject, table: String): List<JSONObject> {
+        val values = book.getJSONArray(table)
+        return (0 until values.length()).map { values.getJSONObject(it) }
+    }
     private fun findById(rows: JSONArray, id: String): JSONObject? = (0 until rows.length()).firstNotNullOfOrNull { index ->
         rows.getJSONObject(index).takeIf { it.optString("id") == id }
     }
@@ -891,12 +1756,59 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         private val TIMESTAMP_PATTERN = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$")
         private val UTC_MILLIS = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
         private val STOCK_UNITS = setOf("kg", "g", "un", "L", "mL", "m")
+        private val CATEGORY_TYPES = setOf("project", "unexpected", "leisure", "recurring", "extra", "custom")
+        private val SAFE_HORIZONS = setOf("next-income", "30-days", "90-days")
+    }
+
+    private fun putById(rows: JSONArray, value: JSONObject) {
+        val id = value.optString("id")
+        require(id.isNotBlank()) { "Informe o identificador do registro." }
+        for (index in 0 until rows.length()) {
+            if (rows.getJSONObject(index).optString("id") == id) {
+                rows.put(index, value)
+                return
+            }
+        }
+        rows.put(value)
     }
 }
 
 data class CommandContext(val requestId: String, val today: String, val recordedAt: String, val reason: String? = null)
 
 data class ProjectInput(val id: String, val name: String, val description: String, val effectiveFrom: String)
+data class ProjectEditInput(val id: String, val name: String, val description: String)
+data class CategoryInput(val id: String, val name: String, val type: String? = "custom")
+data class CardInput(val id: String, val name: String)
+data class AcquisitionPlanInput(
+    val id: String,
+    val title: String,
+    val estimatedMinor: Long?,
+    val targetMinor: Long?,
+    val notes: String,
+    val projectId: String?,
+    val convertedOperationId: String? = null,
+)
+data class ToolInput(
+    val id: String,
+    val name: String,
+    val operationId: String,
+    val attributedMinor: Long,
+    val residualMinor: Long,
+    val uses: Long,
+)
+data class BudgetInput(val id: String, val categoryId: String, val month: String, val amountMinor: Long)
+data class InvestmentAssetInput(val id: String, val name: String, val marketUnitPriceMinor: Long, val valuedOn: String)
+data class InvestmentTradeInput(
+    val id: String,
+    val assetId: String,
+    val kind: InvestmentTradeKind,
+    val quantity: Long,
+    val amountMinor: Long,
+    val costBasisMinor: Long,
+    val accountId: String,
+    val occurredOn: String,
+)
+enum class InvestmentTradeKind(val value: String) { BUY("buy"), SELL("sell") }
 data class StockItemInput(val id: String, val name: String, val unit: String)
 data class StockLotInput(val id: String, val itemId: String, val operationId: String, val quantity: Long, val costMinor: Long, val acquiredOn: String)
 data class StockUseInput(val id: String, val itemId: String, val quantity: Long, val occurredOn: String, val projectId: String?, val kind: String)
@@ -942,6 +1854,10 @@ data class SettlementInput(
 
 enum class RefundStatus(val value: String) {
     PENDING("pending"), RECEIVED("received"), CANCELLED("cancelled"),
+}
+
+enum class RecurrenceScope(val value: String) {
+    THIS("this"), FUTURE("future"), PENDING("pending"), RULE("rule"),
 }
 
 enum class RefundDestination(val value: String) {
