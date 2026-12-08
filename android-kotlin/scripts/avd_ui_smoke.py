@@ -28,6 +28,22 @@ class SmokeFailure(RuntimeError):
     pass
 
 
+MONTH_NAMES_PT_BR = (
+    "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+)
+
+
+def month_at_offset(value: dt.date, offset: int) -> dt.date:
+    absolute_month = value.year * 12 + value.month - 1 + offset
+    year, zero_based_month = divmod(absolute_month, 12)
+    return dt.date(year, zero_based_month + 1, 1)
+
+
+def month_distance(start: dt.date, end: dt.date) -> int:
+    return (end.year - start.year) * 12 + end.month - start.month
+
+
 class UiSmoke:
     def __init__(self, adb: str, serial: str, timeout: int) -> None:
         self.adb = adb
@@ -67,7 +83,7 @@ class UiSmoke:
 
     @staticmethod
     def value(node: ET.Element) -> str:
-        return node.attrib.get("text", "") or node.attrib.get("content-desc", "")
+        return (node.attrib.get("text", "") or node.attrib.get("content-desc", "")).replace("\u00a0", " ")
 
     def nodes(self) -> tuple[list[ET.Element], dict[ET.Element, ET.Element]]:
         root = self.hierarchy()
@@ -179,6 +195,31 @@ class UiSmoke:
         x, y = self.center(node)
         self.shell("input", "tap", str(x), str(y))
 
+    def tap_list_item(self, needle: str) -> None:
+        node, parents = self.find(needle)
+        ancestor = parents.get(node)
+        is_list_item = False
+        while ancestor is not None:
+            if ancestor.attrib.get("class") == "android.widget.ListView":
+                is_list_item = True
+                break
+            ancestor = parents.get(ancestor)
+        if not is_list_item:
+            raise SmokeFailure(f"UI text '{needle}' is not an Android list item during {self.step}.")
+        left, top, right, bottom = self.bounds(node)
+        if right <= 0 or bottom <= 0 or left >= self.width or top >= self.height:
+            raise SmokeFailure(f"Android list item '{needle}' is outside the screen during {self.step}.")
+        self.tap(node)
+
+    def tap_repeated(self, needle: str, count: int, interval: float = 0.25) -> None:
+        if count <= 0:
+            return
+        node, _ = self.find(needle)
+        x, y = self.center(node)
+        for _ in range(count):
+            self.shell("input", "tap", str(x), str(y))
+            time.sleep(interval)
+
     def input_point(self, x: int, y: int) -> tuple[int, int]:
         return x, y
 
@@ -191,10 +232,23 @@ class UiSmoke:
                 node = None
                 parents = {}
             if node is not None:
+                target = node
+                chain: list[str] = []
                 while node.attrib.get("clickable") != "true" and node in parents:
+                    chain.append(
+                        f"{node.attrib.get('class', '?')}:{self.value(node)!r}"
+                        f"@{node.attrib.get('bounds', '?')}"
+                    )
                     node = parents[node]
                 if node.attrib.get("clickable") != "true":
-                    raise SmokeFailure(f"UI text is not inside a clickable control during {self.step}.")
+                    chain.append(
+                        f"{node.attrib.get('class', '?')}:{self.value(node)!r}"
+                        f"@{node.attrib.get('bounds', '?')}"
+                    )
+                    raise SmokeFailure(
+                        f"UI text '{self.value(target)}' is not inside a clickable control during {self.step}; "
+                        f"accessibility chain: {' > '.join(chain)}."
+                    )
                 last_bounds = str(self.bounds(node))
                 top, bottom, viewport_top, viewport_bottom = self.control_viewport(node)
                 if top >= viewport_top and bottom <= viewport_bottom:
@@ -394,11 +448,28 @@ class UiSmoke:
         return min(controls.values(), key=lambda node: self.bounds(node)[1])
 
     def button_text_after_label(self, label: str) -> str:
-        button = self.date_control_after_label(label)
-        text = next((self.value(node) for node in button.iter() if self.value(node)), "")
-        if not text:
-            raise SmokeFailure(f"Date button text was not found during {self.step}.")
-        return text
+        for attempt in range(12):
+            try:
+                button = self.date_control_after_label(label)
+            except SmokeFailure:
+                if attempt == 11:
+                    raise
+                self.scroll_form()
+                time.sleep(0.25)
+                continue
+            top, bottom, viewport_top, viewport_bottom = self.control_viewport(button)
+            if top < viewport_top:
+                self.scroll_form_down()
+                time.sleep(0.25)
+                continue
+            if bottom > viewport_bottom:
+                self.scroll_form()
+                time.sleep(0.25)
+                continue
+            text = next((self.value(node) for node in button.iter() if self.value(node)), "")
+            if text:
+                return text
+        raise SmokeFailure(f"Date button following '{label}' stayed outside the visible area during {self.step}.")
 
     def type_field(self, label: str, value: str, password: bool = False) -> None:
         print(f"[{self.step}] entering field {label}", flush=True)
@@ -448,22 +519,25 @@ class UiSmoke:
         if focused_field.attrib.get("focused") != "true":
             raise SmokeFailure(f"Field '{label}' did not receive focus during {self.step}.")
         if password:
-            time.sleep(0.8)
-            focused_field = self.field(label)
-            if focused_field.attrib.get("focused") != "true":
-                raise SmokeFailure(f"Password field did not receive focus during {self.step}.")
-            nodes, parents = self.nodes()
-            focused = next((node for node in nodes if node.attrib.get("focused") == "true" and node.attrib.get("class") == "android.widget.EditText"), None)
-            if focused is None:
-                raise SmokeFailure(f"Password field did not remain focused during {self.step}.")
-            scroll = parents.get(focused)
-            while scroll is not None and scroll.attrib.get("class") != "android.widget.ScrollView":
-                scroll = parents.get(scroll)
-            if scroll is not None:
-                field_bottom = self.bounds(focused)[3]
-                viewport_bottom = self.bounds(scroll)[3]
-                if field_bottom > viewport_bottom:
-                    raise SmokeFailure(f"Focused password field is covered by the keyboard during {self.step}.")
+            deadline = time.monotonic() + 2
+            field_visible = False
+            while time.monotonic() < deadline:
+                focused_field = self.field(label)
+                if focused_field.attrib.get("focused") != "true":
+                    raise SmokeFailure(f"Password field did not receive focus during {self.step}.")
+                nodes, parents = self.nodes()
+                focused = next((node for node in nodes if node.attrib.get("focused") == "true" and node.attrib.get("class") == "android.widget.EditText"), None)
+                if focused is None:
+                    raise SmokeFailure(f"Password field did not remain focused during {self.step}.")
+                scroll = parents.get(focused)
+                while scroll is not None and scroll.attrib.get("class") != "android.widget.ScrollView":
+                    scroll = parents.get(scroll)
+                if scroll is None or self.bounds(focused)[3] <= self.bounds(scroll)[3]:
+                    field_visible = True
+                    break
+                time.sleep(0.25)
+            if not field_visible:
+                raise SmokeFailure(f"Focused password field is covered by the keyboard during {self.step}.")
         self.shell("input", "text", value)
 
     def replace_field(self, label: str, value: str) -> None:
@@ -614,8 +688,19 @@ def main() -> int:
         if smoke.button_text_after_label("Data do pagamento/recebimento") != payment_label:
             raise SmokeFailure("The manual payment date was not retained.")
         smoke.tap_text("Mensal")
+        first_series_month = month_at_offset(fact_date, 1)
+        initial_end_month = max(month_at_offset(today, 1), first_series_month)
+        final_series_month = month_at_offset(fact_date, 35)
         smoke.tap_text("Repetir mensalmente até", contains=True)
+        smoke.wait_for("OK")
+        month_steps = month_distance(initial_end_month, final_series_month)
+        smoke.tap_repeated("Next month", month_steps)
+        # The platform DatePicker renders the month heading visually but omits
+        # it from the accessibility tree; selecting day 1 commits that month.
+        smoke.tap_text("1")
         smoke.tap_text("OK")
+        final_month_label = f"Repetir mensalmente até {MONTH_NAMES_PT_BR[final_series_month.month - 1]} {final_series_month.year}"
+        smoke.wait_for(final_month_label)
         smoke.tap_text("Salvar movimentação")
         smoke.step = "finding saved movement"
         smoke.wait_for("ui-smoke-recurring")
@@ -635,7 +720,9 @@ def main() -> int:
         smoke.tap_text("Desbloquear com senha")
         smoke.step = "opening home after unlock"
         smoke.wait_for("Início", timeout=120)
+        smoke.step = "opening movements after unlock"
         smoke.tap_text("Mov.")
+        smoke.step = "finding original movement after unlock"
         if fact_date.month != today.month or fact_date.year != today.year:
             smoke.tap_text("‹")
         smoke.wait_for("ui-smoke-recurring")
@@ -643,13 +730,31 @@ def main() -> int:
         date_line = next((smoke.value(node) for node in rows if "Fato:" in smoke.value(node) and "Caixa:" in smoke.value(node)), "")
         if fact_label not in date_line or payment_label not in date_line:
             raise SmokeFailure("Restarted movement did not preserve the distinct fact and payment dates.")
+        smoke.step = "opening next month forecast"
         smoke.tap_text("›")
         smoke.wait_for("ui-smoke-recurring")
+        smoke.step = "opening recurring occurrence actions"
         smoke.tap_text("Ações da série")
         smoke.wait_for("Cancelar todas as pendentes conhecidas")
-        smoke.hide_keyboard()
+        smoke.tap_list_item("Pular somente esta ocorrência")
+        smoke.wait_for("Pular esta ocorrência?")
+        smoke.tap_text("Pular somente esta ocorrência")
+        smoke.wait_for("Somente esta previsão foi pulada.")
+        smoke.wait_for("Nenhuma movimentação neste mês.")
+        smoke.tap_text("‹")
+        smoke.wait_for("ui-smoke-recurring")
+        smoke.tap_text("›")
+        smoke.wait_for("Nenhuma movimentação neste mês.")
+        smoke.step = "verifying a later monthly occurrence survived the skip"
+        smoke.tap_text("›")
+        smoke.wait_for("ui-smoke-recurring")
+        smoke.tap_repeated("›", 33, interval=0.2)
+        smoke.step = "verifying the 36th inclusive occurrence"
+        smoke.wait_for("ui-smoke-recurring")
+        smoke.tap_text("›")
+        smoke.step = "verifying recurrence ends after 36 months"
+        smoke.wait_for("Nenhuma movimentação neste mês.")
         smoke.step = "cleanup of synthetic test profile"
-        smoke.command("shell", "input", "keyevent", "4")
         smoke.command("shell", "am", "force-stop", PACKAGE)
         smoke.shell("pm", "clear", PACKAGE)
         print("AVD_UI_SMOKE_PASSED")

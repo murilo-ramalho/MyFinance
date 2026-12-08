@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -30,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -45,12 +48,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
@@ -122,8 +125,6 @@ import br.com.myfinance.domain.SafeSpendEstimate
 import br.com.myfinance.domain.SafeSpendScenario
 import br.com.myfinance.domain.ShortMonthPolicy
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.math.BigInteger
@@ -807,8 +808,9 @@ class MainActivity : FragmentActivity() {
         position: Long,
         occurrenceOn: String?,
         legalReleaseConfirmed: Boolean,
+        simpleOccurrenceSkip: Boolean = false,
     ) = persistBookMutation(
-        when (scope) {
+        if (simpleOccurrenceSkip && scope == RecurrenceScope.THIS) "Somente esta previsão foi pulada." else when (scope) {
             RecurrenceScope.THIS -> "Somente a ocorrência selecionada foi cancelada; pagamentos históricos foram preservados."
             RecurrenceScope.FUTURE -> "A série foi encerrada a partir da ocorrência escolhida; o histórico foi preservado."
             RecurrenceScope.PENDING -> "Ocorrências pendentes conhecidas foram canceladas; a regra continua ativa."
@@ -817,6 +819,7 @@ class MainActivity : FragmentActivity() {
         occurrenceOn,
         when {
             legalReleaseConfirmed -> "Dispensa das obrigações da recorrência confirmada pelo usuário"
+            simpleOccurrenceSkip && scope == RecurrenceScope.THIS -> "Ocorrência mensal pulada pelo usuário"
             scope == RecurrenceScope.PENDING -> "Ocorrências pendentes da recorrência canceladas pelo usuário"
             else -> "Ocorrências futuras da recorrência canceladas pelo usuário"
         },
@@ -967,8 +970,9 @@ class MainActivity : FragmentActivity() {
             showFormMessage("Não há ocorrências pendentes salvas ou exceções editadas para cancelar.")
             return
         }
+        val simpleOccurrenceSkip = simple && scope == RecurrenceScope.THIS && virtualSelected && !rule.optBoolean("contractual")
         val scopeDescription = when (scope) {
-            RecurrenceScope.THIS -> "Somente esta ocorrência será cancelada."
+            RecurrenceScope.THIS -> if (simpleOccurrenceSkip) "Somente esta previsão mensal será pulada." else "Somente esta ocorrência será cancelada."
             RecurrenceScope.FUTURE -> "Esta ocorrência e as próximas serão canceladas; a regra será encerrada a partir daqui."
             RecurrenceScope.PENDING -> "As ocorrências pendentes conhecidas serão canceladas; a regra continua ativa."
             RecurrenceScope.RULE -> "A geração futura da regra será encerrada."
@@ -978,7 +982,10 @@ class MainActivity : FragmentActivity() {
             append("\n\n")
             append("Ocorrências selecionadas: $forecastCount previsão(ões) e $commitmentCount compromisso(s). ")
             append("Parcelas preservadas: $fullyPaid totalmente pagas e $partiallyPaid parcialmente pagas.")
-            if (virtualSelected) append("\nEsta ocorrência ainda é uma previsão virtual e será marcada como exceção sem criar pagamento.")
+            if (virtualSelected) append(
+                if (simpleOccurrenceSkip) "\nEsta previsão será marcada como pulada sem criar pagamento."
+                else "\nEsta ocorrência ainda é uma previsão virtual e será marcada como exceção sem criar pagamento."
+            )
             if (scope == RecurrenceScope.FUTURE || scope == RecurrenceScope.RULE) {
                 append("\nPrevisões virtuais futuras também deixarão de ser geradas.")
             }
@@ -992,15 +999,19 @@ class MainActivity : FragmentActivity() {
         val legalReleaseConfirmed = rule.optBoolean("contractual") || commitmentCount > 0
         android.app.AlertDialog.Builder(this)
             .setTitle(when (scope) {
-                RecurrenceScope.THIS -> "Cancelar esta ocorrência?"
+                RecurrenceScope.THIS -> if (simpleOccurrenceSkip) "Pular esta ocorrência?" else "Cancelar esta ocorrência?"
                 RecurrenceScope.FUTURE -> "Cancelar esta e as próximas?"
                 RecurrenceScope.PENDING -> "Cancelar pendências conhecidas?"
                 RecurrenceScope.RULE -> "Encerrar a regra inteira?"
             })
             .setMessage(detail)
             .setNegativeButton("Voltar", null)
-            .setPositiveButton(if (legalReleaseConfirmed) "Confirmar dispensa" else "Confirmar cancelamento") { _, _ ->
-                cancelRecurrenceFrom(ruleId, scope, position, occurrenceOn, legalReleaseConfirmed)
+            .setPositiveButton(when {
+                legalReleaseConfirmed -> "Confirmar dispensa"
+                simpleOccurrenceSkip -> "Pular somente esta ocorrência"
+                else -> "Confirmar cancelamento"
+            }) { _, _ ->
+                cancelRecurrenceFrom(ruleId, scope, position, occurrenceOn, legalReleaseConfirmed, simpleOccurrenceSkip)
             }
             .show()
     }
@@ -3593,8 +3604,17 @@ private fun InputField(
     isPassword: Boolean = false,
 ) {
     val requester = remember { BringIntoViewRequester() }
-    val scope = rememberCoroutineScope()
-    var bringIntoViewJob by remember { mutableStateOf<Job?>(null) }
+    var isFocused by remember { mutableStateOf(false) }
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    LaunchedEffect(isFocused, imeVisible) {
+        if (isFocused) {
+            requester.bringIntoView()
+            if (imeVisible) {
+                kotlinx.coroutines.delay(300)
+                requester.bringIntoView()
+            }
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         BasicText(label, style = TextStyle(fontSize = 14.sp, color = Muted))
         BasicTextField(
@@ -3606,16 +3626,7 @@ private fun InputField(
             visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Next),
             modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester)
-                .onFocusEvent { state ->
-                    bringIntoViewJob?.cancel()
-                    if (state.isFocused) {
-                        bringIntoViewJob = scope.launch {
-                            requester.bringIntoView()
-                            delay(350)
-                            requester.bringIntoView()
-                        }
-                    }
-                }
+                .onFocusEvent { state -> isFocused = state.isFocused }
                 .border(1.dp, Border, RoundedCornerShape(10.dp)).padding(horizontal = 14.dp, vertical = 16.dp),
             decorationBox = { inner ->
                 Box {
