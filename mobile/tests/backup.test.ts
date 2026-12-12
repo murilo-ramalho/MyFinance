@@ -4,6 +4,8 @@ import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:cryp
 import { encryptBook, decryptBook, decryptEnvelope, encryptEnvelope, SCRYPT_PROFILE, type CryptoProvider } from '../src/security/envelope.ts';
 import { createDemoBook } from '../src/demo/demoData.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
+import { BOOK_TABLES, validateBook } from '../src/domain/bookCommands.ts';
+import { createCompleteMigrationBook } from './fixtures/completeMigrationBook.ts';
 
 const crypto: CryptoProvider = {
   randomBytes: (length) => randomBytes(length),
@@ -30,6 +32,20 @@ test('authenticated backup restores relationships and audit using only its recov
   assert.ok(!serialized.includes(book.movements[0].title));
   const newDevice = new FinanceStore(restored);
   assert.deepEqual(newDevice.snapshot(), book);
+});
+
+test('complete migration fixture survives authenticated backup with every persisted collection populated', async () => {
+  const book = createCompleteMigrationBook('2026-12', '2026-12-12');
+  validateBook(book);
+  for (const table of BOOK_TABLES) assert.ok(book[table].length > 0, `${table} must be represented in the migration fixture`);
+  for (const table of ['baselineMovements', 'audit', 'requests'] as const) {
+    assert.ok(book[table].length > 0, `${table} must be represented in the migration fixture`);
+  }
+
+  const serialized = await encryptBook(book, recovery, crypto);
+  const restored = await decryptBook(serialized, recovery, crypto);
+  assert.deepEqual(restored, book);
+  assert.deepEqual(new FinanceStore(restored).snapshot(), book);
 });
 
 test('wrong passwords and tampered ciphertext, tag or authenticated header are rejected before restore', async () => {

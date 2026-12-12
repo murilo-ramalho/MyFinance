@@ -26,6 +26,21 @@ test('formats positive and negative minor units for display', () => {
   assert.equal(brlInputFromMinor(123456), '1234,56');
 });
 
+test('formats each cent exactly near the safe integer limit', () => {
+  const formatExact = (minor: number) => {
+    const absolute = BigInt(Math.abs(minor));
+    const whole = (absolute / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    const cents = (absolute % 100n).toString().padStart(2, '0');
+    return `${minor < 0 ? '-' : ''}R$\u00a0${whole},${cents}`;
+  };
+
+  for (let offset = 0; offset < 1000; offset += 1) {
+    const minor = Number.MAX_SAFE_INTEGER - offset;
+    assert.equal(formatBrl(minor), formatExact(minor), `positive centavos at offset ${offset}`);
+    assert.equal(formatBrl(-minor), formatExact(-minor), `negative centavos at offset ${offset}`);
+  }
+});
+
 test('refuses unsafe display values and invalid editable amounts', () => {
   assert.throws(() => formatBrl(Number.MAX_SAFE_INTEGER + 1), RangeError);
   assert.throws(() => brlInputFromMinor(0), RangeError);
@@ -34,9 +49,12 @@ test('refuses unsafe display values and invalid editable amounts', () => {
 });
 
 test('parses every cent exactly near the safe integer limit', () => {
-  for (let offset = 0; offset < 100; offset += 1) {
+  for (let offset = 0; offset < 1000; offset += 1) {
     const minor = Number.MAX_SAFE_INTEGER - offset;
-    assert.equal(parseBrlToMinor(brlInputFromMinor(minor)), minor);
+    const expected = BigInt(minor);
+    const expectedInput = `${expected / 100n},${String(expected % 100n).padStart(2, '0')}`;
+    assert.equal(brlInputFromMinor(minor), expectedInput, `editable amount at offset ${offset}`);
+    assert.equal(parseBrlToMinor(brlInputFromMinor(minor)), minor, `round-trip at offset ${offset}`);
   }
   assert.equal(parseBrlToMinor('90071992547409,92'), null);
 });

@@ -179,7 +179,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                 obligation.put("amountMinor", revisedAmounts[index])
             }
 
-            operation.put("title", input.title.trim())
+            operation.put("title", input.title)
                 .put("amountMinor", input.amountMinor)
                 .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
                 .put("expectedOn", input.expectedOn ?: JSONObject.NULL)
@@ -304,14 +304,14 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
     ) { next ->
         require(input.type in CATEGORY_TYPES) { "Tipo de categoria inválido." }
         require(input.id.isNotBlank() && input.name.isNotBlank()) { "Informe o nome da categoria." }
-        putById(next.getJSONArray("categories"), categoryJson(input.copy(name = input.name.trim())))
+        putById(next.getJSONArray("categories"), categoryJson(input))
     }
 
     fun saveCard(input: CardInput, context: CommandContext): JSONObject = executeAuditedMutation(
         "save-card", "cartão", JSONObject().put("kind", "save-card").put("card", cardJson(input)), context,
     ) { next ->
         require(input.id.isNotBlank() && input.name.isNotBlank()) { "Informe o nome do cartão." }
-        putById(next.getJSONArray("cards"), cardJson(input.copy(name = input.name.trim())))
+        putById(next.getJSONArray("cards"), cardJson(input))
     }
 
     fun saveAcquisitionPlan(input: AcquisitionPlanInput, context: CommandContext): JSONObject = executeAuditedMutation(
@@ -325,7 +325,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         require(existing == null || nullableString(existing, "convertedOperationId") == input.convertedOperationId) {
             "O vínculo da aquisição convertida não pode ser removido."
         }
-        putById(next.getJSONArray("plans"), acquisitionPlanJson(input.copy(title = input.title.trim(), notes = input.notes.trim())))
+        putById(next.getJSONArray("plans"), acquisitionPlanJson(input))
     }
 
     fun convertPlan(planId: String, input: OperationInput, context: CommandContext): JSONObject =
@@ -347,7 +347,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         require(existing == null || existing.optString("operationId") == input.operationId) {
             "A compra de origem da ferramenta não pode ser trocada."
         }
-        putById(next.getJSONArray("tools"), toolJson(input.copy(name = input.name.trim())))
+        putById(next.getJSONArray("tools"), toolJson(input))
     }
 
     fun recordToolUse(toolId: String, count: Long, context: CommandContext): JSONObject = executeAuditedMutation(
@@ -507,7 +507,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             Exact.requireSafe(input.marketUnitPriceMinor)
             require(input.marketUnitPriceMinor >= 0) { "O preço de mercado não pode ser negativo." }
             val assets = next.getJSONArray("assets")
-            val asset = investmentAssetJson(input.copy(name = input.name.trim()))
+            val asset = investmentAssetJson(input)
             val existingIndex = (0 until assets.length()).firstOrNull { assets.getJSONObject(it).optString("id") == input.id }
             if (existingIndex == null) assets.put(asset) else assets.put(existingIndex, asset)
         }
@@ -556,7 +556,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                 }
                 require(!hasLots) { "Não altere a unidade de um estoque com compras registradas." }
             }
-            val item = stockItemJson(input.copy(name = input.name.trim()))
+            val item = stockItemJson(input)
             val index = (0 until items.length()).firstOrNull { items.getJSONObject(it).optString("id") == input.id }
             if (index == null) items.put(item) else items.put(index, item)
         }
@@ -598,7 +598,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                 }
             }
             val costs = next.getJSONArray("productionCosts")
-            val cost = productionCostJson(input.copy(title = input.title.trim()))
+            val cost = productionCostJson(input)
             val index = (0 until costs.length()).firstOrNull { costs.getJSONObject(it).optString("id") == input.id }
             if (index == null) costs.put(cost) else costs.put(index, cost)
         }

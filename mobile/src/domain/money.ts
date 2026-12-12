@@ -22,10 +22,11 @@ export function formatBrl(minor: number): string {
     throw new RangeError('Money must be represented as safe integer centavos.');
   }
 
-  return new Intl.NumberFormat('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  }).format(minor / 100);
+  const digits = String(Math.abs(minor));
+  const wholeDigits = digits.slice(0, -2) || '0';
+  const groupedWhole = wholeDigits.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  const cents = digits.slice(-2).padStart(2, '0');
+  return `${minor < 0 ? '-' : ''}R$\u00a0${groupedWhole},${cents}`;
 }
 
 /** Returns an editable Brazilian amount string without a currency marker. */
@@ -34,7 +35,7 @@ export function brlInputFromMinor(minor: number): string {
     throw new RangeError('Money must be a positive safe integer number of centavos.');
   }
 
-  const whole = Math.trunc(minor / 100);
-  const cents = String(minor % 100).padStart(2, '0');
-  return `${whole},${cents}`;
+  const digits = String(minor);
+  const whole = digits.slice(0, -2) || '0';
+  return `${whole},${digits.slice(-2).padStart(2, '0')}`;
 }

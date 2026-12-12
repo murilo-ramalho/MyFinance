@@ -171,6 +171,51 @@ class UiSmoke:
         except (ValueError, IndexError) as exc:
             raise SmokeFailure(f"UI control has no usable bounds during {self.step}.") from exc
 
+    def assert_accessible_target(
+        self,
+        label: str,
+        role_class: str,
+        *,
+        selected: bool | None = None,
+        min_size_dp: int = 48,
+    ) -> None:
+        nodes, _ = self.nodes()
+        matches = [
+            node for node in nodes
+            if self.value(node) == label and node.attrib.get("class") == role_class
+        ]
+        if not matches:
+            exposed = [
+                f"{node.attrib.get('class', '?')}:{self.value(node)}:"
+                f"clickable={node.attrib.get('clickable', 'false')}:"
+                f"checkable={node.attrib.get('checkable', 'false')}:"
+                f"checked={node.attrib.get('checked', 'false')}:"
+                f"selected={node.attrib.get('selected', 'false')}"
+                for node in nodes if self.value(node) == label
+            ]
+            raise SmokeFailure(
+                f"'{label}' is not exposed with role {role_class} during {self.step}; "
+                f"matching nodes: {' | '.join(exposed) or 'none'}."
+            )
+        density_match = re.search(r"Physical density:\s*(\d+)", self.shell("wm", "density"))
+        if not density_match:
+            raise SmokeFailure("Could not determine screen density for the accessibility target check.")
+        min_px = round(int(density_match.group(1)) * min_size_dp / 160)
+        for node in matches:
+            left, top, right, bottom = self.bounds(node)
+            if right - left < min_px or bottom - top < min_px:
+                raise SmokeFailure(
+                    f"'{label}' has an accessibility target smaller than {min_size_dp} dp during {self.step}."
+                )
+        state_attribute = "checked" if role_class == "android.widget.RadioButton" else "selected"
+        if selected is not None and not any(
+            node.attrib.get(state_attribute) == str(selected).lower() for node in matches
+        ):
+            expected = str(selected).lower()
+            raise SmokeFailure(
+                f"'{label}' does not expose {state_attribute}={expected} to accessibility during {self.step}."
+            )
+
     def control_viewport(self, control: ET.Element) -> tuple[int, int, int, int]:
         target_bounds = control.attrib.get("bounds")
         nodes, parents = self.nodes()
@@ -196,20 +241,29 @@ class UiSmoke:
         self.shell("input", "tap", str(x), str(y))
 
     def tap_list_item(self, needle: str) -> None:
-        node, parents = self.find(needle)
-        ancestor = parents.get(node)
-        row = node
-        while ancestor is not None:
-            if ancestor.attrib.get("class") == "android.widget.ListView":
-                break
-            row = ancestor
-            ancestor = parents.get(ancestor)
-        if ancestor is None:
-            raise SmokeFailure(f"UI text '{needle}' is not an Android list item during {self.step}.")
-        left, top, right, bottom = self.bounds(row)
-        if right <= 0 or bottom <= 0 or left >= self.width or top >= self.height:
-            raise SmokeFailure(f"Android list item '{needle}' is outside the screen during {self.step}.")
-        self.tap(row)
+        deadline = time.monotonic() + min(self.timeout, 30)
+        last_labels: list[str] = []
+        while time.monotonic() < deadline:
+            nodes, parents = self.nodes()
+            last_labels = [self.value(node) for node in nodes if self.value(node)]
+            node = next((item for item in nodes if self.value(item) == needle), None)
+            if node is not None:
+                ancestor = parents.get(node)
+                row = node
+                while ancestor is not None and ancestor.attrib.get("class") != "android.widget.ListView":
+                    row = ancestor
+                    ancestor = parents.get(ancestor)
+                if ancestor is not None:
+                    left, top, right, bottom = self.bounds(row)
+                    if right <= 0 or bottom <= 0 or left >= self.width or top >= self.height:
+                        raise SmokeFailure(f"Android list item '{needle}' is outside the screen during {self.step}.")
+                    self.tap(row)
+                    return
+            time.sleep(0.25)
+        visible = " | ".join(last_labels[:32])
+        raise SmokeFailure(
+            f"Expected Android list item '{needle}' was not visible during {self.step}; visible labels: {visible}."
+        )
 
     def tap_repeated(self, needle: str, count: int, interval: float = 0.25) -> None:
         if count <= 0:
@@ -869,6 +923,17 @@ def main() -> int:
         smoke.step = "creating a simple movement for retroactive edit"
         smoke.tap_text("Nova movimentação", contains=True)
         smoke.wait_for("Nova movimentação")
+        smoke.assert_accessible_target("Saída", "android.widget.RadioButton", selected=True)
+        smoke.tap_text("Entrada")
+        smoke.assert_accessible_target("Entrada", "android.widget.RadioButton", selected=True)
+        smoke.tap_text("Saída")
+        smoke.assert_accessible_target("Saída", "android.widget.RadioButton", selected=True)
+        for _ in range(8):
+            smoke.scroll_form()
+            time.sleep(0.2)
+        smoke.wait_for("Salvar movimentação")
+        smoke.assert_accessible_target("Salvar movimentação", "android.widget.Button")
+        smoke.scroll_to_top()
         smoke.type_field("Descrição", "ui-smoke-retroactive")
         smoke.type_field("Valor em reais", "12,34")
         smoke.hide_keyboard()
@@ -883,6 +948,7 @@ def main() -> int:
         smoke.step = "checking movement filter draft, apply, and clear behavior"
         smoke.tap_text("Filtrar")
         smoke.wait_for("Filtrar movimentações")
+        smoke.assert_accessible_target("Aplicar filtros", "android.widget.Button")
         smoke.type_field("Buscar por descrição", "ui-filter-no-match")
         smoke.hide_keyboard()
         smoke.tap_text("Fechar sem aplicar")
@@ -1059,6 +1125,32 @@ def main() -> int:
                 for node in rows
             ):
                 raise SmokeFailure("The edited retroactive dates did not persist after process restart.")
+
+            smoke.step = "checking book opening month after a retroactive event"
+            smoke.tap_text("Nova movimentação", contains=True)
+            smoke.wait_for("Nova movimentação")
+            smoke.type_field("Descrição", "ui-smoke-opening-month")
+            smoke.type_field("Valor em reais", "0,01")
+            smoke.hide_keyboard()
+            prior_month_date = month_at_offset(today, -1).replace(day=1)
+            prior_month_label = prior_month_date.strftime("%d/%m/%Y")
+            smoke.choose_previous_day("Data do fato, se aconteceu", prior_month_date, today)
+            if smoke.button_text_after_label("Data do pagamento/recebimento") != prior_month_label:
+                raise SmokeFailure("The payment date did not follow the retroactive fact date in the prior month.")
+            smoke.tap_text("Salvar movimentação")
+            smoke.tap_text("Início")
+            expected_opening_label = f"Livro iniciado em {prior_month_date.strftime('%Y-%m')}"
+            smoke.wait_for(expected_opening_label)
+
+            smoke.step = "checking book opening month after reopening the vault"
+            smoke.command("shell", "am", "force-stop", PACKAGE)
+            smoke.command("shell", "am", "start", "-n", ACTIVITY)
+            smoke.wait_for("Desbloquear cofre", timeout=90)
+            smoke.type_field("Senha local", password, password=True)
+            smoke.hide_keyboard()
+            smoke.tap_text("Desbloquear com senha")
+            smoke.wait_for("Início", timeout=120)
+            smoke.wait_for(expected_opening_label)
             smoke.step = "cleanup of synthetic test profile"
             smoke.command("shell", "am", "force-stop", PACKAGE)
             smoke.shell("pm", "clear", PACKAGE)

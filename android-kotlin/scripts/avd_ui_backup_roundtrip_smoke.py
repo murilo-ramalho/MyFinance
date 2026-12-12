@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export and restore a synthetic Kotlin backup through Android UI on an isolated AVD."""
+"""Export and restore a complete synthetic backup through Android UI on an isolated AVD."""
 
 from __future__ import annotations
 
@@ -13,16 +13,44 @@ import tempfile
 import time
 from pathlib import Path
 
-from avd_ui_backup_smoke import REPOSITORY, make_synthetic_backup, open_backup_picker, random_secret
+from avd_ui_backup_smoke import REPOSITORY, open_backup_picker, random_secret
 from avd_ui_smoke import ACTIVITY, DEFAULT_APK, MONTH_NAMES_PT_BR, PACKAGE, SmokeFailure, UiSmoke, locate_adb
 
+
+SYNTHETIC_COMPLETE_ENCRYPTOR = r"""
+import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:crypto';
+import { encryptBook, SCRYPT_PROFILE } from './mobile/src/security/envelope.ts';
+import { createCompleteMigrationBook } from './mobile/tests/fixtures/completeMigrationBook.ts';
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const { password, month, today } = JSON.parse(input);
+const crypto = {
+  randomBytes,
+  deriveKey: (secret, salt) => new Promise((resolve, reject) =>
+    scrypt(secret, salt, 32, SCRYPT_PROFILE, (error, key) => error ? reject(error) : resolve(key))),
+  encode: text => Buffer.from(text, 'utf8'),
+  decode: bytes => Buffer.from(bytes).toString('utf8'),
+  seal: (key, iv, data, aad) => {
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(aad);
+    return { data: Buffer.concat([cipher.update(data), cipher.final()]), tag: cipher.getAuthTag() };
+  },
+  open: (key, iv, data, aad, tag) => {
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]);
+  },
+};
+process.stdout.write(await encryptBook(createCompleteMigrationBook(month, today), password, crypto));
+"""
 
 VERIFY_EXPORTED_ENVELOPE = r"""
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:crypto';
 import { decryptBook, SCRYPT_PROFILE } from './mobile/src/security/envelope.ts';
-import { createDemoBook } from './mobile/src/demo/demoData.ts';
+import { createCompleteMigrationBook } from './mobile/tests/fixtures/completeMigrationBook.ts';
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const { password, month, today, path } = JSON.parse(input);
@@ -45,9 +73,27 @@ const crypto = {
   },
 };
 const actual = await decryptBook(readFileSync(path, 'utf8'), password, crypto);
-assert.deepEqual(actual, createDemoBook(month, today));
+assert.deepEqual(actual, createCompleteMigrationBook(month, today));
 process.stdout.write('TYPESCRIPT_BACKUP_INTEROP_PASSED');
 """
+
+
+def make_complete_synthetic_backup(password: str, month: str, today: str) -> bytes:
+    try:
+        result = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module", "--eval", SYNTHETIC_COMPLETE_ENCRYPTOR],
+            cwd=REPOSITORY,
+            input=json.dumps({"password": password, "month": month, "today": today}),
+            text=True,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SmokeFailure("Could not generate the complete synthetic TypeScript backup.") from error
+    if result.returncode != 0 or not result.stdout:
+        raise SmokeFailure("Could not generate the complete synthetic TypeScript backup.")
+    return result.stdout.encode("utf-8")
 
 
 def verify_typescript_backup(path: Path, password: str, month: str, today: str) -> None:
@@ -115,6 +161,9 @@ def main() -> int:
     destination_output_created = False
     local_input: Path | None = None
     local_export: Path | None = None
+    post_restart_output_file = ""
+    post_restart_output_serial = ""
+    post_restart_output_created = False
     try:
         adb = str(args.adb) if args.adb is not None else locate_adb()
         if args.adb is not None and not args.adb.is_file():
@@ -157,7 +206,7 @@ def main() -> int:
         safe_to_clear = True
         smoke.shell("pm", "clear", PACKAGE)
         with tempfile.NamedTemporaryFile(prefix="myfinance-roundtrip-input-", suffix=".cofrebackup.json", delete=False) as temporary:
-            temporary.write(make_synthetic_backup(source_recovery_password, month, device_today))
+            temporary.write(make_complete_synthetic_backup(source_recovery_password, month, device_today))
             local_input = Path(temporary.name)
         smoke.command("push", str(local_input), f"/sdcard/Download/{input_file}", timeout=60)
         local_input.unlink(missing_ok=True)
@@ -172,7 +221,7 @@ def main() -> int:
         smoke.hide_keyboard()
         smoke.tap_text("Validar backup e mostrar prévia")
         smoke.wait_for("Backup autenticado e validado. Confira a prévia antes de criar o perfil local.", contains=True, timeout=180)
-        smoke.wait_for(f"início {month} · 12 registros simples e obrigações · 3 contas", contains=True)
+        smoke.wait_for(f"início {month} · 18 registros simples e obrigações · 3 contas", contains=True)
         smoke.type_field("Nome do perfil", "BackupRoundTripSource")
         smoke.hide_keyboard()
         smoke.type_field("Nova senha local (mínimo 12 caracteres)", local_password, password=True)
@@ -238,7 +287,7 @@ def main() -> int:
         restore_smoke.hide_keyboard()
         restore_smoke.tap_text("Validar backup e mostrar prévia")
         restore_smoke.wait_for("Backup autenticado e validado. Confira a prévia antes de criar o perfil local.", contains=True, timeout=180)
-        restore_smoke.wait_for(f"início {month} · 12 registros simples e obrigações · 3 contas", contains=True)
+        restore_smoke.wait_for(f"início {month} · 18 registros simples e obrigações · 3 contas", contains=True)
         restore_smoke.type_field("Nome do perfil", "BackupRoundTripRestore")
         restore_smoke.hide_keyboard()
         restore_smoke.type_field("Nova senha local (mínimo 12 caracteres)", restored_local_password, password=True)
@@ -247,6 +296,9 @@ def main() -> int:
         restore_smoke.hide_keyboard()
         restore_smoke.tap_text("Criar perfil com este backup")
         restore_smoke.wait_for("Início", timeout=180)
+        # The imported file is no longer needed after profile creation. Remove it so a
+        # post-restart export can use the same deterministic DocumentsUI filename.
+        restore_smoke.shell("rm", "-f", f"/sdcard/Download/{restore_file}")
 
         restore_smoke.step = "verifying the restored Kotlin backup after restart"
         restore_smoke.command("shell", "am", "force-stop", PACKAGE)
@@ -256,10 +308,44 @@ def main() -> int:
         restore_smoke.hide_keyboard()
         restore_smoke.tap_text("Desbloquear com senha")
         restore_smoke.wait_for("Início", timeout=180)
-        restore_smoke.wait_for("12 movimentações · 3 contas", contains=True)
+        restore_smoke.wait_for("movimentações · 3 contas", contains=True)
         restore_smoke.tap_text("Mov.")
         restore_smoke.wait_for(f"{MONTH_NAMES_PT_BR[dt.date.fromisoformat(device_today).month - 1]} {dt.date.fromisoformat(device_today).year}", contains=True)
         restore_smoke.wait_for_scrolled("Salário de demonstração", contains=True, timeout=120)
+
+        restore_smoke.step = "exporting the restored SQLCipher book after restart"
+        restore_smoke.tap_text("Perfil")
+        restore_smoke.tap_text("Exportar backup cifrado")
+        restore_smoke.wait_for("Exportar backup cifrado")
+        restore_smoke.type_field("Senha local atual", restored_local_password, password=True)
+        restore_smoke.hide_keyboard()
+        restore_smoke.type_field("Senha de recuperação (mínimo 12 caracteres)", kotlin_recovery_password, password=True)
+        restore_smoke.hide_keyboard()
+        restore_smoke.type_field("Confirmar senha de recuperação", kotlin_recovery_password, password=True)
+        restore_smoke.hide_keyboard()
+        restore_smoke.tap_text("Gerar arquivo cifrado")
+        restore_smoke.step = "saving the post-restart SQLCipher export through Android DocumentsUI"
+        save_export_with_documents_ui(restore_smoke)
+        restore_smoke.wait_for("Backup cifrado salvo.", contains=True, timeout=120)
+        post_restart_names = [
+            name for name in restore_smoke.shell("ls", "-1", "/sdcard/Download").splitlines()
+            if name.startswith(output_stem)
+        ]
+        if len(post_restart_names) != 1:
+            raise SmokeFailure(f"Expected one post-restart backup in Downloads; found {len(post_restart_names)} matching files.")
+        post_restart_output_file = post_restart_names[0]
+        post_restart_output_serial = args.destination_serial or args.serial
+        post_restart_output_created = True
+
+        restore_smoke.step = "comparing the complete SQLCipher book after restart with TypeScript"
+        with tempfile.NamedTemporaryFile(prefix="myfinance-roundtrip-after-restart-", suffix=".cofrebackup.json", delete=False) as temporary:
+            local_export = Path(temporary.name)
+        restore_smoke.command("pull", f"/sdcard/Download/{post_restart_output_file}", str(local_export), timeout=60)
+        verify_typescript_backup(local_export, kotlin_recovery_password, month, device_today)
+        local_export.unlink(missing_ok=True)
+        local_export = None
+        restore_smoke.shell("rm", "-f", f"/sdcard/Download/{post_restart_output_file}")
+        post_restart_output_created = False
 
         smoke.step = "cleanup of synthetic profiles and backup files"
         smoke.command("shell", "am", "force-stop", PACKAGE)
@@ -324,6 +410,12 @@ def main() -> int:
                                     capture_output=True,
                                     timeout=10,
                                 )
+                if post_restart_output_created and post_restart_output_file and post_restart_output_serial:
+                    subprocess.run(
+                        [adb, "-s", post_restart_output_serial, "shell", "rm", "-f", f"/sdcard/Download/{post_restart_output_file}"],
+                        capture_output=True,
+                        timeout=10,
+                    )
             except Exception:
                 pass
 

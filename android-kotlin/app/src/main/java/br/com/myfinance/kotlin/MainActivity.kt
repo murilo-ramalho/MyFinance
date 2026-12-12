@@ -56,8 +56,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -2041,7 +2047,42 @@ private fun FinanceEntry(activity: MainActivity) {
     var movementFilterDraft by remember { mutableStateOf(MovementListFilter()) }
     var profileName by remember(activity.bookSnapshot) { mutableStateOf(activity.profileDisplayName()) }
     val floatingInputPreview = remember { FloatingInputPreviewState() }
+    val contentScrollState = rememberScrollState()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val activeEditorKey = when {
+        activity.movementEditorOpen -> "movement"
+        activity.accountEditorOpen -> "account"
+        activity.categoryEditorOpen -> "category"
+        activity.cardEditorOpen -> "card"
+        activity.acquisitionPlanEditorOpen -> "acquisition-plan"
+        activity.toolEditorOpen -> "tool"
+        activity.projectEditorOpen -> "project"
+        activity.budgetEditorOpen -> "budget"
+        activity.investmentAssetEditorOpen -> "investment-asset"
+        activity.investmentTradeEditorOpen -> "investment-trade"
+        activity.stockItemEditorOpen -> "stock-item"
+        activity.stockPurchaseEditorOpen -> "stock-purchase"
+        activity.stockUseEditorOpen -> "stock-use"
+        activity.productionCostEditorOpen -> "production-cost"
+        activity.transferEditorOpen -> "transfer"
+        activity.reserveEditorOpen -> "reserve"
+        activity.invoicePaymentEditorOpen -> "invoice-payment"
+        activity.operationEditorOpen -> "operation"
+        activity.operationConfirmationEditorOpen -> "operation-confirmation"
+        activity.settlementEditorOpen -> "settlement"
+        activity.refundEditorOpen -> "refund"
+        activity.recurrenceRevisionEditorOpen -> "recurrence-revision"
+        activity.recurrenceOverrideEditorOpen -> "recurrence-override"
+        activity.recurrenceEditorOpen -> "recurrence"
+        showProfileNameEditor -> "profile-name"
+        showBackupExport -> "backup-export"
+        else -> null
+    }
+    val inlineEditorOpen = activeEditorKey != null && activeEditorKey !in setOf("profile-name", "backup-export")
+
+    LaunchedEffect(activity.session, activity.selectedTab, activeEditorKey) {
+        contentScrollState.scrollTo(0)
+    }
 
     DisposableEffect(activity.session) {
         if (activity.session != null) {
@@ -2069,19 +2110,29 @@ private fun FinanceEntry(activity: MainActivity) {
         CompositionLocalProvider(LocalFloatingInputPreview provides floatingInputPreview) {
             Column(
                 modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()
-                    .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp),
+                    .verticalScroll(contentScrollState).padding(
+                        start = 24.dp,
+                        top = if (activity.session != null) 84.dp else 20.dp,
+                        end = 24.dp,
+                        bottom = 20.dp,
+                    ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-        BasicText("myFinance", style = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink))
-        BasicText("Android local · sem conta online", style = TextStyle(fontSize = 14.sp, color = Muted))
+        if (!inlineEditorOpen) {
+            BasicText("myFinance", style = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink))
+            BasicText("Android local · sem conta online", style = TextStyle(fontSize = 14.sp, color = Muted))
+        }
 
         val active = activity.session
         if (active != null) {
-            Spacer(Modifier.height(10.dp))
-            BasicText("Olá, ${activity.profileDisplayName()}", style = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Ink))
-            BasicText("Livro iniciado em ${active.profileOpeningMonth}", style = TextStyle(color = Muted))
-            BasicText("${activity.movementCount} movimentações · ${activity.accountCount} contas", style = TextStyle(color = Ink))
-            NavigationTabs(activity)
+            if (!inlineEditorOpen) {
+                Spacer(Modifier.height(10.dp))
+                BasicText("Olá, ${activity.profileDisplayName()}", style = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+                val bookOpeningMonth = activity.bookSnapshot?.optString("openingMonth")
+                    ?.takeIf { it.isNotBlank() } ?: active.profileOpeningMonth
+                BasicText("Livro iniciado em $bookOpeningMonth", style = TextStyle(color = Muted))
+                BasicText("${activity.movementCount} movimentações · ${activity.accountCount} contas", style = TextStyle(color = Ink))
+            }
             if (activity.movementEditorOpen) {
                 MovementEditor(activity, activity.selectedMovement)
             } else if (activity.projectEditorOpen) {
@@ -2506,6 +2557,13 @@ private fun FinanceEntry(activity: MainActivity) {
         }
             }
         }
+        if (activity.session != null && !imeVisible) {
+            NavigationTabs(
+                activity,
+                Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
         if (imeVisible && floatingInputPreview.label != null) {
             FloatingInputPreview(floatingInputPreview.label!!, floatingInputPreview.displayValue)
         }
@@ -2564,18 +2622,33 @@ private fun FloatingInputPreview(label: String, value: String) {
 }
 
 @Composable
-private fun NavigationTabs(activity: MainActivity) {
-    val tabs = listOf("home" to "Início", "movements" to "Mov.", "views" to "Visões", "organize" to "Organizar", "profile" to "Perfil")
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        tabs.forEach { (key, label) ->
+private fun NavigationTabs(activity: MainActivity, modifier: Modifier = Modifier) {
+    val tabs = listOf(
+        Triple("home", "Início", "Início"),
+        Triple("movements", "Mov.", "Movimentações"),
+        Triple("views", "Visões", "Visões"),
+        Triple("organize", "Organizar", "Organizar"),
+        Triple("profile", "Perfil", "Perfil"),
+    )
+    Row(
+        modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Surface).padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        tabs.forEach { (key, label, accessibleLabel) ->
             val selected = activity.selectedTab == key
             Box(
                 modifier = Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
                     .background(if (selected) Accent else Surface)
-                    .clickable { activity.selectTab(key) }.padding(vertical = 10.dp, horizontal = 2.dp),
+                    .clickable { activity.selectTab(key) }
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = accessibleLabel
+                        role = Role.Tab
+                        this.selected = selected
+                    }
+                    .heightIn(min = 48.dp).padding(vertical = 10.dp, horizontal = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                BasicText(label, style = TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (selected) Color.White else Ink))
+                BasicText(label, style = TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (selected) Color.White else Ink), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -4395,7 +4468,17 @@ private fun ChoiceRow(options: List<Pair<String, Boolean>>, onSelected: (Int) ->
                 modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                     .background(if (option.second) Accent else Surface)
                     .border(1.dp, if (option.second) Accent else Border, RoundedCornerShape(10.dp))
-                    .clickable { onSelected(index) }.padding(horizontal = 8.dp, vertical = 12.dp),
+                    .clearAndSetSemantics {
+                        contentDescription = option.first
+                        role = Role.RadioButton
+                        selected = option.second
+                        onClick(label = "Selecionar ${option.first}") {
+                            onSelected(index)
+                            true
+                        }
+                    }
+                    .clickable(onClickLabel = "Selecionar ${option.first}") { onSelected(index) }
+                    .heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 12.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 BasicText(option.first, style = TextStyle(fontSize = 13.sp, color = if (option.second) Color.White else Ink))
@@ -4487,7 +4570,13 @@ private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, s
         modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .background(if (enabled) background else Border)
             .border(1.dp, if (secondary) Border else background, RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 16.dp, vertical = 15.dp),
+            .clearAndSetSemantics {
+                contentDescription = label
+                role = Role.Button
+                if (enabled) onClick(label = label) { onClick(); true } else disabled()
+            }
+            .clickable(enabled = enabled, onClick = onClick)
+            .heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 15.dp),
         contentAlignment = Alignment.Center,
     ) {
         BasicText(label, style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = foreground))
@@ -4508,7 +4597,13 @@ private fun FilterActionButton(
         modifier = modifier.clip(RoundedCornerShape(10.dp))
             .background(if (enabled) background else Border)
             .border(1.dp, if (secondary) Border else background, RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 4.dp, vertical = 10.dp),
+            .clearAndSetSemantics {
+                contentDescription = label
+                role = Role.Button
+                if (enabled) onClick(label = label) { onClick(); true } else disabled()
+            }
+            .clickable(enabled = enabled, onClick = onClick)
+            .heightIn(min = 48.dp).padding(horizontal = 4.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         BasicText(label, style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = foreground))

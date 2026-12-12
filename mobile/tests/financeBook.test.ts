@@ -100,6 +100,30 @@ function apply(book: FinanceBook, command: FinanceCommand, id = `r-${book.audit.
   return applyFinanceCommand(book, command, context(id));
 }
 
+test('commands preserve entered whitespace in text fields', () => {
+  let book = initial();
+  book = apply(book, { kind: 'save-plan', plan: { id: 'spaced-plan', title: '  Plano  ', currency: 'BRL',
+    estimatedMinor: 2000, targetMinor: 1800, projectId: null, notes: '  observação  ', convertedOperationId: null } });
+  book = apply(book, { kind: 'save-stock-item', item: { id: 'spaced-stock', name: '  Filamento  ', unit: 'kg' } });
+  book = apply(book, { kind: 'save-asset', asset: { id: 'spaced-asset', name: '  Ativo  ', marketUnitPriceMinor: 1000, valuedOn: '2026-12-10' } });
+  book = apply(book, { kind: 'save-production-cost', cost: { id: 'spaced-cost', title: '  Custo manual  ',
+    projectId: 'printer', saleOperationId: null, amountMinor: 500, occurredOn: '2026-10-21' } });
+  book = apply(book, { kind: 'create-operation', operation: operation('spaced-tool') });
+  book = apply(book, { kind: 'save-tool', tool: { id: 'spaced-tool', name: '  Ferramenta  ', operationId: 'spaced-tool',
+    attributedMinor: 0, residualMinor: 0, uses: 0 } });
+  book = apply(book, { kind: 'create-operation', operation: operation('spaced-revision') });
+  book = apply(book, { kind: 'revise-operation', operationId: 'spaced-revision', title: '  Fato revisado  ', amountMinor: 10000,
+    occurredOn: '2026-10-20', expectedOn: null, accountId: 'bank', categoryId: null, projectId: null });
+
+  assert.equal(book.plans[0]?.title, '  Plano  ');
+  assert.equal(book.plans[0]?.notes, '  observação  ');
+  assert.equal(book.stockItems[0]?.name, '  Filamento  ');
+  assert.equal(book.assets[0]?.name, '  Ativo  ');
+  assert.equal(book.productionCosts[0]?.title, '  Custo manual  ');
+  assert.equal(book.tools[0]?.name, '  Ferramenta  ');
+  assert.equal(book.operations.find((entry) => entry.id === 'spaced-revision')?.title, '  Fato revisado  ');
+});
+
 test('an accountless ledger derives historical cash and future projections only from recorded events', () => {
   let book = emptyBook('2026-11');
   const cashMovement = (id: string, direction: 'income' | 'expense', amountMinor: number, nature: 'realized' | 'forecast', date: '2026-10-05' | '2026-10-20' | '2026-11-15') => ({
@@ -150,6 +174,109 @@ function rule(overrides: Partial<RecurrenceRule> = {}): RecurrenceRule {
     contractual: false, amountMinor: 1000, direction: 'expense', accountId: 'bank', categoryId: null,
     projectId: null, lastCompletedOn: null, completedCount: 0, conditionNote: null, ...overrides };
 }
+
+test('account commands preserve account identity and opening cash while rejecting type rewrites', () => {
+  const book = initial();
+  const cashBefore = financialPosition(book, '2026-12-20').cashMinor;
+  const account = {
+    id: 'new-cash-account', name: '  Conta de teste  ', currency: 'BRL' as const, kind: 'cash' as const,
+    moneyType: 'digital' as const, openingOn: '2026-10-01' as const, openingMinor: 0, eligible: true,
+  };
+  const command = { kind: 'save-account', account } as const;
+  const saved = apply(book, command, 'save-account-create');
+  assert.deepEqual(saved.accounts.find((entry) => entry.id === account.id), account);
+  assert.equal(financialPosition(saved, '2026-12-20').cashMinor, cashBefore);
+  assert.equal(saved.audit.at(-1)?.kind, 'save-account');
+  assert.deepEqual(saved.audit.at(-1)?.changes.map((change) => change.table), ['accounts']);
+  assert.strictEqual(apply(saved, command, 'save-account-create'), saved);
+  assert.throws(() => apply(saved, { ...command, account: { ...account, name: 'Outro nome' } }, 'save-account-create'));
+  assert.throws(() => apply(saved, { kind: 'save-account', account: { ...account, kind: 'investment', eligible: false } }, 'save-account-invalid'));
+  assert.deepEqual(saved.accounts.find((entry) => entry.id === account.id), account);
+});
+
+test('category commands preserve display text, validate type and audit idempotently', () => {
+  const book = initial();
+  const category = { id: 'new-category', name: '  Custos eventuais  ', type: 'custom' as const };
+  const command = { kind: 'save-category', category } as const;
+  const saved = apply(book, command, 'save-category-create');
+  assert.deepEqual(saved.categories.find((entry) => entry.id === category.id), category);
+  assert.equal(saved.audit.at(-1)?.kind, 'save-category');
+  assert.deepEqual(saved.audit.at(-1)?.changes.map((change) => change.table), ['categories']);
+  assert.strictEqual(apply(saved, command, 'save-category-create'), saved);
+  assert.throws(() => apply(saved, { kind: 'save-category', category: { ...category, id: 'blank-category', name: '  ' } }, 'save-category-blank'));
+  assert.throws(() => apply(saved, { kind: 'save-category', category: { ...category, id: 'invalid-category', type: 'unknown' as never } }, 'save-category-type'));
+  assert.equal(saved.categories.find((entry) => entry.id === category.id)?.name, category.name);
+});
+
+test('card commands preserve display text and reject blank names without partial history', () => {
+  const book = initial();
+  const card = { id: 'new-card', name: '  Cartão de teste  ' };
+  const command = { kind: 'save-card', card } as const;
+  const saved = apply(book, command, 'save-card-create');
+  assert.deepEqual(saved.cards.find((entry) => entry.id === card.id), card);
+  assert.equal(saved.audit.at(-1)?.kind, 'save-card');
+  assert.deepEqual(saved.audit.at(-1)?.changes.map((change) => change.table), ['cards']);
+  assert.strictEqual(apply(saved, command, 'save-card-create'), saved);
+  assert.throws(() => apply(saved, { kind: 'save-card', card: { ...card, id: 'blank-card', name: '  ' } }, 'save-card-blank'));
+  assert.equal(saved.cards.length, book.cards.length + 1);
+});
+
+test('operation metadata edits preserve installment and settlement history', () => {
+  const input = operation('metadata-target', {
+    amountMinor: 10001, installmentCount: 3, initialPaidMinor: 3000, settledOn: '2026-10-25',
+    categoryId: 'food', projectId: 'printer',
+  });
+  const before = apply(initial(), { kind: 'create-operation', operation: input }, 'metadata-create');
+  const command = {
+    kind: 'edit-operation', operationId: input.id, title: '  Metadados revisados  ',
+    categoryId: null, projectId: null, occurredOn: '2026-10-18',
+  } as const;
+  const after = apply(before, command, 'metadata-edit');
+  const edited = after.operations.find((entry) => entry.id === input.id)!;
+  assert.equal(edited.title, command.title);
+  assert.equal(edited.occurredOn, command.occurredOn);
+  assert.equal(edited.categoryId, null);
+  assert.equal(edited.projectId, null);
+  assert.equal(edited.amountMinor, input.amountMinor);
+  assert.equal(edited.baselineAmountMinor, input.amountMinor);
+  assert.equal(edited.expectedOn, input.expectedOn);
+  assert.equal(edited.accountId, input.accountId);
+  assert.deepEqual(after.obligations, before.obligations);
+  assert.deepEqual(JSON.parse(JSON.stringify(after.settlements)), JSON.parse(JSON.stringify(before.settlements)));
+  assert.equal(financialPosition(after, '2026-12-20').cashMinor, financialPosition(before, '2026-12-20').cashMinor);
+  assert.equal(after.audit.at(-1)?.kind, 'edit-operation');
+  assert.strictEqual(apply(after, command, 'metadata-edit'), after);
+  assert.throws(() => apply(after, { ...command, occurredOn: '2026-12-21' }, 'metadata-future'));
+  assert.deepEqual(after.obligations, before.obligations);
+  assert.deepEqual(JSON.parse(JSON.stringify(after.settlements)), JSON.parse(JSON.stringify(before.settlements)));
+});
+
+test('promoting a realized movement retains its ID and cash exactly once', () => {
+  const movement: FinanceBook['movements'][number] = {
+    id: 'promoted-movement', title: 'Pagamento registrado', currency: 'BRL', direction: 'expense', moneyType: 'digital',
+    amountMinor: 12345, nature: 'realized', cardId: null, projectId: null, accountId: 'bank', categoryId: 'food',
+    occurredOn: '2026-10-20', expectedOn: null, plannedSettlementOn: null, settledOn: '2026-10-21',
+    occurredTime: '09:15', settledTime: '09:30', paymentMethod: 'pix',
+  };
+  const withMovement = apply(initial(), { kind: 'save-movement', movement }, 'promote-source');
+  const cashBefore = financialPosition(withMovement, '2026-12-20').cashMinor;
+  const command = { kind: 'promote-movement', movementId: movement.id } as const;
+  const promoted = apply(withMovement, command, 'promote-command');
+  const operation = promoted.operations.find((entry) => entry.id === movement.id)!;
+  const obligation = promoted.obligations.find((entry) => entry.operationId === movement.id)!;
+  const settlement = promoted.settlements.find((entry) => entry.obligationId === obligation.id)!;
+  assert.equal(promoted.movements.some((entry) => entry.id === movement.id), false);
+  assert.equal(operation.nature, 'commitment');
+  assert.equal(operation.amountMinor, movement.amountMinor);
+  assert.equal(operation.occurredOn, movement.occurredOn);
+  assert.equal(obligation.dueOn, movement.settledOn);
+  assert.equal(settlement.amountMinor, movement.amountMinor);
+  assert.equal(settlement.settledOn, movement.settledOn);
+  assert.equal(settlement.settledTime, movement.settledTime);
+  assert.equal(financialPosition(promoted, '2026-12-20').cashMinor, cashBefore);
+  assert.equal(promoted.audit.at(-1)?.kind, 'promote-movement');
+  assert.strictEqual(apply(promoted, command, 'promote-command'), promoted);
+});
 
 test('allocates cents deterministically and handles exact quantities and half-even rounding', () => {
   assert.deepEqual(allocateMinor(10000, 3), [3334, 3333, 3333]);

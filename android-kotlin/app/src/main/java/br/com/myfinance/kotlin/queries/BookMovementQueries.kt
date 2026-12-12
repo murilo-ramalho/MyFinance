@@ -146,7 +146,6 @@ object BookMovementQueries {
                     projectId = projectId,
                     occurredTime = occurredTime,
                     settledTime = nullableText(payment, "settledTime"),
-                    cardId = nullableText(operation, "cardId"),
                     paymentMethod = paymentMethod,
                     recurrenceKey = nullableText(operation, "recurrenceKey"),
                 )
