@@ -35,6 +35,8 @@ As categorias padrão são `Projeto`, `Imprevisto`, `Lazer (saideira)`, `Recorre
 
 As datas civis permanecem independentes do timezone de auditoria; o fuso configurado interpreta «hoje» e a virada do mês. A importação preserva a precisão originalmente conhecida (só data ou data e hora). Ordenação estável para horários ausentes usa prioridade definida e ID, **sem fingir a hora da transação**.
 
+Na lista de obrigações em aberto, mostrar separadamente o vencimento original (`due_on`) e a data prevista de liquidação (`planned_settlement_on`). Reagendar abre o calendário na data prevista já salva; confirmar altera somente essa previsão, preservando o vencimento e os pagamentos históricos.
+
 ## Três projeções por competência distinta
 
 - **Caixa:** utiliza liquidações reais; no futuro, utiliza compromissos não pagos e estimativas não duplicadas, por suas datas previstas de pagamento. Antecipações e atrasos mudam a curva de caixa na data correta.
@@ -51,9 +53,9 @@ As datas civis permanecem independentes do timezone de auditoria; o fuso configu
 
 Em 23/10/2026, ao abrir Movimentações pela primeira vez, o filtro é **outubro/2026**, todas as situações. Uma compra importada de 08/08/2026 sem hora aparece em agosto sem hora inventada. Uma despesa de novembro ainda não confirmada aparece como **prevista**, e não como gasto bancário já pago. Uma parcela vencida em 10/11 mas paga em 28/10 afeta caixa em outubro e mantém o vencimento original em seus detalhes.
 
-## Cobertura atual — 04/11/2026
+## Cobertura atual — 11/12/2026
 
-Movimentações permite navegar por mês e abre busca, situação, tipo e ordem cronológica no botão «Filtrar»; as mudanças só entram na lista após «Aplicar filtros». Início conserva mês atual + próximo. Meses passados com abertura conhecida mostram somente caixa efetivo; anteriores à base mostram a lista sem saldo inventado. Correções retroativas propagam pelos períodos seguintes. Vencimento original e data do fato ficam preservados quando a liquidação aparece pela data efetiva.
+Movimentações permite navegar por mês e filtrar por mês ou intervalo de datas, busca, situação, tipo, conta, cartão, categoria, projeto, origem, classe de evento e ordem cronológica no botão «Filtrar»; as mudanças só entram na lista após «Aplicar filtros». Início conserva mês atual + próximo. Meses passados com abertura conhecida mostram somente caixa efetivo; anteriores à base mostram a lista sem saldo inventado. Correções retroativas propagam pelos períodos seguintes. Vencimento original e data do fato ficam preservados quando a liquidação aparece pela data efetiva.
 
 O mesmo formulário cria/edita lançamentos simples, sem sobrescrever campos carregados com defaults. Operações compostas abrem os detalhes de parcelas, pagamentos, reagendamento, correções e reembolsos vinculados. Essas ações registram o que o usuário informa, sem executar transações externas.
 

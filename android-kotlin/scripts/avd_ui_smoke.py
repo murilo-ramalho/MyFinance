@@ -198,27 +198,77 @@ class UiSmoke:
     def tap_list_item(self, needle: str) -> None:
         node, parents = self.find(needle)
         ancestor = parents.get(node)
-        is_list_item = False
+        row = node
         while ancestor is not None:
             if ancestor.attrib.get("class") == "android.widget.ListView":
-                is_list_item = True
                 break
+            row = ancestor
             ancestor = parents.get(ancestor)
-        if not is_list_item:
+        if ancestor is None:
             raise SmokeFailure(f"UI text '{needle}' is not an Android list item during {self.step}.")
-        left, top, right, bottom = self.bounds(node)
+        left, top, right, bottom = self.bounds(row)
         if right <= 0 or bottom <= 0 or left >= self.width or top >= self.height:
             raise SmokeFailure(f"Android list item '{needle}' is outside the screen during {self.step}.")
-        self.tap(node)
+        self.tap(row)
 
     def tap_repeated(self, needle: str, count: int, interval: float = 0.25) -> None:
         if count <= 0:
             return
-        node, _ = self.find(needle)
+        try:
+            node, _ = self.find(needle)
+        except SmokeFailure as exc:
+            nodes, _ = self.nodes()
+            controls = [
+                f"{item.attrib.get('class', '?')}:{self.value(item)}@{item.attrib.get('bounds', '?')}"
+                for item in nodes
+                if item.attrib.get("class") != "android.widget.EditText" and self.value(item)
+            ]
+            raise SmokeFailure(
+                f"Expected repeated UI control '{needle}' was not found during {self.step}; "
+                f"visible controls: {' | '.join(controls[:32])}."
+            ) from exc
         x, y = self.center(node)
         for _ in range(count):
             self.shell("input", "tap", str(x), str(y))
             time.sleep(interval)
+
+    def advance_month_picker(self, count: int) -> bool:
+        """Advance the native date picker in calendar or compact spinner layout."""
+        month_arrows = {"Next month", "Próximo mês", "Mês seguinte"}
+        nodes, _ = self.nodes()
+        spinner_mode = False
+        for _ in range(max(0, count)):
+            arrow = next((node for node in nodes if self.value(node) in month_arrows), None)
+            if arrow is not None:
+                self.tap(arrow)
+            else:
+                spinner_mode = True
+                # At narrow AVD widths Android renders three NumberPickers.
+                # The month wheel is the left column; tapping its lower visible
+                # value advances one month without relying on locale strings.
+                month_values = []
+                for node in nodes:
+                    if node.attrib.get("class") != "android.widget.Button" or not self.value(node):
+                        continue
+                    left, top, right, _ = self.bounds(node)
+                    if right <= int(self.width * 0.4) and top >= int(self.height * 0.25):
+                        month_values.append(node)
+                if not month_values:
+                    controls = [
+                        f"{node.attrib.get('class', '?')}:{self.value(node)}@{node.attrib.get('bounds', '?')}"
+                        for node in nodes
+                        if node.attrib.get("class") != "android.widget.EditText" and self.value(node)
+                    ]
+                    raise SmokeFailure(
+                        f"Could not locate a month control during {self.step}; "
+                        f"visible controls: {' | '.join(controls[:24])}."
+                    )
+                self.tap(max(month_values, key=lambda item: self.bounds(item)[1]))
+            time.sleep(0.15)
+            nodes, _ = self.nodes()
+            if not any(self.value(node) == "OK" for node in nodes):
+                raise SmokeFailure("The native end-month picker closed before its selection was confirmed.")
+        return spinner_mode
 
     def input_point(self, x: int, y: int) -> tuple[int, int]:
         return x, y
@@ -257,9 +307,9 @@ class UiSmoke:
                     self.tap(node)
                     return
                 if top < viewport_top:
-                    self.scroll_form_down()
+                    self.scroll_control_into_view(viewport_top, viewport_bottom, toward_bottom=True)
                 else:
-                    self.scroll_form()
+                    self.scroll_control_into_view(viewport_top, viewport_bottom, toward_bottom=False)
             elif attempt < 10:
                 self.scroll_form()
             else:
@@ -304,10 +354,20 @@ class UiSmoke:
 
     def field(self, label: str) -> ET.Element:
         nodes, _ = self.nodes()
+        if label == "Valor reservado":
+            # Compose may expose the reserve amount under the same accessibility
+            # parent as the name field; follow the stable order of this two-field form.
+            editable = sorted(
+                (node for node in nodes if node.attrib.get("class") == "android.widget.EditText"),
+                key=lambda node: self.bounds(node)[1],
+            )
+            if len(editable) >= 2:
+                return editable[1]
         hinted_field = next(
             (
                 node for node in nodes
-                if node.attrib.get("class") == "android.widget.EditText" and self.value(node) == label
+                if node.attrib.get("class") == "android.widget.EditText"
+                and (node.attrib.get("content-desc") == label or node.attrib.get("text") == label)
             ),
             None,
         )
@@ -325,6 +385,9 @@ class UiSmoke:
                 "Senha local": 0,
                 "Descrição": 0,
                 "Valor em reais": 1,
+                "Intervalo em meses": 2,
+                "Intervalo em dias": 2,
+                "Meses após a execução": 2,
             }
             index = fallback_indexes.get(label)
             editable = sorted(
@@ -412,6 +475,23 @@ class UiSmoke:
             "input", "swipe", str(x), str(start_y),
             str(x), str(end_y), "350",
         )
+
+    def scroll_control_into_view(self, viewport_top: int, viewport_bottom: int, toward_bottom: bool) -> None:
+        margin = min(80, max(24, (viewport_bottom - viewport_top) // 8))
+        if toward_bottom:
+            start_y = viewport_top + margin
+            end_y = viewport_bottom - margin
+        else:
+            start_y = viewport_bottom - margin
+            end_y = viewport_top + margin
+        if abs(end_y - start_y) < 100:
+            if toward_bottom:
+                self.scroll_form_down()
+            else:
+                self.scroll_form()
+            return
+        x = self.width // 2
+        self.shell("input", "swipe", str(x), str(start_y), str(x), str(end_y), "350")
 
     def scroll_to_top(self) -> None:
         for _ in range(10):
@@ -521,11 +601,13 @@ class UiSmoke:
         if password:
             deadline = time.monotonic() + 2
             field_visible = False
+            visible_nodes: list[ET.Element] = []
             while time.monotonic() < deadline:
                 focused_field = self.field(label)
                 if focused_field.attrib.get("focused") != "true":
                     raise SmokeFailure(f"Password field did not receive focus during {self.step}.")
                 nodes, parents = self.nodes()
+                visible_nodes = nodes
                 focused = next((node for node in nodes if node.attrib.get("focused") == "true" and node.attrib.get("class") == "android.widget.EditText"), None)
                 if focused is None:
                     raise SmokeFailure(f"Password field did not remain focused during {self.step}.")
@@ -538,6 +620,14 @@ class UiSmoke:
                 time.sleep(0.25)
             if not field_visible:
                 raise SmokeFailure(f"Focused password field is covered by the keyboard during {self.step}.")
+            if re.search(r"mInputShown=true", self.shell("dumpsys", "input_method")) is None:
+                raise SmokeFailure(f"The keyboard is not open while editing a password field during {self.step}.")
+            if not any(
+                self.value(node) == f"Editando: {label}"
+                and node.attrib.get("class") != "android.widget.EditText"
+                for node in visible_nodes
+            ):
+                raise SmokeFailure(f"The floating editor is missing while the password field is focused during {self.step}.")
         self.shell("input", "text", value)
 
     def replace_field(self, label: str, value: str) -> None:
@@ -573,14 +663,63 @@ class UiSmoke:
         labels = [self.value(node) for node in nodes]
         if day_label not in labels and f"{value.day:02d}" in labels:
             day_label = f"{value.day:02d}"
+        spinner_day_selected = False
         if day_label not in labels:
-            calendar_controls = [
-                f"{node.attrib.get('class', '?')}:{self.value(node)}:{node.attrib.get('bounds', '?')}"
-                for node in nodes
-                if self.value(node) and node.attrib.get("class") != "android.widget.EditText"
-            ]
-            print(f"[{self.step}] date picker controls: {' | '.join(calendar_controls[:32])}", flush=True)
-        self.tap_text(day_label)
+            # At compact widths Android exposes the NumberPicker's adjacent
+            # values (for example 09 and 11) as buttons while hiding the
+            # selected value (10) in the center of the wheel. Walk one day at
+            # a time toward the requested date, then leave the centered value
+            # selected when the target sits between two adjacent buttons.
+            for _ in range(32):
+                nodes, _ = self.nodes()
+                day_options: list[tuple[int, str]] = []
+                for node in nodes:
+                    if node.attrib.get("class") != "android.widget.Button":
+                        continue
+                    label = self.value(node)
+                    if not re.fullmatch(r"\d{1,2}", label):
+                        continue
+                    left, _, right, _ = self.bounds(node)
+                    if int(self.width * 0.35) <= (left + right) // 2 <= int(self.width * 0.65):
+                        number = int(label)
+                        if 1 <= number <= 31:
+                            day_options.append((number, label))
+                values = sorted({number for number, _ in day_options})
+                if value.day in values:
+                    self.tap_text(next(label for number, label in day_options if number == value.day))
+                    nodes, _ = self.nodes()
+                    spinner_day_selected = True
+                    break
+                if len(values) >= 2 and values[-1] - values[0] == len(values) - 1 and values[0] < value.day < values[-1]:
+                    # The two accessible buttons flank the hidden selected day.
+                    spinner_day_selected = True
+                    break
+                if not values:
+                    break
+                target = min(values, key=lambda number: abs(number - value.day))
+                if target == value.day:
+                    break
+                label = next(label for number, label in day_options if number == target)
+                self.tap_text(label)
+                time.sleep(0.15)
+                nodes, _ = self.nodes()
+                labels = [self.value(node) for node in nodes]
+                if day_label in labels or f"{value.day:02d}" in labels:
+                    break
+            if not spinner_day_selected:
+                day_label = str(value.day)
+                labels = [self.value(node) for node in nodes]
+                if day_label not in labels and f"{value.day:02d}" in labels:
+                    day_label = f"{value.day:02d}"
+        if not spinner_day_selected:
+            if day_label not in labels:
+                calendar_controls = [
+                    f"{node.attrib.get('class', '?')}:{self.value(node)}:{node.attrib.get('bounds', '?')}"
+                    for node in nodes
+                    if self.value(node) and node.attrib.get("class") != "android.widget.EditText"
+                ]
+                print(f"[{self.step}] date picker controls: {' | '.join(calendar_controls[:32])}", flush=True)
+            self.tap_text(day_label)
         self.tap_text("OK")
 
     def choose_previous_day(self, label: str, value: dt.date, picker_month: dt.date) -> None:
@@ -605,8 +744,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="ADB serial for a disposable Android emulator")
     parser.add_argument("--apk", type=Path, default=DEFAULT_APK)
+    parser.add_argument("--adb", type=Path, help="Path to adb; defaults to the configured Android SDK")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--screen-size", help="Temporary logical AVD size, for example 720x1600; reset on exit")
+    parser.add_argument("--keyboard-only", action="store_true", help="Stop after testing safe areas, accessibility, and the floating editor")
+    parser.add_argument("--retroactive-only", action="store_true", help="Stop after editing a simple movement and checking persistence")
     args = parser.parse_args()
 
     if not args.serial.startswith("emulator-"):
@@ -622,7 +764,9 @@ def main() -> int:
     screen_size_changed = False
     adb = ""
     try:
-        adb = locate_adb()
+        adb = str(args.adb) if args.adb is not None else locate_adb()
+        if args.adb is not None and not args.adb.is_file():
+            raise SmokeFailure("The supplied adb executable does not exist.")
         emulator = subprocess.run(
             [adb, "-s", args.serial, "shell", "getprop", "ro.kernel.qemu"],
             check=False,
@@ -656,16 +800,64 @@ def main() -> int:
         today = dt.date.fromisoformat(smoke.shell("date", "+%F"))
         fact_date = today - dt.timedelta(days=1)
         payment_date = today - dt.timedelta(days=2)
+        retro_initial_date = today - dt.timedelta(days=1)
+        retro_fact_date = today - dt.timedelta(days=5)
+        retro_payment_date = today - dt.timedelta(days=6)
         fact_label = fact_date.strftime("%d/%m/%Y")
         payment_label = payment_date.strftime("%d/%m/%Y")
+        retro_initial_label = retro_initial_date.strftime("%d/%m/%Y")
+        retro_fact_label = retro_fact_date.strftime("%d/%m/%Y")
+        retro_payment_label = retro_payment_date.strftime("%d/%m/%Y")
 
         smoke.step = "local profile UI"
         smoke.command("shell", "am", "start", "-n", ACTIVITY)
         smoke.step = "opening profile creation screen"
         smoke.wait_for("Criar perfil local")
+        smoke.step = "safe area and input accessibility"
+        header, _ = smoke.find("myFinance")
+        density_match = re.search(r"Physical density:\s*(\d+)", smoke.shell("wm", "density"))
+        if not density_match:
+            raise SmokeFailure("Could not determine screen density for the safe-area check.")
+        status_safe_top = round(int(density_match.group(1)) * 24 / 160)
+        if smoke.bounds(header)[1] < status_safe_top:
+            raise SmokeFailure("The app header overlaps the Android status bar safe area.")
         smoke.type_field("Seu nome", "UiSmoke")
+        smoke.wait_for("Editando: Seu nome")
+        nodes, _ = smoke.nodes()
+        field = smoke.field("Seu nome")
+        if field.attrib.get("focused") != "true":
+            raise SmokeFailure("The name field lost focus while its floating editor was visible.")
+        accessible_label = next(
+            (node for node in nodes if node.attrib.get("content-desc") == "Seu nome"),
+            None,
+        )
+        if accessible_label is None:
+            raise SmokeFailure(
+                "The focused name field has no matching accessible label in the Android UI tree."
+            )
+        if not any(
+            left <= node_right and node_left <= right and top <= node_bottom and node_top <= bottom
+            for node_left, node_top, node_right, node_bottom in [smoke.bounds(accessible_label)]
+            for left, top, right, bottom in [smoke.bounds(field)]
+        ):
+            raise SmokeFailure("The accessible name label is not associated with the focused name field.")
+        preview_label = next(
+            (node for node in nodes if smoke.value(node) == "Editando: Seu nome" and node.attrib.get("class") != "android.widget.EditText"),
+            None,
+        )
+        preview_value_visible = any(
+            smoke.value(node) == "UiSmoke" and node.attrib.get("class") != "android.widget.EditText"
+            for node in nodes
+        )
+        if preview_label is None or not preview_value_visible:
+            raise SmokeFailure("The floating editor did not expose the active field and typed value.")
+        if smoke.bounds(preview_label)[1] < status_safe_top:
+            raise SmokeFailure("The floating editor overlaps the Android status bar safe area.")
         smoke.type_field("Senha local (mínimo 12 caracteres)", password, password=True)
         smoke.type_field("Confirmar senha", password, password=True)
+        if args.keyboard_only:
+            print("AVD_UI_KEYBOARD_PREVIEW_PASSED", flush=True)
+            return 0
         smoke.hide_keyboard()
         smoke.tap_text("Criar perfil protegido")
         smoke.step = "opening home after profile creation"
@@ -673,37 +865,244 @@ def main() -> int:
 
         smoke.step = "movement date and recurrence UI"
         smoke.tap_text("Mov.")
+
+        smoke.step = "creating a simple movement for retroactive edit"
+        smoke.tap_text("Nova movimentação", contains=True)
+        smoke.wait_for("Nova movimentação")
+        smoke.type_field("Descrição", "ui-smoke-retroactive")
+        smoke.type_field("Valor em reais", "12,34")
+        smoke.hide_keyboard()
+        smoke.choose_previous_day("Data do fato, se aconteceu", retro_initial_date, today)
+        if smoke.button_text_after_label("Data do pagamento/recebimento") != retro_initial_label:
+            raise SmokeFailure("The payment date did not follow the initial fact date.")
+        smoke.tap_text("Salvar movimentação")
+        smoke.wait_for("ui-smoke-retroactive")
+        if retro_initial_date.strftime("%Y-%m") != today.strftime("%Y-%m"):
+            smoke.tap_text("‹")
+            smoke.wait_for("ui-smoke-retroactive")
+        smoke.step = "checking movement filter draft, apply, and clear behavior"
+        smoke.tap_text("Filtrar")
+        smoke.wait_for("Filtrar movimentações")
+        smoke.type_field("Buscar por descrição", "ui-filter-no-match")
+        smoke.hide_keyboard()
+        smoke.tap_text("Fechar sem aplicar")
+        smoke.wait_for("ui-smoke-retroactive")
+        smoke.tap_text("Filtrar")
+        smoke.type_field("Buscar por descrição", "ui-filter-no-match")
+        smoke.hide_keyboard()
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+        smoke.tap_text("Filtrar · 1 filtro")
+        smoke.tap_text("Limpar")
+        smoke.tap_text("Fechar sem aplicar")
+        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+        smoke.tap_text("Filtrar · 1 filtro")
+        smoke.tap_text("Limpar")
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("ui-smoke-retroactive")
+        smoke.wait_for("Filtrar")
+        smoke.tap_text("Filtrar")
+        smoke.tap_text("Situação · Todas")
+        smoke.tap_list_item("Previsões")
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+        smoke.tap_text("Filtrar · 1 filtro")
+        smoke.tap_text("Situação · Previsões")
+        smoke.tap_list_item("Todas")
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("ui-smoke-retroactive")
+        smoke.wait_for("Filtrar")
+        smoke.tap_text("Filtrar")
+        smoke.tap_text("Tipo de movimento · Todos")
+        smoke.tap_list_item("Entradas")
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+        smoke.tap_text("Filtrar · 1 filtro")
+        smoke.tap_text("Tipo de movimento · Entradas")
+        smoke.tap_list_item("Todos")
+        smoke.tap_text("Ordem cronológica · Mais recentes primeiro")
+        smoke.tap_list_item("Mais antigos primeiro")
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("ui-smoke-retroactive")
+        smoke.wait_for("Filtrar · 1 filtro")
+        smoke.tap_text("Filtrar · 1 filtro")
+        smoke.tap_text("Ordem cronológica · Mais antigos primeiro")
+        smoke.tap_list_item("Mais recentes primeiro")
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("ui-smoke-retroactive")
+        smoke.wait_for("Filtrar")
+        smoke.step = "checking inclusive date-range movement filtering"
+        selected_month = retro_initial_date.strftime("%Y-%m")
+        month_start = retro_initial_date.replace(day=1)
+        month_end = (month_start + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
+        month_start_label = month_start.strftime("%d/%m/%Y")
+        month_end_label = month_end.strftime("%d/%m/%Y")
+        smoke.tap_text("Filtrar")
+        smoke.tap_text(f"Mês da lista · {selected_month}")
+        smoke.tap_list_item("Intervalo de datas")
+        smoke.tap_text(f"De · {month_start_label}")
+        smoke.select_day(retro_initial_date, month_start)
+        smoke.tap_text("Aplicar filtros")
+        smoke.wait_for("ui-smoke-retroactive")
+        if retro_initial_date < month_end:
+            no_match_date = retro_initial_date + dt.timedelta(days=1)
+            no_match_label = no_match_date.strftime("%d/%m/%Y")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text(f"De · {retro_initial_label}")
+            smoke.select_day(no_match_date, retro_initial_date)
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("Nenhuma movimentação neste intervalo.")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text(f"Intervalo da lista · {no_match_label} a {month_end_label}")
+            smoke.tap_list_item("Mês selecionado")
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.wait_for("Filtrar")
+        else:
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text(f"Intervalo da lista · {retro_initial_label} a {month_end_label}")
+            smoke.tap_list_item("Mês selecionado")
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.wait_for("Filtrar")
+
+        smoke.step = "checking advanced movement metadata filters"
+        for selector, chosen, selected_button, all_choice, all_button in [
+            ("Conta · Todas", "Sem conta", "Conta · Sem conta", "Todas", "Conta · Todas"),
+            ("Cartão · Todos", "Sem cartão", "Cartão · Sem cartão", "Todos", "Cartão · Todos"),
+            ("Categoria · Todas", "Sem categoria", "Categoria · Sem categoria", "Todas", "Categoria · Todas"),
+            ("Projeto · Todos", "Sem projeto", "Projeto · Sem projeto", "Todos", "Projeto · Todos"),
+            ("Origem · Todas", "Movimento simples", "Origem · Movimento simples", "Todas", "Origem · Todas"),
+            ("Classe de evento · Todas", "Externo", "Classe de evento · Externo", "Todas", "Classe de evento · Todas"),
+        ]:
+            smoke.tap_text("Filtrar")
+            smoke.tap_text(selector)
+            smoke.tap_list_item(chosen)
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.wait_for("Filtrar · 1 filtro")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text(selected_button)
+            smoke.tap_list_item(all_choice)
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.wait_for("Filtrar")
+
+        smoke.step = "checking initial negative cash and daily minimum"
+        smoke.tap_text("Início")
+        smoke.wait_for_scrolled("Fechamento · -R$ 12,34", contains=True)
+        smoke.wait_for_scrolled(
+            f"Menor saldo diário · -R$ 12,34 em {retro_initial_label}",
+            contains=True,
+        )
+        smoke.tap_text("Mov.")
+
+        smoke.step = "editing a saved simple movement retroactively"
+        smoke.tap_text("Editar")
+        smoke.wait_for("Editar movimentação")
+        smoke.replace_field("Descrição", "ui-smoke-retroactive-edited")
+        if smoke.value(smoke.field("Descrição")) != "ui-smoke-retroactive-edited":
+            raise SmokeFailure("The retroactive description edit was not entered in its field.")
+        smoke.hide_keyboard()
+        smoke.replace_field("Valor em reais", "19,99")
+        if smoke.value(smoke.field("Valor em reais")) != "19,99":
+            raise SmokeFailure("The retroactive amount edit was not entered in its field.")
+        smoke.hide_keyboard()
+        smoke.choose_previous_day("Data do fato, se aconteceu", retro_fact_date, retro_initial_date)
+        if smoke.button_text_after_label("Data do pagamento/recebimento") != retro_fact_label:
+            raise SmokeFailure("Editing the fact date did not move the linked payment date.")
+        smoke.step = "setting a distinct retroactive payment date"
+        smoke.choose_previous_day("Data do pagamento/recebimento", retro_payment_date, retro_fact_date)
+        if smoke.button_text_after_label("Data do pagamento/recebimento") != retro_payment_label:
+            raise SmokeFailure("The manually selected retroactive payment date was not retained.")
+        smoke.tap_text("Salvar movimentação")
+        smoke.wait_for("ui-smoke-retroactive-edited")
+        smoke.wait_for("R$ 19,99", contains=True)
+        rows, _ = smoke.nodes()
+        retro_line = next(
+            (smoke.value(node) for node in rows if "Fato:" in smoke.value(node) and "Caixa:" in smoke.value(node)),
+            "",
+        )
+        if retro_fact_label not in retro_line or retro_payment_label not in retro_line:
+            raise SmokeFailure("The saved retroactive movement did not preserve its separate fact and payment dates.")
+        smoke.step = "checking retroactive negative cash recalculation"
+        smoke.tap_text("Início")
+        smoke.wait_for_scrolled("Fechamento · -R$ 19,99", contains=True)
+        smoke.wait_for_scrolled(
+            f"Menor saldo diário · -R$ 19,99 em {retro_payment_label}",
+            contains=True,
+        )
+        smoke.tap_text("Mov.")
+
+        if args.retroactive_only:
+            smoke.step = "checking retroactive edit persistence after process restart"
+            smoke.command("shell", "am", "force-stop", PACKAGE)
+            smoke.command("shell", "am", "start", "-n", ACTIVITY)
+            smoke.wait_for("Desbloquear cofre", timeout=90)
+            smoke.type_field("Senha local", password, password=True)
+            smoke.hide_keyboard()
+            smoke.tap_text("Desbloquear com senha")
+            smoke.wait_for("Início", timeout=120)
+            smoke.wait_for_scrolled("Fechamento · -R$ 19,99", contains=True)
+            smoke.wait_for_scrolled(
+                f"Menor saldo diário · -R$ 19,99 em {retro_payment_label}",
+                contains=True,
+            )
+            smoke.tap_text("Mov.")
+            if (retro_payment_date.year, retro_payment_date.month) != (today.year, today.month):
+                smoke.tap_text("‹")
+            smoke.wait_for_scrolled("ui-smoke-retroactive-edited")
+            smoke.wait_for("R$ 19,99", contains=True)
+            rows, _ = smoke.nodes()
+            if not any(
+                retro_fact_label in smoke.value(node) and retro_payment_label in smoke.value(node)
+                for node in rows
+            ):
+                raise SmokeFailure("The edited retroactive dates did not persist after process restart.")
+            smoke.step = "cleanup of synthetic test profile"
+            smoke.command("shell", "am", "force-stop", PACKAGE)
+            smoke.shell("pm", "clear", PACKAGE)
+            print("AVD_UI_RETROACTIVE_EDIT_PASSED")
+            return 0
+
         smoke.tap_text("Nova movimentação", contains=True)
         smoke.step = "opening movement form"
         smoke.wait_for("Nova movimentação")
         smoke.type_field("Descrição", "ui-smoke-recurring")
         smoke.type_field("Valor em reais", "12,34")
         smoke.hide_keyboard()
+        smoke.step = "selecting fact date with the native calendar"
         smoke.choose_previous_day("Data do fato, se aconteceu", fact_date, today)
         if smoke.button_text_after_label("Data do fato, se aconteceu") != fact_label:
             raise SmokeFailure("The selected fact date did not appear in the form.")
         if smoke.button_text_after_label("Data do pagamento/recebimento") != fact_label:
             raise SmokeFailure("The payment date did not follow the edited fact date.")
+        smoke.step = "overriding payment date with the native calendar"
         smoke.choose_previous_day("Data do pagamento/recebimento", payment_date, fact_date)
         if smoke.button_text_after_label("Data do pagamento/recebimento") != payment_label:
             raise SmokeFailure("The manual payment date was not retained.")
+        smoke.step = "selecting monthly recurrence"
         smoke.tap_text("Mensal")
         first_series_month = month_at_offset(fact_date, 1)
         initial_end_month = max(month_at_offset(today, 1), first_series_month)
         final_series_month = month_at_offset(fact_date, 35)
+        smoke.step = "opening recurrence end-date picker"
         smoke.tap_text("Repetir mensalmente até", contains=True)
         smoke.wait_for("OK")
         month_steps = month_distance(initial_end_month, final_series_month)
-        smoke.tap_repeated("Next month", month_steps)
-        # The platform DatePicker renders the month heading visually but omits
-        # it from the accessibility tree; selecting day 1 commits that month.
-        smoke.tap_text("1")
+        smoke.step = "selecting recurrence end month"
+        compact_picker = smoke.advance_month_picker(month_steps)
+        # The compact DatePicker keeps the day spinner at its initial value (1);
+        # calendar mode needs a day tap because its month heading is not exposed.
+        smoke.step = "committing recurrence end month"
+        if not compact_picker:
+            smoke.tap_text("1")
         smoke.tap_text("OK")
         final_month_label = f"Repetir mensalmente até {MONTH_NAMES_PT_BR[final_series_month.month - 1]} {final_series_month.year}"
         smoke.wait_for(final_month_label)
         smoke.tap_text("Salvar movimentação")
         smoke.step = "finding saved movement"
-        smoke.wait_for("ui-smoke-recurring")
+        smoke.wait_for_scrolled("ui-smoke-recurring")
         rows, _ = smoke.nodes()
         date_line = next((smoke.value(node) for node in rows if "Fato:" in smoke.value(node) and "Caixa:" in smoke.value(node)), "")
         if fact_label not in date_line or payment_label not in date_line:
@@ -720,40 +1119,80 @@ def main() -> int:
         smoke.tap_text("Desbloquear com senha")
         smoke.step = "opening home after unlock"
         smoke.wait_for("Início", timeout=120)
+        # The series' initial realized expense adds R$ 12,34 to the prior
+        # retroactive R$ 19,99 outflow, so the combined current-month balance
+        # after restart must be -R$ 32,33 on the series' cash date.
+        smoke.wait_for_scrolled("Fechamento · -R$ 32,33", contains=True)
+        smoke.wait_for_scrolled(
+            f"Menor saldo diário · -R$ 32,33 em {payment_label}",
+            contains=True,
+        )
         smoke.step = "opening movements after unlock"
         smoke.tap_text("Mov.")
         smoke.step = "finding original movement after unlock"
         if fact_date.month != today.month or fact_date.year != today.year:
             smoke.tap_text("‹")
-        smoke.wait_for("ui-smoke-recurring")
+        smoke.wait_for_scrolled("ui-smoke-recurring")
         rows, _ = smoke.nodes()
         date_line = next((smoke.value(node) for node in rows if "Fato:" in smoke.value(node) and "Caixa:" in smoke.value(node)), "")
         if fact_label not in date_line or payment_label not in date_line:
             raise SmokeFailure("Restarted movement did not preserve the distinct fact and payment dates.")
+        smoke.wait_for_scrolled("ui-smoke-retroactive-edited")
+        smoke.wait_for_scrolled("R$ 19,99", contains=True)
+        rows, _ = smoke.nodes()
+        if not any(
+            retro_fact_label in smoke.value(node) and retro_payment_label in smoke.value(node)
+            for node in rows
+        ):
+            raise SmokeFailure("The edited retroactive fact and payment dates did not persist after process restart.")
         smoke.step = "opening next month forecast"
         smoke.tap_text("›")
-        smoke.wait_for("ui-smoke-recurring")
+        smoke.wait_for_scrolled("ui-smoke-recurring")
         smoke.step = "opening recurring occurrence actions"
         smoke.tap_text("Ações da série")
-        smoke.wait_for("Cancelar todas as pendentes conhecidas")
+        smoke.wait_for_scrolled("Cancelar todas as pendentes conhecidas")
         smoke.tap_list_item("Pular somente esta ocorrência")
         smoke.wait_for("Pular esta ocorrência?")
         smoke.tap_text("Pular somente esta ocorrência")
         smoke.wait_for("Somente esta previsão foi pulada.")
-        smoke.wait_for("Nenhuma movimentação neste mês.")
+        smoke.wait_for_scrolled("Nenhuma movimentação neste mês.")
         smoke.tap_text("‹")
-        smoke.wait_for("ui-smoke-recurring")
+        smoke.wait_for_scrolled("ui-smoke-recurring")
         smoke.tap_text("›")
-        smoke.wait_for("Nenhuma movimentação neste mês.")
+        smoke.wait_for_scrolled("Nenhuma movimentação neste mês.")
         smoke.step = "verifying a later monthly occurrence survived the skip"
         smoke.tap_text("›")
-        smoke.wait_for("ui-smoke-recurring")
+        smoke.wait_for_scrolled("ui-smoke-recurring")
         smoke.tap_repeated("›", 33, interval=0.2)
         smoke.step = "verifying the 36th inclusive occurrence"
-        smoke.wait_for("ui-smoke-recurring")
+        smoke.wait_for_scrolled("ui-smoke-recurring")
         smoke.tap_text("›")
         smoke.step = "verifying recurrence ends after 36 months"
-        smoke.wait_for("Nenhuma movimentação neste mês.")
+        smoke.wait_for_scrolled("Nenhuma movimentação neste mês.")
+
+        smoke.step = "returning to the second future occurrence for the future-scope action"
+        smoke.tap_repeated("‹", 34, interval=0.15)
+        smoke.wait_for_scrolled("ui-smoke-recurring")
+        smoke.tap_text("Ações da série")
+        smoke.wait_for_scrolled("Cancelar esta e as próximas (34)")
+        smoke.tap_list_item("Cancelar esta e as próximas (34)")
+        smoke.wait_for("Cancelar esta e as próximas?")
+        smoke.wait_for("Ocorrências selecionadas: 34 previsão(ões) e 0 compromisso(s).", contains=True)
+        smoke.tap_text("Confirmar cancelamento")
+        smoke.wait_for("A série foi encerrada a partir da ocorrência escolhida; o histórico foi preservado.")
+        smoke.wait_for_scrolled("Nenhuma movimentação neste mês.")
+
+        smoke.step = "checking that the original fact survived the future-scope cancellation"
+        smoke.tap_repeated("‹", 2, interval=0.15)
+        smoke.wait_for_scrolled("ui-smoke-recurring")
+        rows, _ = smoke.nodes()
+        date_line = next((smoke.value(node) for node in rows if "Fato:" in smoke.value(node) and "Caixa:" in smoke.value(node)), "")
+        if fact_label not in date_line or payment_label not in date_line:
+            raise SmokeFailure("Cancelling this and following occurrences changed the original fact or payment date.")
+        smoke.tap_text("›")
+        smoke.wait_for_scrolled("Nenhuma movimentação neste mês.")
+        smoke.tap_text("›")
+        smoke.wait_for_scrolled("Nenhuma movimentação neste mês.")
         smoke.step = "cleanup of synthetic test profile"
         smoke.command("shell", "am", "force-stop", PACKAGE)
         smoke.shell("pm", "clear", PACKAGE)

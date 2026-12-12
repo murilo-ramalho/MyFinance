@@ -89,6 +89,7 @@ object BookMovementQueries {
 
     fun cashFlows(book: JSONObject, through: String): List<BookMovementRecord> {
         Movements.validateDate(through)
+        if (through < "${text(book, "openingMonth")}-01") return emptyList()
         val records = mutableListOf<BookMovementRecord>()
         val accounts = rows(book, "accounts").associateBy { text(it, "id") }
         val operations = rows(book, "operations").associateBy { text(it, "id") }
@@ -145,6 +146,7 @@ object BookMovementQueries {
                     projectId = projectId,
                     occurredTime = occurredTime,
                     settledTime = nullableText(payment, "settledTime"),
+                    cardId = nullableText(operation, "cardId"),
                     paymentMethod = paymentMethod,
                     recurrenceKey = nullableText(operation, "recurrenceKey"),
                 )

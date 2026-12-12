@@ -1,6 +1,7 @@
 package br.com.myfinance.kotlin.commands
 
 import br.com.myfinance.domain.Direction
+import br.com.myfinance.domain.Dates
 import br.com.myfinance.domain.Exact
 import br.com.myfinance.domain.FlowKind
 import br.com.myfinance.domain.Movement
@@ -17,6 +18,7 @@ import br.com.myfinance.domain.ShortMonthPolicy
 import br.com.myfinance.kotlin.BookStructureChecks
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import br.com.myfinance.kotlin.queries.BookFinancialQueries
+import br.com.myfinance.kotlin.queries.BookInvoiceQueries
 import br.com.myfinance.kotlin.queries.BookInvestmentQueries
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,7 +36,86 @@ import java.util.Locale
 class BookCommandService(private val database: SqlCipherBookDatabase) {
     fun saveMovement(movement: Movement, context: CommandContext): JSONObject = execute(movement, context, null)
 
+    /** Converts a simple movement into an operation without duplicating its cash flow. */
+    fun promoteMovement(movementId: String, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "promote-movement").put("movementId", movementId)
+        return executeAuditedMutation("promote-movement", "movimentação", command, context) { next ->
+            val movements = next.getJSONArray("movements")
+            val movementRow = findById(movements, movementId)
+                ?: throw IllegalArgumentException("Movimentação inexistente.")
+            val movement = parseMovement(movementRow)
+            require(movement.recurrenceKey == null) {
+                "Edite esta ocorrência pela lista para preservar o vínculo da série."
+            }
+            require(movement.flowKind == null || movement.flowKind == FlowKind.EXTERNAL) {
+                "Abra a operação de origem desse evento."
+            }
+            val account = movement.accountId?.let { accountId ->
+                findById(next.getJSONArray("accounts"), accountId)
+                    ?: throw IllegalArgumentException("Conta da movimentação inexistente.")
+            } ?: rows(next, "accounts").firstOrNull {
+                it.optString("kind") == "cash" && it.optString("moneyType") == movement.moneyType.name.lowercase(Locale.ROOT)
+            } ?: throw IllegalArgumentException("Cadastre a conta dessa movimentação.")
+            require(account.optString("kind") == "cash") { "Escolha uma conta de caixa para a movimentação." }
+
+            val input = OperationInput(
+                id = movement.id,
+                title = movement.title,
+                direction = movement.direction,
+                amountMinor = movement.amountMinor,
+                nature = if (movement.nature == Nature.FORECAST) Nature.FORECAST else Nature.COMMITMENT,
+                occurredOn = movement.occurredOn,
+                expectedOn = movement.expectedOn,
+                accountId = account.getString("id"),
+                categoryId = movement.categoryId,
+                projectId = movement.projectId,
+                cardId = movement.cardId,
+                dueOn = movement.plannedSettlementOn ?: movement.settledOn
+                    ?: throw IllegalArgumentException("A movimentação não tem data de caixa para criar a obrigação."),
+                installmentCount = 1,
+                shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                paymentMethod = movement.paymentMethod,
+                initialPaidMinor = if (movement.nature == Nature.REALIZED) movement.amountMinor else 0L,
+                settledOn = movement.settledOn,
+                occurredTime = movement.occurredTime,
+                settledTime = movement.settledTime,
+            )
+            validateOperation(input, context, next)
+            appendOperationToBook(next, input)
+
+            val movementIndex = (0 until movements.length()).first { movements.getJSONObject(it).optString("id") == movementId }
+            movements.remove(movementIndex)
+        }
+    }
+
     fun createOperation(input: OperationInput, context: CommandContext): JSONObject = executeOperation(input, context)
+
+    /** Edits operation metadata without recalculating obligations or rewriting payment history. */
+    fun editOperation(
+        operationId: String,
+        title: String,
+        categoryId: String?,
+        projectId: String?,
+        occurredOn: String?,
+        context: CommandContext,
+    ): JSONObject {
+        val command = JSONObject()
+            .put("kind", "edit-operation")
+            .put("operationId", operationId)
+            .put("title", title)
+            .put("categoryId", categoryId ?: JSONObject.NULL)
+            .put("projectId", projectId ?: JSONObject.NULL)
+            .put("occurredOn", occurredOn ?: JSONObject.NULL)
+        return executeAuditedMutation("edit-operation", "operação", command, context) { next ->
+            val operation = findById(next.getJSONArray("operations"), operationId)
+                ?: throw IllegalArgumentException("Operação inexistente.")
+            occurredOn?.let { actualDate(it, context.today) }
+            operation.put("title", title)
+                .put("categoryId", categoryId ?: JSONObject.NULL)
+                .put("projectId", projectId ?: JSONObject.NULL)
+                .put("occurredOn", occurredOn ?: JSONObject.NULL)
+        }
+    }
 
     /** Revises an existing operation while preserving its installment identities and payment history. */
     fun reviseOperation(input: OperationInput, context: CommandContext): JSONObject {
@@ -114,9 +195,109 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
     }
 
+    /** Confirms a forecast as a commitment without creating a payment or replacing its baseline. */
+    fun confirmOperation(input: OperationConfirmationInput, context: CommandContext): JSONObject {
+        val command = JSONObject()
+            .put("kind", "confirm-operation")
+            .put("operationId", input.operationId)
+            .put("amountMinor", input.amountMinor)
+            .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
+        return executeAuditedMutation("confirm-operation", "operação", command, context) { next ->
+            val operation = findById(next.getJSONArray("operations"), input.operationId)
+                ?: throw IllegalArgumentException("Operação inexistente.")
+            require(operation.optString("nature") == "forecast") { "Somente uma previsão pode ser confirmada." }
+            Exact.requireSafe(input.amountMinor, positive = true)
+            input.occurredOn?.let { actualDate(it, context.today) }
+
+            val obligations = next.getJSONArray("obligations")
+            val installments = (0 until obligations.length()).map { obligations.getJSONObject(it) }
+                .filter { it.optString("operationId") == input.operationId }
+                .sortedBy { it.optInt("position") }
+            require(installments.isNotEmpty()) { "A operação não tem parcelas para confirmar." }
+            val confirmedAmounts = Exact.allocateMinor(input.amountMinor, installments.size)
+            installments.forEachIndexed { index, obligation ->
+                require(confirmedAmounts[index] >= paidMinor(next, obligation.getString("id"))) {
+                    "O total confirmado não pode ficar abaixo dos pagamentos históricos. Corrija o pagamento ou registre uma devolução."
+                }
+                obligation.put("amountMinor", confirmedAmounts[index])
+            }
+
+            operation.put("amountMinor", input.amountMinor)
+                .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
+                .put("nature", "commitment")
+                .put("occurredTime", if (input.occurredOn == null) JSONObject.NULL else nullableString(operation, "occurredTime") ?: JSONObject.NULL)
+        }
+    }
+
     fun settlePayment(input: SettlementInput, context: CommandContext): JSONObject = executeSettlement(input, context, false)
 
     fun correctSettlement(input: SettlementInput, context: CommandContext): JSONObject = executeSettlement(input, context, true)
+
+    /** Pays a card invoice from digital cash, applying eligible card refunds before cash. */
+    fun payInvoice(input: InvoicePaymentInput, context: CommandContext): JSONObject = executeAuditedMutation(
+        "pay-invoice", "fatura", invoicePaymentCommandJson(input), context,
+    ) { next ->
+        require(input.cardId.isNotBlank()) { "Escolha o cartão da fatura." }
+        require(input.accountId.isNotBlank()) { "Escolha a conta digital de pagamento." }
+        require(Dates.monthAtOffset(input.month, 0) == input.month) { "Mês de fatura inválido." }
+        actualDate(input.settledOn, context.today)
+        Exact.requireSafe(input.amountMinor)
+        require(input.amountMinor >= 0L) { "O pagamento da fatura não pode ser negativo." }
+
+        require(findById(next.getJSONArray("cards"), input.cardId) != null) { "Cartão inexistente." }
+        val account = findById(next.getJSONArray("accounts"), input.accountId)
+            ?: throw IllegalArgumentException("Conta de pagamento inexistente.")
+        require(account.optString("kind") == "cash" && account.optString("moneyType") == "digital") {
+            "Pague a fatura usando uma conta digital de caixa."
+        }
+        require(input.paymentMethod == null || input.paymentMethod in setOf(
+            PaymentMethod.DEBIT, PaymentMethod.PIX, PaymentMethod.TRANSFER,
+        )) { "Forma de pagamento de fatura inválida." }
+
+        val invoice = BookInvoiceQueries.summary(next, input.cardId, input.month, input.settledOn)
+        require(input.amountMinor <= invoice.payableMinor) { "Pagamento maior que a fatura após créditos." }
+        require(input.amountMinor > 0L || invoice.creditMinor > 0L) { "Informe um pagamento ou crédito disponível." }
+
+        var cashRemaining = input.amountMinor
+        val settlements = next.getJSONArray("settlements")
+        val credits = BookInvoiceQueries.availableCredits(next, input.cardId, input.settledOn)
+        val creditRemaining = credits.associate { it.refundId to it.availableMinor }.toMutableMap()
+        for (obligation in invoice.obligations) {
+            var obligationRemaining = BookInvoiceQueries.remainingMinor(next, obligation.id)
+            for (credit in credits) {
+                val available = creditRemaining[credit.refundId] ?: 0L
+                val amount = minOf(obligationRemaining, available)
+                if (amount > 0L) {
+                    settlements.put(settlementJson(SettlementInput(
+                        id = "${context.requestId}:credit:${credit.refundId}:${obligation.id}",
+                        obligationId = obligation.id,
+                        amountMinor = amount,
+                        settledOn = input.settledOn,
+                        accountId = null,
+                        method = SettlementMethod.CARD_CREDIT,
+                        creditRefundId = credit.refundId,
+                    )))
+                    creditRemaining[credit.refundId] = available - amount
+                    obligationRemaining -= amount
+                }
+            }
+            val cashAmount = minOf(cashRemaining, obligationRemaining)
+            if (cashAmount > 0L) {
+                settlements.put(settlementJson(SettlementInput(
+                    id = "${context.requestId}:cash:${obligation.id}",
+                    obligationId = obligation.id,
+                    amountMinor = cashAmount,
+                    settledOn = input.settledOn,
+                    accountId = input.accountId,
+                    method = SettlementMethod.CASH,
+                    creditRefundId = null,
+                    paymentMethod = input.paymentMethod,
+                )))
+                cashRemaining -= cashAmount
+            }
+        }
+        require(cashRemaining == 0L) { "O pagamento excede as obrigações desta fatura." }
+    }
 
     fun saveCategory(input: CategoryInput, context: CommandContext): JSONObject = executeAuditedMutation(
         "save-category", "categoria", JSONObject().put("kind", "save-category").put("category", categoryJson(input)), context,
@@ -647,6 +828,66 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
     }
 
+    /** Revises this and later cycles while retaining every operation and payment identity. */
+    fun reviseRecurrence(ruleId: String, fromPosition: Long, amountMinor: Long, title: String, context: CommandContext): JSONObject {
+        val command = JSONObject()
+            .put("kind", "revise-recurrence")
+            .put("ruleId", ruleId)
+            .put("fromPosition", fromPosition)
+            .put("amountMinor", amountMinor)
+            .put("title", title)
+        return executeAuditedMutation("revise-recurrence", "série", command, context) { next ->
+            Exact.requireSafe(fromPosition)
+            Exact.requireSafe(amountMinor, positive = true)
+            require(fromPosition >= 0) { "Posição inválida." }
+            require(title.isNotBlank()) { "Informe o título da série." }
+
+            val rule = findById(next.getJSONArray("recurrenceRules"), ruleId)
+                ?: throw IllegalArgumentException("Série inexistente.")
+            val simple = rule.has("simpleTemplate") && !rule.isNull("simpleTemplate")
+            if (simple) {
+                val hasEditedFuture = rows(next, "movements").any { movement ->
+                    val key = nullableString(movement, "recurrenceKey")
+                    key != null && key.startsWith("$ruleId:") && movement.optString("nature") != "realized"
+                        && key.substringAfterLast(':').toLongOrNull()?.let { it >= fromPosition } == true
+                }
+                require(!hasEditedFuture) {
+                    "Altere as ocorrências já editadas individualmente antes de revisar a série."
+                }
+            }
+
+            val revisions = rule.optJSONArray("revisions") ?: JSONArray()
+            val revisedRows = JSONArray()
+            for (index in 0 until revisions.length()) {
+                val revision = revisions.getJSONObject(index)
+                if (safeLong(revision, "fromPosition") != fromPosition) revisedRows.put(JSONObject(revision.toString()))
+            }
+            revisedRows.put(JSONObject()
+                .put("fromPosition", fromPosition)
+                .put("amountMinor", amountMinor)
+                .put("title", title))
+            rule.put("revisions", revisedRows)
+                .put("version", safeSum(listOf(safeLong(rule, "version"), 1L)))
+
+            val affectedOperations = rows(next, "operations").filter { operation ->
+                val key = nullableString(operation, "recurrenceKey")
+                key != null && key.startsWith("$ruleId:")
+                    && key.substringAfterLast(':').toLongOrNull()?.let { it >= fromPosition } == true
+            }
+            val obligations = next.getJSONArray("obligations")
+            for (operation in affectedOperations) {
+                if (operationPaidMinor(next, operation.getString("id")) > 0L) continue
+                val installments = (0 until obligations.length()).map { obligations.getJSONObject(it) }
+                    .filter { it.optString("operationId") == operation.optString("id") }
+                    .sortedBy { it.optInt("position") }
+                require(installments.isNotEmpty()) { "A ocorrência não tem parcelas para revisar." }
+                val allocations = Exact.allocateMinor(amountMinor, installments.size)
+                operation.put("title", title).put("amountMinor", amountMinor)
+                installments.forEachIndexed { index, obligation -> obligation.put("amountMinor", allocations[index]) }
+            }
+        }
+    }
+
     fun completeRecurrence(ruleId: String, completedOn: String, context: CommandContext): JSONObject {
         val command = JSONObject().put("kind", "complete-recurrence").put("ruleId", ruleId).put("completedOn", completedOn)
         return executeAuditedMutation("complete-recurrence", "execução da série", command, context) { next ->
@@ -1043,10 +1284,37 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
 
         val next = JSONObject(current.toString())
+        appendOperationToBook(next, input, acquisitionPlanId)
+
+        stockLot?.let { next.getJSONArray("stockLots").put(stockLotJson(it)) }
+        acquisitionPlanId?.let { planId ->
+            val plan = findById(next.getJSONArray("plans"), planId) ?: throw IllegalArgumentException("Aquisição inexistente.")
+            plan.put("convertedOperationId", input.id)
+        }
+
+        val auditKind = when {
+            stockLot != null -> "purchase-stock"
+            acquisitionPlanId != null -> "convert-plan"
+            else -> "create-operation"
+        }
+        appendAudit(current, next, context, auditKind, content)
+        try {
+            BookStructureChecks.check(next)
+        } catch (_: Exception) {
+            throw IllegalArgumentException(if (stockLot == null) "A operação não passou pela validação financeira do livro." else "A compra de estoque não passou pela validação financeira do livro.")
+        }
+        try {
+            database.restoreBook(next, expectedRevision)
+        } catch (_: Exception) {
+            throw IOException(if (stockLot == null) "Não foi possível salvar a operação; o livro anterior foi preservado." else "Não foi possível salvar a compra; o livro anterior foi preservado.")
+        }
+        return database.loadBook() ?: throw IOException(if (stockLot == null) "A operação não foi confirmada no livro." else "A compra de estoque não foi confirmada no livro.")
+    }
+
+    private fun appendOperationToBook(next: JSONObject, input: OperationInput, acquisitionPlanId: String? = null) {
         val operations = next.getJSONArray("operations")
         require(findById(operations, input.id) == null && input.id.isNotBlank()) { "Este identificador já pertence a uma operação." }
-        val operation = operationJson(input, acquisitionPlanId)
-        operations.put(operation)
+        operations.put(operationJson(input, acquisitionPlanId))
 
         val obligations = next.getJSONArray("obligations")
         val amounts = Exact.allocateMinor(input.amountMinor, input.installmentCount)
@@ -1072,7 +1340,6 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             require(input.cardId == null) { "Registre o pagamento de cartão pela fatura." }
             val settledOn = input.settledOn ?: throw IllegalArgumentException("Informe a data do pagamento inicial.")
             require(initialPaidMinor <= input.amountMinor) { "Pagamento inicial inválido." }
-            actualDate(settledOn, context.today)
             var remaining = initialPaidMinor
             val settlements = next.getJSONArray("settlements")
             for (obligation in createdObligations) {
@@ -1094,30 +1361,6 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             }
             check(remaining == 0L)
         }
-
-        stockLot?.let { next.getJSONArray("stockLots").put(stockLotJson(it)) }
-        acquisitionPlanId?.let { planId ->
-            val plan = findById(next.getJSONArray("plans"), planId) ?: throw IllegalArgumentException("Aquisição inexistente.")
-            plan.put("convertedOperationId", input.id)
-        }
-
-        val auditKind = when {
-            stockLot != null -> "purchase-stock"
-            acquisitionPlanId != null -> "convert-plan"
-            else -> "create-operation"
-        }
-        appendAudit(current, next, context, auditKind, content)
-        try {
-            BookStructureChecks.check(next)
-        } catch (_: Exception) {
-            throw IllegalArgumentException(if (stockLot == null) "A operação não passou pela validação financeira do livro." else "A compra de estoque não passou pela validação financeira do livro.")
-        }
-        try {
-            database.restoreBook(next, expectedRevision)
-        } catch (_: Exception) {
-            throw IOException(if (stockLot == null) "Não foi possível salvar a operação; o livro anterior foi preservado." else "Não foi possível salvar a compra; o livro anterior foi preservado.")
-        }
-        return database.loadBook() ?: throw IOException(if (stockLot == null) "A operação não foi confirmada no livro." else "A compra de estoque não foi confirmada no livro.")
     }
 
     private fun validateStockLot(operation: OperationInput, lot: StockLotInput, context: CommandContext, book: JSONObject) {
@@ -1355,6 +1598,15 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
             .put("settledTime", input.settledTime ?: JSONObject.NULL))
 
+    private fun invoicePaymentCommandJson(input: InvoicePaymentInput): JSONObject = JSONObject()
+        .put("kind", "pay-invoice")
+        .put("cardId", input.cardId)
+        .put("month", input.month)
+        .put("amountMinor", input.amountMinor)
+        .put("accountId", input.accountId)
+        .put("settledOn", input.settledOn)
+        .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
+
     private fun settlementJson(input: SettlementInput): JSONObject = JSONObject()
         .put("id", input.id)
         .put("obligationId", input.obligationId)
@@ -1377,6 +1629,13 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
             .filter { it.optString("obligationId") == obligationId }
             .map { safeLong(it, "amountMinor") },
     )
+
+    private fun operationPaidMinor(book: JSONObject, operationId: String): Long {
+        val obligationIds = rows(book, "obligations").filter { it.optString("operationId") == operationId }
+            .map { it.optString("id") }.toSet()
+        return safeSum(rows(book, "settlements").filter { it.optString("obligationId") in obligationIds }
+            .map { safeLong(it, "amountMinor") })
+    }
 
     private fun validateSimpleOccurrence(rule: JSONObject, position: Long) {
         Exact.requireSafe(position)
@@ -1836,6 +2095,12 @@ data class OperationInput(
     val settledTime: String? = null,
 )
 
+data class OperationConfirmationInput(
+    val operationId: String,
+    val amountMinor: Long,
+    val occurredOn: String?,
+)
+
 enum class SettlementMethod(val value: String) {
     CASH("cash"), CARD_CREDIT("card-credit"),
 }
@@ -1850,6 +2115,15 @@ data class SettlementInput(
     val creditRefundId: String?,
     val paymentMethod: PaymentMethod? = null,
     val settledTime: String? = null,
+)
+
+data class InvoicePaymentInput(
+    val cardId: String,
+    val month: String,
+    val amountMinor: Long,
+    val accountId: String,
+    val settledOn: String,
+    val paymentMethod: PaymentMethod? = null,
 )
 
 enum class RefundStatus(val value: String) {

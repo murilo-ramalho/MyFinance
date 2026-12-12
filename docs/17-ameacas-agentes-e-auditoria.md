@@ -35,7 +35,7 @@ Este complemento deve ser lido junto com `docs/06-seguranca.md` e `AGENTS.md`. S
 - Banco: SQLCipher verificado no runtime nativo; impedir fallback sem criptografia; não gravar dados antes da validação.
 - Backup: cópia SQLite consistente; envelope com criptografia **autenticada** e KDF robusta, `schema_version` e verificação de integridade; restauração em ambiente temporário; senha de recuperação distinta da credencial de login.
 - Importação CSV/OFX: validação de volume, formatos, negativos, precisão, arquivos malformados; proteção contra CSV formula injection na exportação; revisão de conciliação antes do commit.
-- UI: bloquear informações sensíveis em screenshots/switcher conforme política e capacidades da plataforma; bloqueio após inatividade/background; não confundir obscurecimento de tela com criptografia.
+- UI: bloquear informações sensíveis em screenshots/switcher conforme política e capacidades da plataforma; bloqueio após inatividade/background; não confundir obscurecimento de tela com criptografia. A instalação Kotlin usa `FLAG_SECURE` e bloqueio da sessão ao ir para segundo plano; a evidência em AVD está em CT-098, e validação em telefone físico continua pendente.
 
 ## Gate mínimo para aceitar código de IA
 

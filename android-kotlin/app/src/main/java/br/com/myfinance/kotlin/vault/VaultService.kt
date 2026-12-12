@@ -5,6 +5,7 @@ import br.com.myfinance.kotlin.BookStructureChecks
 import br.com.myfinance.kotlin.commands.BookCommandService
 import br.com.myfinance.kotlin.commands.CommandContext
 import br.com.myfinance.kotlin.commands.OperationInput
+import br.com.myfinance.kotlin.commands.OperationConfirmationInput
 import br.com.myfinance.kotlin.commands.ProjectInput
 import br.com.myfinance.kotlin.commands.ProjectEditInput
 import br.com.myfinance.kotlin.commands.BudgetInput
@@ -20,6 +21,7 @@ import br.com.myfinance.kotlin.commands.CardInput
 import br.com.myfinance.kotlin.commands.AcquisitionPlanInput
 import br.com.myfinance.kotlin.commands.ToolInput
 import br.com.myfinance.kotlin.commands.ReserveInput
+import br.com.myfinance.kotlin.commands.InvoicePaymentInput
 import br.com.myfinance.kotlin.commands.RefundInput
 import br.com.myfinance.kotlin.commands.SettlementInput
 import br.com.myfinance.kotlin.commands.TransferInput
@@ -364,6 +366,11 @@ class VaultService(context: Context) {
             return BookCommandService(database).saveMovement(movement, context)
         }
 
+        fun promoteMovement(movementId: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).promoteMovement(movementId, context)
+        }
+
         fun saveAccount(account: AccountInput, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).saveAccount(account, context)
@@ -484,6 +491,11 @@ class VaultService(context: Context) {
             return BookCommandService(database).saveRecurrenceRule(rule, context)
         }
 
+        fun reviseRecurrence(ruleId: String, fromPosition: Long, amountMinor: Long, title: String, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).reviseRecurrence(ruleId, fromPosition, amountMinor, title, context)
+        }
+
         fun completeRecurrence(ruleId: String, completedOn: String, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).completeRecurrence(ruleId, completedOn, context)
@@ -516,14 +528,36 @@ class VaultService(context: Context) {
             return BookCommandService(database).createOperation(operation, context)
         }
 
+        fun editOperation(
+            operationId: String,
+            title: String,
+            categoryId: String?,
+            projectId: String?,
+            occurredOn: String?,
+            context: CommandContext,
+        ): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).editOperation(operationId, title, categoryId, projectId, occurredOn, context)
+        }
+
         fun reviseOperation(operation: OperationInput, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).reviseOperation(operation, context)
         }
 
+        fun confirmOperation(operation: OperationConfirmationInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).confirmOperation(operation, context)
+        }
+
         fun settlePayment(settlement: SettlementInput, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).settlePayment(settlement, context)
+        }
+
+        fun payInvoice(payment: InvoicePaymentInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).payInvoice(payment, context)
         }
 
         fun correctSettlement(settlement: SettlementInput, context: CommandContext): JSONObject {

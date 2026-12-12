@@ -83,7 +83,7 @@ Saldo elegível inicial = R$ 3.500; saídas previstas/contratadas até próximo 
 - **RN-071:** Correção financeira mantém registro de auditoria com `before/after`, timestamp e motivo opcional; nunca logar senhas, chaves, detalhes sensíveis de backup.
 - **RN-072:** Reclassificar categoria/projeto altera relatórios, não altera o saldo de caixa.
 - **RN-073:** Restore completo exige backup consistente e validado; sem restauração parcial silenciosa.
-- **RN-074:** Confirmação de previsão não cria uma segunda despesa; concilia previsão à realização, com desvio documentado.
+- **RN-074:** Confirmar uma previsão converte-a em compromisso, sem criar segunda despesa nem liquidação; preserva previsão-base e pagamentos existentes e permite documentar o desvio.
 
 ## Invariantes para testes
 
@@ -107,7 +107,7 @@ Os identificadores **RN-080 a RN-100** estão definidos integralmente nos docume
 - **RN-104:** Orçamento e previsão são metadados de planejamento; jamais inventar pagamento real para fechar uma previsão ou cancelar diferença.
 - **RN-105:** Consumo de material previamente comprado pode compor custo de produção, mas não gera nova saída de caixa. Gastos menores são visões/filtros da mesma fonte de dados.
 - **RN-106:** «LETREIRO» e «ZOKI» da amostra são vendas **distintas**; deduplicação automática depende de evidência forte, não de valor/data.
-- **RN-107:** No atraso, preservar vencimento original e nova data de pagamento; no adiantamento, registrar pagamento na data antecipada, atualizando caixa sem mover o fato econômico original.
+- **RN-107:** No atraso, preservar e exibir o vencimento original (`due_on`) e a nova data planejada de pagamento (`planned_settlement_on`); reagendar novamente inicia pela data planejada salva. No adiantamento, registrar o pagamento na data antecipada, atualizando caixa sem mover o fato econômico original.
 - **RN-108:** Operações de cancelamento/reembolso são eventos distintos e reversíveis apenas mediante correções auditadas ou compensações; cancelamento de financiamento no app não altera contrato externo.
 - **RN-109:** Escolha de alcance para ações em séries é obrigatória quando o usuário tenta alterar mais de uma ocorrência, com prévia do impacto.
 - **RN-110:** Regra mensal «dia 2 de novembro/2026 até janeiro/2027, inclusivo» gera três ocorrências, e nenhuma em fevereiro. Pular só dezembro não anula novembro/janeiro.

@@ -3,6 +3,7 @@ package br.com.myfinance.kotlin
 import android.app.DatePickerDialog
 import android.net.Uri
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,10 +18,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
@@ -30,27 +33,34 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.remember
@@ -70,6 +80,7 @@ import br.com.myfinance.kotlin.commands.CardInput
 import br.com.myfinance.kotlin.commands.AcquisitionPlanInput
 import br.com.myfinance.kotlin.commands.ToolInput
 import br.com.myfinance.kotlin.commands.OperationInput
+import br.com.myfinance.kotlin.commands.OperationConfirmationInput
 import br.com.myfinance.kotlin.commands.ProjectInput
 import br.com.myfinance.kotlin.commands.ProjectEditInput
 import br.com.myfinance.kotlin.commands.BudgetInput
@@ -81,6 +92,7 @@ import br.com.myfinance.kotlin.commands.StockLotInput
 import br.com.myfinance.kotlin.commands.StockUseInput
 import br.com.myfinance.kotlin.commands.ProductionCostInput
 import br.com.myfinance.kotlin.commands.ReserveInput
+import br.com.myfinance.kotlin.commands.InvoicePaymentInput
 import br.com.myfinance.kotlin.commands.SettlementInput
 import br.com.myfinance.kotlin.commands.SettlementMethod
 import br.com.myfinance.kotlin.commands.RefundInput
@@ -89,11 +101,17 @@ import br.com.myfinance.kotlin.commands.RefundStatus
 import br.com.myfinance.kotlin.commands.RecurrenceScope
 import br.com.myfinance.kotlin.commands.TransferInput
 import br.com.myfinance.kotlin.queries.MovementListQueries
+import br.com.myfinance.kotlin.queries.MovementListFilter
+import br.com.myfinance.kotlin.queries.MovementListClass
+import br.com.myfinance.kotlin.queries.MovementListOrder
+import br.com.myfinance.kotlin.queries.MovementListSelection
+import br.com.myfinance.kotlin.queries.MovementListSource
 import br.com.myfinance.kotlin.queries.MovementListRow
 import br.com.myfinance.kotlin.queries.BookOperationQueries
 import br.com.myfinance.kotlin.queries.BookMovementQueries
 import br.com.myfinance.kotlin.queries.OpenObligationRow
 import br.com.myfinance.kotlin.queries.BookFinancialQueries
+import br.com.myfinance.kotlin.queries.BookInvoiceQueries
 import br.com.myfinance.kotlin.queries.BookProjectQueries
 import br.com.myfinance.kotlin.queries.ProjectCashFlowSummary
 import br.com.myfinance.kotlin.queries.BookBudgetQueries
@@ -199,6 +217,10 @@ class MainActivity : FragmentActivity() {
         private set
     internal var selectedTab by mutableStateOf("home")
         private set
+    internal var invoiceMonth by mutableStateOf(currentMonth())
+        private set
+    internal var selectedInvoiceMonth by mutableStateOf(currentMonth())
+        private set
     internal var movementEditorOpen by mutableStateOf(false)
         private set
     internal var accountEditorOpen by mutableStateOf(false)
@@ -231,11 +253,17 @@ class MainActivity : FragmentActivity() {
         private set
     internal var reserveEditorOpen by mutableStateOf(false)
         private set
+    internal var invoicePaymentEditorOpen by mutableStateOf(false)
+        private set
     internal var operationEditorOpen by mutableStateOf(false)
+        private set
+    internal var operationConfirmationEditorOpen by mutableStateOf(false)
         private set
     internal var settlementEditorOpen by mutableStateOf(false)
         private set
     internal var refundEditorOpen by mutableStateOf(false)
+        private set
+    internal var recurrenceRevisionEditorOpen by mutableStateOf(false)
         private set
     internal var recurrenceOverrideEditorOpen by mutableStateOf(false)
         private set
@@ -288,9 +316,11 @@ class MainActivity : FragmentActivity() {
     private var pendingEncryptedBackup: String? = null
     private var pendingCsvExport: String? = null
     private var pendingCsvOmittedCount: Int = 0
+    private var pendingCsvImportUri: Uri? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         openBackupPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) readSelectedBackup(uri)
         }
@@ -303,7 +333,14 @@ class MainActivity : FragmentActivity() {
             }
         }
         openCsvPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) readSelectedCsv(uri)
+            if (uri == null) {
+                if (session == null && profileExists) message = "Importação CSV cancelada. Desbloqueie o cofre para continuar."
+            } else if (session == null) {
+                pendingCsvImportUri = uri
+                message = "Arquivo CSV selecionado. Desbloqueie o cofre para validar a prévia."
+            } else {
+                readSelectedCsv(uri)
+            }
         }
         createCsvPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
             if (uri == null) {
@@ -342,18 +379,23 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    internal fun chooseDate(value: String, onDate: (String) -> Unit, maximum: String? = null) {
-        val initial = try { LocalDate.parse(value) } catch (_: Exception) { LocalDate.now(ZoneId.systemDefault()) }
+    internal fun chooseDate(value: String, onDate: (String) -> Unit, maximum: String? = null, minimum: String? = null) {
+        var initial = try { LocalDate.parse(value) } catch (_: Exception) { LocalDate.parse(planningToday()) }
+        val minDate = minimum?.let(LocalDate::parse)
+        val maxDate = maximum?.let(LocalDate::parse)
+        if (minDate != null && initial < minDate) initial = minDate
+        if (maxDate != null && initial > maxDate) initial = maxDate
         DatePickerDialog(this, { _, year, month, day ->
             onDate(String.format(Locale.ROOT, "%04d-%02d-%02d", year, month + 1, day))
         }, initial.year, initial.monthValue - 1, initial.dayOfMonth).apply {
-            maximum?.let { datePicker.maxDate = LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() }
+            minDate?.let { datePicker.minDate = it.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() }
+            maxDate?.let { datePicker.maxDate = it.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() }
             show()
         }
     }
 
     internal fun chooseMonth(value: String, minimum: String, maximum: String, onMonth: (String) -> Unit) {
-        val initial = try { LocalDate.parse("$value-01") } catch (_: Exception) { LocalDate.now(ZoneId.systemDefault()).withDayOfMonth(1) }
+        val initial = try { LocalDate.parse("$value-01") } catch (_: Exception) { LocalDate.parse(planningToday()).withDayOfMonth(1) }
         DatePickerDialog(this, { _, year, month, _ ->
             onMonth(String.format(Locale.ROOT, "%04d-%02d", year, month + 1))
         }, initial.year, initial.monthValue - 1, 1).apply {
@@ -373,13 +415,75 @@ class MainActivity : FragmentActivity() {
 
     internal fun openMovement(movement: Movement) {
         if (movement.recurrenceKey != null) {
-            message = "A edição de ocorrências vinculadas a uma série ainda está sendo migrada."
+            message = "Use as ações da série para editar esta ocorrência sem alterar as demais."
             return
         }
         selectedMovement = movement
         selectedTab = "movements"
         movementEditorOpen = true
         message = ""
+    }
+
+    internal fun openMovementSource(row: MovementListRow) {
+        val book = bookSnapshot ?: return
+        val movement = row.movement
+        val settlementId = movement.id.takeIf { it.startsWith("payment:") }?.removePrefix("payment:")
+        val refundId = movement.id.takeIf { it.startsWith("refund:") }?.removePrefix("refund:")
+        val settlement = settlementId?.let { findBookRow(book, "settlements", it) }
+        val refund = refundId?.let { findBookRow(book, "refunds", it) }
+        val obligation = row.obligationId?.let { id -> openObligations.firstOrNull { it.obligationId == id } }
+        val operationId = row.operationId ?: row.obligationId
+            ?.let { findBookRow(book, "obligations", it)?.optString("operationId") }
+        val operation = operationId?.let { findBookRow(book, "operations", it) }
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+
+        if (operation != null) actions += "Revisar operação" to { openOperationEditor(operation) }
+        if (settlement != null) actions += "Corrigir pagamento" to { openSettlementCorrection(settlement) }
+        if (obligation != null && movement.nature != Nature.REALIZED) {
+            actions += "Registrar pagamento" to { openSettlementEditor(obligation) }
+        }
+        if (refund != null && operation != null) actions += "Abrir reembolso" to { openRefundEditor(operation, refund) }
+
+        if (actions.isEmpty()) {
+            message = "Não foi possível localizar a origem deste registro no livro."
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Origem · ${operation?.optString("title") ?: movement.title}")
+            .setItems(actions.map { it.first }.toTypedArray()) { dialog, index ->
+                actions[index].second()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Voltar", null)
+            .show()
+    }
+
+    internal fun confirmPromoteMovement(movement: Movement) {
+        if (movement.recurrenceKey != null || movement.flowKind?.let { it != FlowKind.EXTERNAL } == true) return
+        val afterConversion = if (movement.nature == Nature.REALIZED) {
+            "o pagamento existente continua registrado e o caixa não muda."
+        } else {
+            "nenhum pagamento será criado e o caixa não muda."
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Gerenciar como operação")
+            .setMessage("O identificador, as datas e o valor ficam preservados; $afterConversion")
+            .setNegativeButton("Voltar", null)
+            .setPositiveButton("Converter") { _, _ ->
+                persistBookMutation("Movimentação convertida em operação.") { active, context ->
+                    active.promoteMovement(movement.id, context)
+                }
+            }
+            .show()
+    }
+
+    private fun findBookRow(book: org.json.JSONObject, table: String, id: String): org.json.JSONObject? {
+        val rows = book.optJSONArray(table) ?: return null
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: continue
+            if (row.optString("id") == id) return row
+        }
+        return null
     }
 
     internal fun closeMovementEditor() {
@@ -424,6 +528,19 @@ class MainActivity : FragmentActivity() {
         closeManagementEditors()
         selectedCard = card?.let { org.json.JSONObject(it.toString()) }
         cardEditorOpen = true
+        message = ""
+    }
+
+    internal fun selectInvoiceMonth(month: String) {
+        invoiceMonth = Dates.monthAtOffset(month, 0)
+    }
+
+    internal fun openInvoicePaymentEditor(card: org.json.JSONObject, month: String) {
+        selectedTab = "organize"
+        closeManagementEditors()
+        selectedCard = org.json.JSONObject(card.toString())
+        selectedInvoiceMonth = Dates.monthAtOffset(month, 0)
+        invoicePaymentEditorOpen = true
         message = ""
     }
 
@@ -520,6 +637,15 @@ class MainActivity : FragmentActivity() {
         message = ""
     }
 
+    internal fun openOperationConfirmationEditor(operation: org.json.JSONObject) {
+        if (operation.optString("nature") != "forecast") return
+        selectedTab = "organize"
+        closeManagementEditors()
+        selectedOperation = org.json.JSONObject(operation.toString())
+        operationConfirmationEditorOpen = true
+        message = ""
+    }
+
     internal fun openPlanConversion(plan: org.json.JSONObject) {
         if (!plan.isNull("convertedOperationId")) return
         openOperationEditor(plan = plan)
@@ -576,6 +702,15 @@ class MainActivity : FragmentActivity() {
         message = ""
     }
 
+    internal fun openRecurrenceRevisionEditor(movement: Movement) {
+        if (movement.recurrenceKey == null || movement.nature == Nature.REALIZED) return
+        selectedTab = "movements"
+        closeManagementEditors()
+        selectedRecurrenceMovement = movement
+        recurrenceRevisionEditorOpen = true
+        message = ""
+    }
+
     internal fun openRecurrenceEditor() {
         selectedTab = "organize"
         closeManagementEditors()
@@ -599,9 +734,12 @@ class MainActivity : FragmentActivity() {
         productionCostEditorOpen = false
         transferEditorOpen = false
         reserveEditorOpen = false
+        invoicePaymentEditorOpen = false
         operationEditorOpen = false
+        operationConfirmationEditorOpen = false
         settlementEditorOpen = false
         refundEditorOpen = false
+        recurrenceRevisionEditorOpen = false
         recurrenceOverrideEditorOpen = false
         recurrenceEditorOpen = false
         selectedReserve = null
@@ -722,6 +860,17 @@ class MainActivity : FragmentActivity() {
         active.saveRecurrenceRule(input, context)
     }
 
+    internal fun reviseRecurrence(movement: Movement, amountMinor: Long, title: String) {
+        val key = movement.recurrenceKey ?: return
+        val separator = key.lastIndexOf(':')
+        val ruleId = key.takeIf { separator > 0 }?.substring(0, separator) ?: return
+        val position = key.substringAfterLast(':').toLongOrNull() ?: return
+        val focusDate = movement.expectedOn ?: movement.plannedSettlementOn ?: movement.displayOn
+        persistBookMutation("Esta e as próximas ocorrências da série foram revisadas.", focusDate) { active, context ->
+            active.reviseRecurrence(ruleId, position, amountMinor, title, context)
+        }
+    }
+
     internal fun completeRecurrence(ruleId: String, completedOn: String) = persistBookMutation(
         "Execução registrada. O próximo ciclo parte desta data.", completedOn,
     ) { active, context -> active.completeRecurrence(ruleId, completedOn, context) }
@@ -781,9 +930,17 @@ class MainActivity : FragmentActivity() {
         active.reviseOperation(input, context)
     }
 
+    internal fun confirmOperation(input: OperationConfirmationInput) = persistBookMutation(
+        "Previsão confirmada como compromisso.", input.occurredOn,
+    ) { active, context -> active.confirmOperation(input, context) }
+
     internal fun saveSettlement(input: SettlementInput) = persistBookMutation("Pagamento registrado.", input.settledOn) { active, context ->
         active.settlePayment(input, context)
     }
+
+    internal fun saveInvoicePayment(input: InvoicePaymentInput) = persistBookMutation(
+        "Pagamento da fatura registrado.", input.settledOn,
+    ) { active, context -> active.payInvoice(input, context) }
 
     internal fun skipRecurrenceOccurrence(ruleId: String, position: Long) = persistBookMutation(
         "Somente esta previsão foi pulada.", reason = "Ocorrência mensal pulada pelo usuário",
@@ -846,19 +1003,45 @@ class MainActivity : FragmentActivity() {
         }
         val date = movement.expectedOn ?: movement.plannedSettlementOn ?: movement.displayOn
         val afterCompletion = rule.optString("kind").replace('-', '_').equals("after_completion", ignoreCase = true)
-        val items = if (simple) {
+        val operations = book.getJSONArray("operations")
+        val materialized = (0 until operations.length()).any { operations.getJSONObject(it).optString("recurrenceKey") == recurrenceKey }
+        val primaryActionCount: Int
+        val items = if (simple && position > 0) {
             val count = rule.optLong("count")
             val remaining = (count - position).coerceAtLeast(0)
+            primaryActionCount = 2
             arrayOf(
                 "Editar somente esta ocorrência",
+                "Revisar esta e as próximas ocorrências",
                 "Pular somente esta ocorrência",
                 "Cancelar esta e as próximas ($remaining)",
                 "Cancelar todas as pendentes conhecidas",
                 "Encerrar a regra inteira ($count ocorrências)",
             )
+        } else if (simple) {
+            val count = rule.optLong("count")
+            primaryActionCount = 1
+            arrayOf(
+                "Editar somente esta ocorrência",
+                "Pular somente esta ocorrência",
+                "Cancelar esta e as próximas (${(count - position).coerceAtLeast(0)})",
+                "Cancelar todas as pendentes conhecidas",
+                "Encerrar a regra inteira ($count ocorrências)",
+            )
+        } else if (materialized) {
+            primaryActionCount = 1
+            arrayOf(
+                "Revisar esta e as próximas ocorrências",
+                "Cancelar somente esta ocorrência",
+                "Cancelar esta e as próximas",
+                "Cancelar todas as pendentes conhecidas",
+                "Encerrar a regra inteira",
+            )
         } else {
+            primaryActionCount = 2
             arrayOf(
                 if (afterCompletion) "Registrar esta execução" else "Materializar somente esta previsão",
+                "Revisar esta e as próximas ocorrências",
                 "Cancelar somente esta ocorrência",
                 "Cancelar esta e as próximas",
                 "Cancelar todas as pendentes conhecidas",
@@ -868,19 +1051,22 @@ class MainActivity : FragmentActivity() {
         android.app.AlertDialog.Builder(this)
             .setTitle(if (simple) "Repetição mensal" else "Ações da recorrência")
             .setItems(items) { dialog, which ->
-                when (which) {
-                    0 -> when {
-                        simple -> openRecurrenceOverrideEditor(movement)
-                        afterCompletion -> {
-                            val today = LocalDate.now(ZoneId.systemDefault()).toString()
-                            chooseDate(today, onDate = { completeRecurrence(ruleId, it) }, maximum = today)
-                        }
-                        else -> materializeRecurrenceOccurrence(movement)
+                when {
+                    simple && which == 0 -> openRecurrenceOverrideEditor(movement)
+                    simple && position > 0 && which == 1 -> openRecurrenceRevisionEditor(movement)
+                    !simple && !materialized && afterCompletion && which == 0 -> {
+                        val today = planningToday()
+                        chooseDate(today, onDate = { completeRecurrence(ruleId, it) }, maximum = today)
                     }
-                    1 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.THIS, position, date)
-                    2 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.FUTURE, position, date)
-                    3 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.PENDING, position, date)
-                    4 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.RULE, position, date)
+                    !simple && !materialized && !afterCompletion && which == 0 -> materializeRecurrenceOccurrence(movement)
+                    !simple && !materialized && which == 1 -> openRecurrenceRevisionEditor(movement)
+                    !simple && materialized && which == 0 -> openRecurrenceRevisionEditor(movement)
+                    else -> when (which - primaryActionCount) {
+                        0 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.THIS, position, date)
+                        1 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.FUTURE, position, date)
+                        2 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.PENDING, position, date)
+                        3 -> confirmCancelRecurrence(rule, ruleId, RecurrenceScope.RULE, position, date)
+                    }
                 }
                 dialog.dismiss()
             }
@@ -945,6 +1131,81 @@ class MainActivity : FragmentActivity() {
         val selectedPendingMovementCount = selectedPendingMovements.size
         forecastCount += selectedPendingMovements.count { it.optString("nature") == "forecast" }
         commitmentCount += selectedPendingMovements.count { it.optString("nature") == "commitment" }
+        fun boundedGenericVirtualCount(): Int? {
+            val kind = runCatching {
+                RecurrenceKind.valueOf(rule.optString("kind").uppercase(Locale.ROOT).replace('-', '_'))
+            }.getOrNull() ?: return null
+            if (kind == RecurrenceKind.CONDITION) return 0
+            val anchorOn = rule.optString("anchorOn").takeIf { it.isNotBlank() && it != "null" } ?: return null
+            val interval = rule.optLong("interval", 1L).takeIf { it > 0 } ?: return null
+            val count = if (rule.isNull("count")) null else rule.optLong("count").takeIf { it > 0 }
+            val endOn = rule.optString("endOn").takeUnless { it.isBlank() || it == "null" }
+            val shortMonthPolicy = runCatching {
+                ShortMonthPolicy.valueOf(rule.optString("shortMonthPolicy").uppercase(Locale.ROOT).replace('-', '_'))
+            }.getOrNull() ?: return null
+            val countEnd = when {
+                count == null -> null
+                count > 120_000L -> return null
+                kind == RecurrenceKind.AFTER_COMPLETION -> {
+                    if (count <= rule.optLong("completedCount")) return 0
+                    val lastCompletedOn = rule.optString("lastCompletedOn").takeUnless { it.isBlank() || it == "null" }
+                    if (lastCompletedOn == null) anchorOn
+                    else runCatching { Recurrences.addMonths(lastCompletedOn, interval, shortMonthPolicy) }.getOrNull()
+                }
+                else -> {
+                    val offset = runCatching {
+                        Exact.safe(BigInteger.valueOf(count - 1) * BigInteger.valueOf(interval))
+                    }.getOrNull() ?: return null
+                    runCatching {
+                        if (kind == RecurrenceKind.INTERVAL) Recurrences.addDays(anchorOn, offset)
+                        else Recurrences.addMonths(anchorOn, offset, shortMonthPolicy)
+                    }.getOrNull()
+                }
+            }
+            val through = listOfNotNull(endOn, countEnd).minOrNull() ?: return null
+            val genericRule = runCatching {
+                RecurrenceRule(
+                    id = ruleId,
+                    title = rule.optString("title"),
+                    version = rule.optLong("version", 1L),
+                    kind = kind,
+                    anchorOn = anchorOn,
+                    interval = interval,
+                    endOn = endOn,
+                    count = count,
+                    shortMonthPolicy = shortMonthPolicy,
+                    canceledFrom = rule.optString("canceledFrom").takeUnless { it.isBlank() || it == "null" },
+                    contractual = rule.optBoolean("contractual"),
+                    amountMinor = rule.optLong("amountMinor"),
+                    direction = Direction.valueOf(rule.optString("direction").uppercase(Locale.ROOT)),
+                    accountId = rule.optString("accountId").takeUnless { it.isBlank() || it == "null" },
+                    categoryId = rule.optString("categoryId").takeUnless { it.isBlank() || it == "null" },
+                    projectId = rule.optString("projectId").takeUnless { it.isBlank() || it == "null" },
+                    lastCompletedOn = rule.optString("lastCompletedOn").takeUnless { it.isBlank() || it == "null" },
+                    completedCount = rule.optLong("completedCount"),
+                    conditionNote = rule.optString("conditionNote").takeUnless { it.isBlank() || it == "null" },
+                )
+            }.getOrNull() ?: return null
+            val ruleExceptions = (0 until exceptions.length()).map { index ->
+                val row = exceptions.getJSONObject(index)
+                RecurrenceException(
+                    id = row.optString("id"),
+                    ruleId = row.optString("ruleId"),
+                    position = row.optLong("position"),
+                    action = runCatching {
+                        ExceptionAction.valueOf(row.optString("action").uppercase(Locale.ROOT).replace('-', '_'))
+                    }.getOrDefault(ExceptionAction.SKIP),
+                    date = row.optString("date").takeUnless { it.isBlank() || it == "null" },
+                    amountMinor = if (row.isNull("amountMinor")) null else row.optLong("amountMinor"),
+                    title = row.optString("title").takeUnless { it.isBlank() || it == "null" },
+                )
+            }.filter { it.ruleId == ruleId }
+            return runCatching {
+                Recurrences.expand(genericRule, ruleExceptions, anchorOn, maxOf(anchorOn, through))
+                    .count { selected(it.position) && it.key !in materializedKeys }
+            }.getOrNull()
+        }
+        var virtualCountUnavailable = false
         val virtualCount = when {
             scope == RecurrenceScope.THIS && selectedOperations.none { keyPosition(it.optString("recurrenceKey")) == position }
                 && selectedPendingMovementCount == 0 -> 1
@@ -962,6 +1223,8 @@ class MainActivity : FragmentActivity() {
                     "$ruleId:$candidate" !in materializedKeys && exceptionAction(candidate) != "skip"
                 }
             }
+            (scope == RecurrenceScope.FUTURE || scope == RecurrenceScope.RULE) && !simple ->
+                boundedGenericVirtualCount() ?: run { virtualCountUnavailable = true; 0 }
             else -> 0
         }
         if (rule.optBoolean("contractual")) commitmentCount += virtualCount else forecastCount += virtualCount
@@ -991,6 +1254,9 @@ class MainActivity : FragmentActivity() {
             }
             if (scope == RecurrenceScope.PENDING && simple) {
                 append("\nAs previsões simples já conhecidas serão ignoradas; a regra e seu histórico permanecem.")
+            }
+            if (virtualCountUnavailable) {
+                append("\nA contagem das previsões virtuais não foi calculada; a ação ainda interrompe a geração futura da regra.")
             }
             if (rule.optBoolean("contractual") || commitmentCount > 0) {
                 append("\n\nSó confirme se o credor realmente dispensou as obrigações. O app não cancela o contrato externo.")
@@ -1059,7 +1325,7 @@ class MainActivity : FragmentActivity() {
             .setTitle("Cancelar previsão de reembolso?")
             .setMessage("Isto retira somente a previsão pendente. Um recebimento real não pode ser removido.")
             .setNegativeButton("Voltar", null)
-            .setPositiveButton("Cancelar previsão") { _, _ -> cancelRefund(refundId) }
+            .setPositiveButton("Confirmar cancelamento") { _, _ -> cancelRefund(refundId) }
             .show()
     }
 
@@ -1122,7 +1388,7 @@ class MainActivity : FragmentActivity() {
         val active = session ?: return
         val context = CommandContext(
             requestId = UUID.randomUUID().toString(),
-            today = LocalDate.now(ZoneId.systemDefault()).toString(),
+            today = planningToday(),
             recordedAt = UTC_MILLIS.format(Instant.now()),
             reason = reason,
         )
@@ -1154,7 +1420,8 @@ class MainActivity : FragmentActivity() {
     internal fun showFormMessage(value: String) { message = value }
 
     internal fun chooseCsvToImport() {
-        if (busy || session == null) return
+        if (busy) return
+        if (session != null) lockVault()
         csvPreview = null
         message = ""
         openCsvPicker?.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/octet-stream"))
@@ -1168,7 +1435,7 @@ class MainActivity : FragmentActivity() {
             val exportable = simple.filter { it.recurrenceKey == null && (it.flowKind == null || it.flowKind == FlowKind.EXTERNAL) }
             pendingCsvOmittedCount = simple.size - exportable.size
             pendingCsvExport = MovementCsv.export(exportable)
-            val day = LocalDate.now(ZoneId.systemDefault()).toString()
+            val day = planningToday()
             createCsvPicker?.launch("myfinance-movimentacoes-$day.csv")
                 ?: run { pendingCsvExport = null; message = "O seletor de arquivos não está disponível." }
         } catch (error: Exception) {
@@ -1194,7 +1461,7 @@ class MainActivity : FragmentActivity() {
     private fun readSelectedCsv(uri: Uri) {
         val active = session ?: return
         val book = bookSnapshot ?: return
-        val today = LocalDate.now(ZoneId.systemDefault()).toString()
+        val today = planningToday()
         busy = true
         csvPreview = null
         message = "Validando CSV e preparando a prévia…"
@@ -1269,8 +1536,33 @@ class MainActivity : FragmentActivity() {
     internal fun selectSafeSpendScenario(value: SafeSpendScenario) {
         safeSpendScenario = value
         bookSnapshot?.let { snapshot ->
-            safeSpendEstimate = BookSafeSpendQueries.estimate(snapshot, LocalDate.now(ZoneId.systemDefault()).toString(), value)
+            safeSpendEstimate = BookSafeSpendQueries.estimate(snapshot, planningToday(), value)
         }
+    }
+
+    internal fun saveSafetyCushion(amountMinor: Long, afterSuccess: () -> Unit = {}) = persistBookMutation(
+        "Margem de segurança salva.", afterSuccess = afterSuccess,
+    ) { active, context ->
+        active.setCushion(amountMinor, context)
+    }
+
+    internal fun savePlanningPreferences(timeZone: String, horizon: String, afterSuccess: () -> Unit = {}) = persistBookMutation(
+        "Horizonte e fuso de planejamento salvos.",
+        afterSuccess = {
+            bookSnapshot?.let { snapshot ->
+                movementMonth = currentMonth(snapshot)
+                movementRows = MovementListQueries.forMonth(snapshot, movementMonth)
+            }
+            afterSuccess()
+        },
+    ) { active, context ->
+        active.setPreferences(timeZone.trim(), horizon, context.copy(today = planningToday(timeZone.trim())))
+    }
+
+    internal fun saveProfileDisplayName(name: String, afterSuccess: () -> Unit = {}) = persistBookMutation(
+        "Nome de exibição salvo.", afterSuccess = afterSuccess,
+    ) { active, context ->
+        active.setProfileName(name, context)
     }
 
     internal fun chooseBackupToRestore() {
@@ -1374,7 +1666,7 @@ class MainActivity : FragmentActivity() {
                     }
                     pendingEncryptedBackup = serialized
                     busy = false
-                    val day = LocalDate.now(ZoneId.systemDefault()).toString()
+                    val day = planningToday()
                     createBackupPicker?.launch("myfinance-backup-$day.cofrebackup.json")
                         ?: run { pendingEncryptedBackup = null; message = "O seletor de arquivos não está disponível." }
                 }
@@ -1437,7 +1729,7 @@ class MainActivity : FragmentActivity() {
     internal fun saveMovement(movement: Movement, repeatUntilMonth: String?) {
         if (busy) return
         val active = session ?: return
-        val today = LocalDate.now(ZoneId.systemDefault()).toString()
+        val today = planningToday()
         val context = CommandContext(
             requestId = UUID.randomUUID().toString(),
             today = today,
@@ -1645,21 +1937,61 @@ class MainActivity : FragmentActivity() {
         session = opened
         profileExists = true
         biometricEnabled = vault.hasBiometricEnvelope()
-        movementMonth = currentMonth()
+        movementMonth = currentMonth(snapshot)
+        invoiceMonth = currentMonth(snapshot)
         publishBookSnapshot(snapshot)
-        selectedTab = "home"
         busy = false
         message = ""
+        val csvUri = pendingCsvImportUri
+        if (csvUri != null) {
+            pendingCsvImportUri = null
+            selectedTab = "organize"
+            readSelectedCsv(csvUri)
+        } else {
+            selectedTab = "home"
+        }
     }
 
     private fun currentMonth(): String = LocalDate.now(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("uuuu-MM", Locale.ROOT))
+    private fun currentMonth(snapshot: org.json.JSONObject): String = LocalDate.now(planningZone(snapshot))
+        .format(DateTimeFormatter.ofPattern("uuuu-MM", Locale.ROOT))
     private fun monthStart(month: String): LocalDate = LocalDate.parse("$month-01")
+
+    internal fun planningToday(): String = LocalDate.now(planningZone(bookSnapshot)).toString()
+
+    private fun planningToday(snapshot: org.json.JSONObject): String = LocalDate.now(planningZone(snapshot)).toString()
+
+    private fun planningToday(timeZone: String): String = LocalDate.now(planningZone(timeZone)).toString()
+
+    private fun planningZone(snapshot: org.json.JSONObject?): ZoneId {
+        val preferences = snapshot?.optJSONArray("preferences")
+        val timeZone = preferences?.let { rows ->
+            (0 until rows.length()).firstOrNull { rows.optJSONObject(it)?.optString("id") == "time-zone" }
+                ?.let { rows.optJSONObject(it)?.optString("value") }
+        } ?: "device"
+        return planningZone(timeZone)
+    }
+
+    private fun planningZone(timeZone: String?): ZoneId = if (timeZone.isNullOrBlank() || timeZone == "device") {
+        ZoneId.systemDefault()
+    } else {
+        runCatching { ZoneId.of(timeZone) }.getOrElse { ZoneId.systemDefault() }
+    }
+
+    internal fun profileDisplayName(): String {
+        val preferences = bookSnapshot?.optJSONArray("preferences")
+        val savedName = preferences?.let { rows ->
+            (0 until rows.length()).firstOrNull { rows.optJSONObject(it)?.optString("id") == "profile-name" }
+                ?.let { rows.optJSONObject(it)?.optString("value") }
+        }.orEmpty()
+        return savedName.ifBlank { session?.username?.trim().orEmpty().ifBlank { "Meu perfil local" } }
+    }
 
     private fun publishBookSnapshot(snapshot: org.json.JSONObject) {
         bookSnapshot = snapshot
         movementRows = MovementListQueries.forMonth(snapshot, movementMonth)
         accountCount = snapshot.getJSONArray("accounts").length()
-        val today = LocalDate.now(ZoneId.systemDefault()).toString()
+        val today = planningToday(snapshot)
         val throughMonth = Dates.monthAtOffset(today.substring(0, 7), 1)
         val through = YearMonth.parse(throughMonth).atEndOfMonth().toString()
         movementCount = MovementListQueries.totalCount(snapshot, through)
@@ -1703,6 +2035,13 @@ private fun FinanceEntry(activity: MainActivity) {
     var recoveryPassword by remember { mutableStateOf("") }
     var restoreMode by remember { mutableStateOf(false) }
     var showBackupExport by remember { mutableStateOf(false) }
+    var showProfileNameEditor by remember { mutableStateOf(false) }
+    var showMovementFilters by remember { mutableStateOf(false) }
+    var activeMovementFilter by remember { mutableStateOf(MovementListFilter()) }
+    var movementFilterDraft by remember { mutableStateOf(MovementListFilter()) }
+    var profileName by remember(activity.bookSnapshot) { mutableStateOf(activity.profileDisplayName()) }
+    val floatingInputPreview = remember { FloatingInputPreviewState() }
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     DisposableEffect(activity.session) {
         if (activity.session != null) {
@@ -1726,18 +2065,20 @@ private fun FinanceEntry(activity: MainActivity) {
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()
-            .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalFloatingInputPreview provides floatingInputPreview) {
+            Column(
+                modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
         BasicText("myFinance", style = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink))
         BasicText("Android local · sem conta online", style = TextStyle(fontSize = 14.sp, color = Muted))
 
         val active = activity.session
         if (active != null) {
             Spacer(Modifier.height(10.dp))
-            BasicText("Olá, ${active.username}", style = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+            BasicText("Olá, ${activity.profileDisplayName()}", style = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Ink))
             BasicText("Livro iniciado em ${active.profileOpeningMonth}", style = TextStyle(color = Muted))
             BasicText("${activity.movementCount} movimentações · ${activity.accountCount} contas", style = TextStyle(color = Ink))
             NavigationTabs(activity)
@@ -1749,6 +2090,8 @@ private fun FinanceEntry(activity: MainActivity) {
                 CategoryEditor(activity, activity.selectedCategory)
             } else if (activity.cardEditorOpen) {
                 CardEditor(activity, activity.selectedCard)
+            } else if (activity.invoicePaymentEditorOpen) {
+                InvoicePaymentEditor(activity, activity.selectedCard, activity.selectedInvoiceMonth)
             } else if (activity.acquisitionPlanEditorOpen) {
                 AcquisitionPlanEditor(activity, activity.selectedPlan)
             } else if (activity.toolEditorOpen) {
@@ -1775,11 +2118,15 @@ private fun FinanceEntry(activity: MainActivity) {
                 ReserveEditor(activity, activity.selectedReserve)
             } else if (activity.operationEditorOpen) {
                 OperationEditor(activity, activity.selectedOperation, activity.selectedPlan)
+            } else if (activity.operationConfirmationEditorOpen) {
+                activity.selectedOperation?.let { OperationConfirmationEditor(activity, it) }
             } else if (activity.settlementEditorOpen) {
                 activity.selectedSettlement?.let { SettlementCorrectionEditor(activity, it) }
                     ?: SettlementEditor(activity, activity.selectedObligation)
             } else if (activity.refundEditorOpen) {
                 RefundEditor(activity, activity.selectedOperation, activity.selectedRefund)
+            } else if (activity.recurrenceRevisionEditorOpen) {
+                activity.selectedRecurrenceMovement?.let { RecurrenceRevisionEditor(activity, it) }
             } else if (activity.recurrenceOverrideEditorOpen) {
                 RecurrenceOverrideEditor(activity, activity.selectedRecurrenceMovement)
             } else if (activity.recurrenceEditorOpen) {
@@ -1792,10 +2139,36 @@ private fun FinanceEntry(activity: MainActivity) {
                 BasicText("Movimentações", style = TextStyle(fontSize = 21.sp, fontWeight = FontWeight.SemiBold, color = Ink))
                 ActionButton("＋ Nova movimentação", !activity.busy, activity::openNewMovement)
                 MonthNavigation(activity)
-                if (activity.movementRows.isEmpty()) {
-                    BasicText("Nenhuma movimentação neste mês.", style = TextStyle(color = Muted))
+                val hasDateRange = activeMovementFilter.periodFrom != null && activeMovementFilter.periodTo != null
+                val sourceRows = if (hasDateRange) {
+                    val book = activity.bookSnapshot
+                    if (book == null) emptyList() else MovementListQueries.forDateRange(
+                        book,
+                        requireNotNull(activeMovementFilter.periodFrom),
+                        requireNotNull(activeMovementFilter.periodTo),
+                    )
+                } else activity.movementRows
+                val filteredRows = MovementListQueries.applyFilters(sourceRows, activeMovementFilter)
+                val activeFilterCount = activeMovementFilter.activeCount()
+                ActionButton(
+                    when (activeFilterCount) {
+                        0 -> "Filtrar"
+                        1 -> "Filtrar · 1 filtro"
+                        else -> "Filtrar · $activeFilterCount filtros"
+                    },
+                    !activity.busy,
+                    onClick = { movementFilterDraft = activeMovementFilter; showMovementFilters = true },
+                    secondary = true,
+                )
+                if (sourceRows.isEmpty()) {
+                    BasicText(
+                        if (hasDateRange) "Nenhuma movimentação neste intervalo." else "Nenhuma movimentação neste mês.",
+                        style = TextStyle(color = Muted),
+                    )
+                } else if (filteredRows.isEmpty()) {
+                    BasicText("Nenhuma movimentação corresponde aos filtros ativos.", style = TextStyle(color = Muted))
                 }
-                for (row in activity.movementRows) {
+                for (row in filteredRows) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         BasicText(row.movement.title, style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink))
                         BasicText(
@@ -1809,20 +2182,217 @@ private fun FinanceEntry(activity: MainActivity) {
                         )
                         if (row.editable) {
                             ActionButton("Editar", !activity.busy, onClick = { activity.openMovement(row.movement) })
-                        } else if (row.movement.recurrenceKey != null) {
+                        }
+                        if (row.editable && row.operationId == null && row.obligationId == null
+                            && row.movement.recurrenceKey == null
+                            && (row.movement.flowKind == null || row.movement.flowKind == FlowKind.EXTERNAL)) {
+                            ActionButton(
+                                "Gerenciar como operação",
+                                !activity.busy && activity.cashAccounts.isNotEmpty(),
+                                onClick = { activity.confirmPromoteMovement(row.movement) },
+                                secondary = true,
+                            )
+                        }
+                        if (row.operationId != null || row.obligationId != null) {
+                            BasicText("Registro derivado; as alterações são aplicadas à operação, pagamento ou reembolso de origem.", style = TextStyle(fontSize = 12.sp, color = Muted))
+                            ActionButton("Abrir origem", !activity.busy, onClick = { activity.openMovementSource(row) }, secondary = true)
+                        }
+                        if (row.movement.recurrenceKey != null) {
                             BasicText("Ocorrência vinculada a uma regra de recorrência.", style = TextStyle(fontSize = 12.sp, color = Muted))
-                            if (row.movement.nature != Nature.REALIZED && row.operationId == null) ActionButton(activity.recurrenceActionLabel(row.movement), !activity.busy,
+                            if (row.movement.nature != Nature.REALIZED) ActionButton(activity.recurrenceActionLabel(row.movement), !activity.busy,
                                 onClick = { activity.confirmRecurrenceActions(row.movement) }, secondary = true)
-                        } else if (row.operationId != null || row.obligationId != null) {
-                            BasicText("Registro derivado; a ação na origem ainda está sendo migrada.", style = TextStyle(fontSize = 12.sp, color = Muted))
                         }
                     }
                     Spacer(Modifier.height(8.dp))
                 }
+                if (showMovementFilters) {
+                    Dialog(onDismissRequest = {
+                        movementFilterDraft = activeMovementFilter
+                        showMovementFilters = false
+                    }) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().imePadding().heightIn(max = 500.dp).clip(RoundedCornerShape(16.dp))
+                                .background(Color.White).padding(12.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            BasicText("Filtrar movimentações", style = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterActionButton("Fechar sem aplicar", !activity.busy, Modifier.weight(1f), secondary = true, onClick = {
+                                    movementFilterDraft = activeMovementFilter
+                                    showMovementFilters = false
+                                })
+                                FilterActionButton("Limpar", !activity.busy, Modifier.weight(1f), secondary = true, onClick = {
+                                    movementFilterDraft = MovementListFilter()
+                                })
+                                FilterActionButton("Aplicar filtros", !activity.busy, Modifier.weight(1f), onClick = {
+                                    activeMovementFilter = movementFilterDraft
+                                    showMovementFilters = false
+                                })
+                            }
+                            val draftFrom = movementFilterDraft.periodFrom
+                            val draftTo = movementFilterDraft.periodTo
+                            val periodLabel = if (draftFrom != null && draftTo != null) {
+                                "Intervalo da lista · ${formatDate(draftFrom)} a ${formatDate(draftTo)}"
+                            } else {
+                                "Mês da lista · ${activity.movementMonth}"
+                            }
+                            ActionButton(periodLabel, !activity.busy, secondary = true, onClick = {
+                                val month = YearMonth.parse(activity.movementMonth)
+                                chooseMovementFilterOption(
+                                    activity,
+                                    "Período da lista",
+                                    listOf("Mês selecionado", "Intervalo de datas"),
+                                    if (draftFrom != null && draftTo != null) 1 else 0,
+                                ) { index ->
+                                    movementFilterDraft = if (index == 0) {
+                                        movementFilterDraft.copy(periodFrom = null, periodTo = null)
+                                    } else {
+                                        movementFilterDraft.copy(
+                                            periodFrom = draftFrom ?: month.atDay(1).toString(),
+                                            periodTo = draftTo ?: month.atEndOfMonth().toString(),
+                                        )
+                                    }
+                                }
+                            })
+                            if (draftFrom != null && draftTo != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterActionButton(
+                                        "De · ${formatDate(draftFrom)}",
+                                        !activity.busy,
+                                        Modifier.weight(1f),
+                                        secondary = true,
+                                        onClick = {
+                                            activity.chooseDate(draftFrom, { value ->
+                                                movementFilterDraft = movementFilterDraft.copy(periodFrom = value)
+                                            }, maximum = draftTo)
+                                        },
+                                    )
+                                    FilterActionButton(
+                                        "Até · ${formatDate(draftTo)}",
+                                        !activity.busy,
+                                        Modifier.weight(1f),
+                                        secondary = true,
+                                        onClick = {
+                                            activity.chooseDate(draftTo, { value ->
+                                                movementFilterDraft = movementFilterDraft.copy(periodTo = value)
+                                            }, minimum = draftFrom)
+                                        },
+                                    )
+                                }
+                            }
+                            ActionButton(
+                                "Ordem cronológica · ${if (movementFilterDraft.order == MovementListOrder.NEWEST_FIRST) "Mais recentes primeiro" else "Mais antigos primeiro"}",
+                                !activity.busy,
+                                onClick = {
+                                    chooseMovementFilterOption(
+                                        activity,
+                                        "Ordem cronológica",
+                                        listOf("Mais recentes primeiro", "Mais antigos primeiro"),
+                                        if (movementFilterDraft.order == MovementListOrder.NEWEST_FIRST) 0 else 1,
+                                    ) { index ->
+                                        movementFilterDraft = movementFilterDraft.copy(order = if (index == 0) MovementListOrder.NEWEST_FIRST else MovementListOrder.OLDEST_FIRST)
+                                    }
+                                },
+                                secondary = true,
+                            )
+                            InputField("Buscar por descrição", movementFilterDraft.search, { movementFilterDraft = movementFilterDraft.copy(search = it) })
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ActionButton(
+                                    "Situação · ${when (movementFilterDraft.nature) { null -> "Todas"; Nature.REALIZED -> "Realizadas"; Nature.COMMITMENT -> "Compromissos"; Nature.FORECAST -> "Previsões" }}",
+                                    !activity.busy,
+                                    onClick = {
+                                        val options = listOf("Todas", "Realizadas", "Compromissos", "Previsões")
+                                        val selected = when (movementFilterDraft.nature) { null -> 0; Nature.REALIZED -> 1; Nature.COMMITMENT -> 2; Nature.FORECAST -> 3 }
+                                        chooseMovementFilterOption(activity, "Situação", options, selected) { index ->
+                                            movementFilterDraft = movementFilterDraft.copy(nature = listOf(null, Nature.REALIZED, Nature.COMMITMENT, Nature.FORECAST)[index])
+                                        }
+                                    },
+                                    secondary = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                ActionButton(
+                                    "Tipo de movimento · ${when (movementFilterDraft.direction) { null -> "Todos"; Direction.INCOME -> "Entradas"; Direction.EXPENSE -> "Saídas" }}",
+                                    !activity.busy,
+                                    onClick = {
+                                        val options = listOf("Todos", "Entradas", "Saídas")
+                                        val selected = when (movementFilterDraft.direction) { null -> 0; Direction.INCOME -> 1; Direction.EXPENSE -> 2 }
+                                        chooseMovementFilterOption(activity, "Tipo de movimento", options, selected) { index ->
+                                            movementFilterDraft = movementFilterDraft.copy(direction = listOf(null, Direction.INCOME, Direction.EXPENSE)[index])
+                                        }
+                                    },
+                                    secondary = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            val filterBook = activity.bookSnapshot
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MovementFilterSelector(
+                                    activity,
+                                    "Conta",
+                                    movementEntityOptions(filterBook, "accounts", "Todas", "Sem conta"),
+                                    movementFilterDraft.account,
+                                    Modifier.weight(1f),
+                                ) { movementFilterDraft = movementFilterDraft.copy(account = it) }
+                                MovementFilterSelector(
+                                    activity,
+                                    "Cartão",
+                                    movementEntityOptions(filterBook, "cards", "Todos", "Sem cartão"),
+                                    movementFilterDraft.card,
+                                    Modifier.weight(1f),
+                                ) { movementFilterDraft = movementFilterDraft.copy(card = it) }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MovementFilterSelector(
+                                    activity,
+                                    "Categoria",
+                                    movementEntityOptions(filterBook, "categories", "Todas", "Sem categoria"),
+                                    movementFilterDraft.category,
+                                    Modifier.weight(1f),
+                                ) { movementFilterDraft = movementFilterDraft.copy(category = it) }
+                                MovementFilterSelector(
+                                    activity,
+                                    "Projeto",
+                                    movementEntityOptions(filterBook, "projects", "Todos", "Sem projeto"),
+                                    movementFilterDraft.project,
+                                    Modifier.weight(1f),
+                                ) { movementFilterDraft = movementFilterDraft.copy(project = it) }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MovementFilterSelector(
+                                    activity,
+                                    "Origem",
+                                    movementSourceOptions(),
+                                    movementFilterDraft.source,
+                                    Modifier.weight(1f),
+                                ) { selected ->
+                                    movementFilterDraft = movementFilterDraft.copy(source = selected)
+                                }
+                                MovementFilterSelector(
+                                    activity,
+                                    "Classe de evento",
+                                    movementClassOptions(),
+                                    movementFilterDraft.eventClass,
+                                    Modifier.weight(1f),
+                                ) { selected ->
+                                    movementFilterDraft = movementFilterDraft.copy(eventClass = selected)
+                                }
+                            }
+                        }
+                    }
+                }
                 }
                 else -> Unit
             }
-            if (activity.selectedTab == "profile" && showBackupExport) {
+            if (activity.selectedTab == "profile" && showProfileNameEditor) {
+                BasicText("Nome de exibição", style = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+                BasicText("Este nome fica no livro cifrado. O usuário de acesso não muda e continua sendo usado para desbloquear o cofre.", style = TextStyle(fontSize = 13.sp, color = Muted))
+                InputField("Nome de exibição (até 50 caracteres)", profileName, { profileName = it })
+                ActionButton("Salvar nome de exibição", !activity.busy, onClick = {
+                    val submittedName = profileName
+                    activity.saveProfileDisplayName(submittedName) { showProfileNameEditor = false }
+                })
+                ActionButton("Cancelar", !activity.busy, onClick = { showProfileNameEditor = false }, secondary = true)
+            } else if (activity.selectedTab == "profile" && showBackupExport) {
                 BasicText("Exportar backup cifrado", style = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = Ink))
                 BasicText("Reautentique com a senha local e defina uma senha de recuperação independente. O arquivo salvo contém somente o backup cifrado.", style = TextStyle(fontSize = 13.sp, color = Muted))
                 InputField("Senha local atual", localPassword, { localPassword = it }, KeyboardType.Password, isPassword = true)
@@ -1839,6 +2409,11 @@ private fun FinanceEntry(activity: MainActivity) {
                     localPassword = ""; password = ""; confirmation = ""; showBackupExport = false
                 }, secondary = true)
             } else if (activity.selectedTab == "profile") {
+                BasicText("Nome de exibição · ${activity.profileDisplayName()}", style = TextStyle(fontSize = 14.sp, color = Ink))
+                ActionButton("Editar nome de exibição", !activity.busy, onClick = {
+                    profileName = activity.profileDisplayName()
+                    showProfileNameEditor = true
+                }, secondary = true)
                 ActionButton("Exportar backup cifrado", !activity.busy, onClick = {
                     localPassword = ""; password = ""; confirmation = ""; showBackupExport = true
                 }, secondary = true)
@@ -1865,6 +2440,7 @@ private fun FinanceEntry(activity: MainActivity) {
             if (activity.biometricEnabled && activity.biometricAvailable) {
                 ActionButton("Desbloquear com biometria", !activity.busy, activity::unlockWithBiometrics, secondary = true)
             }
+            if (activity.message.isNotBlank()) BasicText(activity.message, style = TextStyle(fontSize = 14.sp, color = Notice))
             BasicText("Se a biometria estiver indisponível ou tiver sido alterada, use a senha local.", style = TextStyle(fontSize = 13.sp, color = Muted))
         } else {
             if (!restoreMode) {
@@ -1927,6 +2503,62 @@ private fun FinanceEntry(activity: MainActivity) {
         }
         if (!activity.profileExists && activity.session == null) {
             BasicText("O cofre fica neste aparelho. Guarde a senha local; a recuperação de outro aparelho usa um backup e senha próprios.", style = TextStyle(fontSize = 12.sp, color = Muted))
+        }
+            }
+        }
+        if (imeVisible && floatingInputPreview.label != null) {
+            FloatingInputPreview(floatingInputPreview.label!!, floatingInputPreview.displayValue)
+        }
+    }
+}
+
+private class FloatingInputPreviewState {
+    var owner: Any? by mutableStateOf(null)
+        private set
+    var label: String? by mutableStateOf(null)
+        private set
+    var displayValue: String by mutableStateOf("")
+        private set
+
+    fun show(field: Any, fieldLabel: String, value: String, isPassword: Boolean) {
+        owner = field
+        label = fieldLabel
+        displayValue = when {
+            isPassword && value.isNotEmpty() -> "••••••••"
+            isPassword -> "Digite com segurança"
+            value.isNotEmpty() -> value
+            else -> "Digite neste campo"
+        }
+    }
+
+    fun clear(field: Any) {
+        if (owner == field) {
+            owner = null
+            label = null
+            displayValue = ""
+        }
+    }
+}
+
+private val LocalFloatingInputPreview = staticCompositionLocalOf<FloatingInputPreviewState> {
+    error("Floating input preview provider was not installed")
+}
+
+@Composable
+private fun FloatingInputPreview(label: String, value: String) {
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .shadow(14.dp, RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.White)
+                .border(1.dp, Border, RoundedCornerShape(14.dp))
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            BasicText("Editando: $label", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicText(value, style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Medium, color = Ink), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -2022,6 +2654,7 @@ private fun OrganizerContent(activity: MainActivity) {
     ActionButton("Exportar movimentações CSV", !activity.busy && book != null, activity::exportMovementsCsv, secondary = true)
     BasicText("CSV é um relatório local em texto simples para movimentações simples. Para migrar o livro completo, use backup cifrado.",
         style = TextStyle(fontSize = 12.sp, color = Muted))
+    if (activity.message.isNotBlank()) BasicText(activity.message, style = TextStyle(fontSize = 14.sp, color = Notice))
     activity.csvPreview?.let { preview ->
         val duplicateIds = preview.duplicateIds.toSet()
         val newCount = preview.records.count { it.id !in duplicateIds }
@@ -2043,6 +2676,56 @@ private fun OrganizerContent(activity: MainActivity) {
     ActionButton("＋ Criar orçamento mensal", !activity.busy, onClick = { activity.openBudgetEditor() })
     if (book == null) return
 
+    var cushionEditorOpen by remember(book) { mutableStateOf(false) }
+    var preferencesEditorOpen by remember(book) { mutableStateOf(false) }
+    var cushionInput by remember(book) {
+        val cushion = book.optLong("cushionMinor")
+        mutableStateOf(if (cushion == 0L) "0,00" else Money.brlInputFromMinor(cushion))
+    }
+    val preferences = book.getJSONArray("preferences")
+    fun preference(id: String, fallback: String): String =
+        (0 until preferences.length()).firstOrNull { preferences.optJSONObject(it)?.optString("id") == id }
+            ?.let { preferences.optJSONObject(it)?.optString("value") }
+            ?.takeIf { it.isNotBlank() } ?: fallback
+    var timeZoneInput by remember(book) { mutableStateOf(preference("time-zone", "device")) }
+    var planningHorizon by remember(book) { mutableStateOf(preference("safe-horizon", "next-income")) }
+
+    BasicText("Planejamento", style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+    BasicText("Margem protegida · ${Money.formatBrl(book.optLong("cushionMinor"))}", style = TextStyle(fontSize = 13.sp, color = Muted))
+    ActionButton(if (cushionEditorOpen) "Fechar ajuste de margem" else "Ajustar margem de segurança", !activity.busy,
+        onClick = { cushionEditorOpen = !cushionEditorOpen }, secondary = true)
+    if (cushionEditorOpen) {
+        InputField("Margem protegida em reais", cushionInput, { cushionInput = it }, KeyboardType.Decimal)
+        ActionButton("Salvar margem", !activity.busy, onClick = {
+            val amountMinor = Money.parseBrlToMinor(cushionInput, allowZero = true)
+            if (amountMinor == null) activity.showFormMessage("Informe uma margem de zero ou mais reais, com até dois centavos decimais.")
+            else activity.saveSafetyCushion(amountMinor) { cushionEditorOpen = false }
+        })
+    }
+
+    val horizonLabel = when (planningHorizon) {
+        "30-days" -> "30 dias"
+        "90-days" -> "90 dias"
+        else -> "próxima entrada prevista"
+    }
+    BasicText("Horizonte · $horizonLabel · fuso · $timeZoneInput", style = TextStyle(fontSize = 13.sp, color = Muted))
+    ActionButton(if (preferencesEditorOpen) "Fechar calendário e horizonte" else "Configurar horizonte e fuso", !activity.busy,
+        onClick = { preferencesEditorOpen = !preferencesEditorOpen }, secondary = true)
+    if (preferencesEditorOpen) {
+        BasicText("O fuso interpreta hoje e a virada do mês. Datas e horários já registrados não serão reescritos.", style = TextStyle(fontSize = 12.sp, color = Muted))
+        BasicText("Horizonte do disponível", style = TextStyle(fontSize = 14.sp, color = Muted))
+        ChoiceRow(listOf(
+            "Entrada" to (planningHorizon == "next-income"),
+            "30 dias" to (planningHorizon == "30-days"),
+            "90 dias" to (planningHorizon == "90-days"),
+        )) { selected -> planningHorizon = listOf("next-income", "30-days", "90-days")[selected] }
+        InputField("Fuso de planejamento", timeZoneInput, { timeZoneInput = it })
+        BasicText("Use device para seguir o aparelho ou informe um fuso IANA, por exemplo America/Sao_Paulo.", style = TextStyle(fontSize = 12.sp, color = Muted))
+        ActionButton("Salvar horizonte e fuso", !activity.busy, onClick = {
+            activity.savePlanningPreferences(timeZoneInput, planningHorizon) { preferencesEditorOpen = false }
+        })
+    }
+
     val categories = book.getJSONArray("categories")
     BasicText("Categorias", style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     ActionButton("＋ Nova categoria", !activity.busy, onClick = { activity.openCategoryEditor() })
@@ -2059,11 +2742,30 @@ private fun OrganizerContent(activity: MainActivity) {
     val cards = book.getJSONArray("cards")
     BasicText("Cartões", style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     ActionButton("＋ Cadastrar cartão", !activity.busy, onClick = { activity.openCardEditor() })
+    if (cards.length() > 0) {
+        ActionButton("Mês da fatura · ${monthLabel(activity.invoiceMonth)}", !activity.busy, onClick = {
+            val month = activity.invoiceMonth
+            activity.chooseDate("$month-01", onDate = { selected -> activity.selectInvoiceMonth(selected.substring(0, 7)) })
+        }, secondary = true)
+    }
     if (cards.length() == 0) BasicText("Nenhum cartão cadastrado.", style = TextStyle(fontSize = 12.sp, color = Muted))
     for (index in 0 until cards.length()) {
         val card = cards.getJSONObject(index)
+        val invoice = BookInvoiceQueries.summary(book, card.optString("id"), activity.invoiceMonth, activity.planningToday())
+        val hasOpenObligations = invoice.obligations.any { it.remainingMinor > 0L }
+        val hasDigitalCash = activity.cashAccounts.any { it.moneyType == "digital" }
         Column(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Surface).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             BasicText(card.optString("name"), style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+            BasicText(
+                "Fatura ${monthLabel(invoice.month)} · em aberto ${Money.formatBrl(invoice.remainingMinor)} · crédito disponível ${Money.formatBrl(invoice.creditMinor)} · a pagar ${Money.formatBrl(invoice.payableMinor)}",
+                style = TextStyle(fontSize = 12.sp, color = Muted),
+            )
+            if (hasOpenObligations) ActionButton(
+                "Registrar pagamento da fatura",
+                !activity.busy && hasDigitalCash && (invoice.payableMinor > 0L || invoice.creditMinor > 0L),
+                onClick = { activity.openInvoicePaymentEditor(card, invoice.month) },
+                secondary = true,
+            ) else BasicText("Nenhuma obrigação aberta nesta fatura.", style = TextStyle(fontSize = 11.sp, color = Muted))
             ActionButton("Editar cartão", !activity.busy, onClick = { activity.openCardEditor(card) }, secondary = true)
         }
     }
@@ -2144,7 +2846,7 @@ private fun OrganizerContent(activity: MainActivity) {
                 val completedOn = if (rule.isNull("lastCompletedOn")) null else rule.optString("lastCompletedOn")
                 BasicText("Última execução real: ${completedOn?.let(::formatDate) ?: "ainda não registrada"} · ${rule.optLong("completedCount")} ciclos confirmados. Registrar execução não confirma um pagamento.", style = TextStyle(fontSize = 11.sp, color = Muted))
                 ActionButton("Registrar execução real", !activity.busy, onClick = {
-                    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+                    val today = activity.planningToday()
                     activity.chooseDate(today, onDate = { activity.completeRecurrence(rule.optString("id"), it) }, maximum = today)
                 }, secondary = true)
             }
@@ -2200,10 +2902,14 @@ private fun OrganizerContent(activity: MainActivity) {
         val refundEligibleMinor = if (cardId != null) operation.optLong("amountMinor") else paidMinor
         val mayRequestRefund = refundEligibleMinor > refundedMinor
         val directionLabel = if (operation.optString("direction") == "income") "Entrada" else "Saída"
+        val natureLabel = if (operation.optString("nature") == "forecast") "Previsão" else "Compromisso"
         Column(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Surface).padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             BasicText(operation.optString("title"), style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink))
-            BasicText("$directionLabel · ${Money.formatBrl(operation.optLong("amountMinor"))} · ${operationObligations.size} parcela(s)", style = TextStyle(fontSize = 12.sp, color = Muted))
+            BasicText("$natureLabel · $directionLabel · ${Money.formatBrl(operation.optLong("amountMinor"))} · ${operationObligations.size} parcela(s)", style = TextStyle(fontSize = 12.sp, color = Muted))
+            BasicText("Previsão-base ${Money.formatBrl(operation.optLong("baselineAmountMinor"))}", style = TextStyle(fontSize = 11.sp, color = Muted))
             BasicText("Fato ${operation.optString("occurredOn").takeIf { it.isNotBlank() && it != "null" }?.let(::formatDate) ?: "—"}", style = TextStyle(fontSize = 11.sp, color = Muted))
+            if (operation.optString("nature") == "forecast") ActionButton("Confirmar previsão como compromisso", !activity.busy,
+                onClick = { activity.openOperationConfirmationEditor(operation) }, secondary = true)
             ActionButton("Revisar operação", !activity.busy, onClick = { activity.openOperationEditor(operation) }, secondary = true)
             ActionButton(if (operation.optString("direction") == "income") "Registrar devolução ao cliente" else "Registrar reembolso", !activity.busy && mayRequestRefund,
                 onClick = { activity.openRefundEditor(operation) }, secondary = true)
@@ -2226,7 +2932,7 @@ private fun OrganizerContent(activity: MainActivity) {
                     BasicText("${if (operation.optString("direction") == "income") "Devolução" else "Reembolso"} · ${Money.formatBrl(refund.optLong("amountMinor"))} · $status · ${refund.optString("reason")}", style = TextStyle(fontSize = 12.sp, color = Muted))
                     if (refund.optString("status") == "pending") {
                         ActionButton("Confirmar recebimento/devolução", !activity.busy, onClick = {
-                            activity.chooseDate(LocalDate.now(ZoneId.systemDefault()).toString(), onDate = { activity.receiveRefund(refund.optString("id"), it) }, maximum = LocalDate.now(ZoneId.systemDefault()).toString())
+                            activity.chooseDate(activity.planningToday(), onDate = { activity.receiveRefund(refund.optString("id"), it) }, maximum = activity.planningToday())
                         }, secondary = true)
                         ActionButton("Cancelar previsão", !activity.busy, onClick = { activity.confirmCancelRefund(refund.optString("id")) }, secondary = true)
                     }
@@ -2242,13 +2948,17 @@ private fun OrganizerContent(activity: MainActivity) {
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             BasicText(row.operationTitle, style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink))
-            BasicText("Parcela ${row.position}/${row.installmentCount} · vencimento ${formatDate(row.dueOn)}",
+            BasicText("Parcela ${row.position}/${row.installmentCount}",
+                style = TextStyle(fontSize = 12.sp, color = Muted))
+            BasicText("Vencimento original · ${formatDate(row.dueOn)}",
+                style = TextStyle(fontSize = 12.sp, color = Muted))
+            BasicText("Pagamento previsto · ${formatDate(row.plannedOn)}",
                 style = TextStyle(fontSize = 12.sp, color = Muted))
             BasicText("Em aberto · ${Money.formatBrl(row.remainingMinor)}${if (row.paidMinor > 0) " de ${Money.formatBrl(row.amountMinor)}" else ""}",
                 style = TextStyle(fontSize = 13.sp, color = Ink))
             ActionButton("Registrar pagamento", !activity.busy, onClick = { activity.openSettlementEditor(row) }, secondary = true)
             ActionButton("Reagendar sem alterar vencimento", !activity.busy, onClick = {
-                activity.chooseDate(row.dueOn, onDate = { activity.rescheduleObligation(row.obligationId, it) })
+                activity.chooseDate(row.plannedOn, onDate = { activity.rescheduleObligation(row.obligationId, it) })
             }, secondary = true)
             ActionButton(if (row.direction == Direction.EXPENSE) "Dispensar dívida confirmada" else "Dispensar recebível/expectativa", !activity.busy,
                 onClick = { activity.confirmWaiveObligation(row) }, secondary = true)
@@ -2287,7 +2997,7 @@ private fun OrganizerContent(activity: MainActivity) {
     BasicText("Projetos", style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     val projects = book.getJSONArray("projects")
     if (projects.length() == 0) BasicText("Nenhum projeto cadastrado.", style = TextStyle(color = Muted))
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     for (index in 0 until projects.length()) {
         val project = projects.getJSONObject(index)
         val projectId = project.getString("id")
@@ -2387,6 +3097,73 @@ private fun CardEditor(activity: MainActivity, initial: org.json.JSONObject?) {
 }
 
 @Composable
+private fun InvoicePaymentEditor(activity: MainActivity, card: org.json.JSONObject?, month: String) {
+    val book = activity.bookSnapshot ?: return
+    val selectedCard = card ?: return
+    val cardId = selectedCard.optString("id")
+    val today = activity.planningToday()
+    val digitalAccounts = activity.cashAccounts.filter { it.moneyType == "digital" }
+    val initialSummary = BookInvoiceQueries.summary(book, cardId, month, today)
+    var accountId by remember(cardId, month) { mutableStateOf(digitalAccounts.firstOrNull()?.id.orEmpty()) }
+    var settledOn by remember(cardId, month) { mutableStateOf(today) }
+    var amount by remember(cardId, month) { mutableStateOf(Money.brlInputFromMinor(initialSummary.payableMinor)) }
+    var paymentMethod by remember(cardId, month) { mutableStateOf<PaymentMethod?>(null) }
+    val summary = BookInvoiceQueries.summary(book, cardId, month, settledOn)
+    val accountName = digitalAccounts.firstOrNull { it.id == accountId }?.name ?: "Selecionar conta digital"
+    val paymentMethodLabel = when (paymentMethod) {
+        PaymentMethod.DEBIT -> "Débito"
+        PaymentMethod.PIX -> "Pix"
+        PaymentMethod.TRANSFER -> "Transferência"
+        else -> "Não informar"
+    }
+
+    BasicText("Registrar pagamento de fatura", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+    if (activity.message.isNotBlank()) BasicText(activity.message, style = TextStyle(fontSize = 14.sp, color = Notice))
+    BasicText("${selectedCard.optString("name")} · ${monthLabel(month)}", style = TextStyle(fontSize = 14.sp, color = Muted))
+    BasicText(
+        "Em aberto ${Money.formatBrl(summary.remainingMinor)} · crédito disponível ${Money.formatBrl(summary.creditMinor)} · a pagar após crédito ${Money.formatBrl(summary.payableMinor)}",
+        style = TextStyle(fontSize = 13.sp, color = Ink),
+    )
+    BasicText("Os créditos recebidos no cartão são aplicados primeiro. Só o valor pago em dinheiro reduz a conta.", style = TextStyle(fontSize = 12.sp, color = Muted))
+    ActionButton("Data efetiva · ${formatDate(settledOn)}", !activity.busy, onClick = {
+        activity.chooseDate(settledOn, onDate = { settledOn = it }, maximum = today)
+    }, secondary = true)
+    ActionButton("Conta de pagamento · $accountName", !activity.busy && digitalAccounts.isNotEmpty(), onClick = {
+        activity.chooseAccount(
+            "Conta digital de pagamento",
+            digitalAccounts.map { it.name to it.id },
+            accountId,
+        ) { selected -> selected?.let { accountId = it } }
+    }, secondary = true)
+    ActionButton("Forma de pagamento · $paymentMethodLabel", !activity.busy, onClick = {
+        val choices = listOf(
+            "Não informar" to null,
+            "Pix" to PaymentMethod.PIX.name,
+            "Transferência" to PaymentMethod.TRANSFER.name,
+            "Débito" to PaymentMethod.DEBIT.name,
+        )
+        activity.chooseAccount("Forma de pagamento da fatura", choices, paymentMethod?.name) { selected ->
+            paymentMethod = selected?.let { runCatching { PaymentMethod.valueOf(it) }.getOrNull() }
+        }
+    }, secondary = true)
+    InputField("Valor pago em dinheiro", amount, { amount = it }, KeyboardType.Decimal)
+    if (digitalAccounts.isEmpty()) BasicText("Cadastre uma conta digital de caixa para pagar a fatura.", style = TextStyle(fontSize = 12.sp, color = Notice))
+    ActionButton("Confirmar pagamento da fatura", !activity.busy && digitalAccounts.isNotEmpty(), onClick = {
+        val amountMinor = Money.parseBrlToMinor(amount, allowZero = true)
+        when {
+            digitalAccounts.none { it.id == accountId } -> activity.showFormMessage("Escolha uma conta digital de caixa.")
+            amountMinor == null -> activity.showFormMessage("Informe um valor válido em reais.")
+            amountMinor > summary.payableMinor -> activity.showFormMessage("Pagamento maior que a fatura após créditos.")
+            amountMinor == 0L && summary.creditMinor == 0L -> activity.showFormMessage("Informe um pagamento ou crédito disponível.")
+            else -> activity.saveInvoicePayment(
+                InvoicePaymentInput(cardId, month, amountMinor, accountId, settledOn, paymentMethod),
+            )
+        }
+    })
+    ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
+}
+
+@Composable
 private fun AcquisitionPlanEditor(activity: MainActivity, initial: org.json.JSONObject?) {
     val book = activity.bookSnapshot ?: return
     val initialId = initial?.optString("id")
@@ -2473,7 +3250,7 @@ private fun ProjectEditor(activity: MainActivity, initial: org.json.JSONObject?)
     val storedEffectiveFrom = initial?.let { if (it.has("effectiveFrom") && !it.isNull("effectiveFrom")) it.getString("effectiveFrom") else null }
     var name by remember(initialId) { mutableStateOf(initial?.optString("name") ?: "") }
     var description by remember(initialId) { mutableStateOf(initial?.optString("description") ?: "") }
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     var effectiveFrom by remember(initialId) { mutableStateOf(storedEffectiveFrom ?: today) }
     BasicText(if (initial == null) "Novo projeto" else "Editar projeto", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     InputField("Nome do projeto", name, { name = it; activity.showFormMessage("") })
@@ -2513,7 +3290,7 @@ private fun BudgetEditor(activity: MainActivity, initial: org.json.JSONObject?) 
     val defaultCategoryId = categories.getJSONObject(0).optString("id")
     var categoryId by remember(initialId) { mutableStateOf(initial?.optString("categoryId") ?: defaultCategoryId) }
     var month by remember(initialId) {
-        mutableStateOf(initial?.optString("month") ?: LocalDate.now(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("uuuu-MM", Locale.ROOT)))
+        mutableStateOf(initial?.optString("month") ?: activity.planningToday().substring(0, 7))
     }
     var amount by remember(initialId) {
         val minor = initial?.optLong("amountMinor") ?: 0L
@@ -2556,7 +3333,7 @@ private fun RecurrenceEditor(activity: MainActivity) {
         ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
         return
     }
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     val categories = book.getJSONArray("categories")
     val projects = book.getJSONArray("projects")
     val accountOptions = accounts.map { it.name to it.id }
@@ -2655,7 +3432,7 @@ private fun RecurrenceEditor(activity: MainActivity) {
 @Composable
 private fun InvestmentAssetEditor(activity: MainActivity, initial: org.json.JSONObject?) {
     val initialId = initial?.optString("id")
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     var name by remember(initialId) { mutableStateOf(initial?.optString("name") ?: "") }
     var price by remember(initialId) {
         val minor = initial?.optLong("marketUnitPriceMinor") ?: 0L
@@ -2693,7 +3470,7 @@ private fun InvestmentTradeEditor(activity: MainActivity, assetId: String?) {
         ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
         return
     }
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     var kind by remember(assetId) { mutableStateOf(InvestmentTradeKind.BUY) }
     var quantity by remember(assetId) { mutableStateOf("") }
     var amount by remember(assetId) { mutableStateOf("") }
@@ -2775,7 +3552,7 @@ private fun StockPurchaseEditor(activity: MainActivity) {
         ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
         return
     }
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     var itemId by remember { mutableStateOf(positions.first().id) }
     var accountId by remember { mutableStateOf(accounts.first().id) }
     var quantity by remember { mutableStateOf("") }
@@ -2833,7 +3610,7 @@ private fun StockUseEditor(activity: MainActivity) {
     val positions = activity.stockPositions
     if (positions.isEmpty()) return
     val book = activity.bookSnapshot ?: return
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     var itemId by remember { mutableStateOf(positions.first().id) }
     var quantity by remember { mutableStateOf("") }
     var occurredOn by remember { mutableStateOf(today) }
@@ -2879,7 +3656,7 @@ private fun ProductionCostEditor(activity: MainActivity) {
         ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
         return
     }
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     var projectId by remember { mutableStateOf(projects.getJSONObject(0).getString("id")) }
     var saleOperationId by remember { mutableStateOf<String?>(null) }
     var title by remember { mutableStateOf("") }
@@ -2970,7 +3747,7 @@ private fun TransferEditor(activity: MainActivity) {
     var fromId by remember { mutableStateOf(options.firstOrNull()?.second ?: "") }
     var toId by remember { mutableStateOf(options.getOrNull(1)?.second ?: "") }
     var amount by remember { mutableStateOf("") }
-    var date by remember { mutableStateOf(LocalDate.now(ZoneId.systemDefault()).toString()) }
+    var date by remember { mutableStateOf(activity.planningToday()) }
     fun label(id: String): String = options.firstOrNull { it.second == id }?.first ?: "Selecionar conta"
     BasicText("Nova transferência", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     if (options.size < 2) BasicText("Cadastre duas contas antes de transferir.", style = TextStyle(color = Muted))
@@ -2982,7 +3759,7 @@ private fun TransferEditor(activity: MainActivity) {
     }, secondary = true)
     InputField("Valor em reais", amount, { amount = it }, KeyboardType.Decimal)
     ActionButton("Data · ${formatDate(date)}", !activity.busy, onClick = {
-        activity.chooseDate(date, { date = it }, LocalDate.now(ZoneId.systemDefault()).toString())
+        activity.chooseDate(date, { date = it }, activity.planningToday())
     }, secondary = true)
     ActionButton("Salvar transferência", !activity.busy && options.size >= 2, onClick = {
         val minor = Money.parseBrlToMinor(amount)
@@ -3012,6 +3789,7 @@ private fun ReserveEditor(activity: MainActivity, initial: org.json.JSONObject?)
     }
     val selectedAccountLabel = choices.firstOrNull { it.second == accountId }?.first ?: "Caixa geral"
     BasicText(if (initial == null) "Nova reserva" else "Editar reserva", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+    if (activity.message.isNotBlank()) BasicText(activity.message, style = TextStyle(fontSize = 14.sp, color = Notice))
     InputField("Nome da reserva", name, { name = it })
     ActionButton("Destino · $selectedAccountLabel", !activity.busy, onClick = {
         activity.chooseAccount("Onde reservar", choices, accountId) { selected -> accountId = selected }
@@ -3028,6 +3806,36 @@ private fun ReserveEditor(activity: MainActivity, initial: org.json.JSONObject?)
 }
 
 @Composable
+private fun OperationConfirmationEditor(activity: MainActivity, operation: org.json.JSONObject) {
+    val operationId = operation.optString("id")
+    val today = activity.planningToday()
+    var amount by remember(operationId) { mutableStateOf(Money.brlInputFromMinor(operation.optLong("amountMinor"))) }
+    var occurredOn by remember(operationId) {
+        mutableStateOf(operation.optString("occurredOn").takeIf { it.isNotBlank() && it != "null" })
+    }
+
+    BasicText("Confirmar previsão", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+    BasicText(operation.optString("title"), style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+    BasicText(
+        "A previsão será conciliada como compromisso. A previsão-base de ${Money.formatBrl(operation.optLong("baselineAmountMinor"))} e os pagamentos existentes serão preservados; confirmar não registra pagamento.",
+        style = TextStyle(fontSize = 12.sp, color = Muted),
+    )
+    InputField("Total confirmado em reais", amount, { amount = it }, KeyboardType.Decimal)
+    ActionButton(occurredOn?.let { "Data do fato · ${formatDate(it)}" } ?: "Data do fato (opcional)", !activity.busy, onClick = {
+        activity.chooseDate(occurredOn ?: today, onDate = { occurredOn = it }, maximum = today)
+    }, secondary = true)
+    occurredOn?.let {
+        ActionButton("Limpar data do fato", !activity.busy, onClick = { occurredOn = null }, secondary = true)
+    }
+    ActionButton("Confirmar como compromisso", !activity.busy, onClick = {
+        val amountMinor = Money.parseBrlToMinor(amount)
+        if (amountMinor == null) activity.showFormMessage("Informe um total confirmado positivo em reais.")
+        else activity.confirmOperation(OperationConfirmationInput(operationId, amountMinor, occurredOn))
+    })
+    ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
+}
+
+@Composable
 private fun OperationEditor(activity: MainActivity, initial: org.json.JSONObject?, plan: org.json.JSONObject? = null) {
     val accounts = activity.cashAccounts
     if (accounts.isEmpty()) {
@@ -3037,7 +3845,7 @@ private fun OperationEditor(activity: MainActivity, initial: org.json.JSONObject
         return
     }
 
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     val book = activity.bookSnapshot
     val initialId = initial?.optString("id")
     val editorKey = initialId ?: plan?.optString("id")
@@ -3198,7 +4006,7 @@ private fun SettlementEditor(activity: MainActivity, obligation: OpenObligationR
         return
     }
 
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     val accountOptions = accounts.map { it.name to it.id }
     var amount by remember(obligation.obligationId) { mutableStateOf(Money.brlInputFromMinor(obligation.remainingMinor)) }
     var accountId by remember(obligation.obligationId) {
@@ -3266,7 +4074,7 @@ private fun SettlementCorrectionEditor(activity: MainActivity, settlement: org.j
         BasicText("Crédito de cartão · o vínculo do crédito permanece o mesmo.", style = TextStyle(fontSize = 12.sp, color = Muted))
     }
     ActionButton("Data efetiva · ${formatDate(settledOn)}", !activity.busy, onClick = {
-        activity.chooseDate(settledOn, onDate = { settledOn = it }, maximum = LocalDate.now(ZoneId.systemDefault()).toString())
+        activity.chooseDate(settledOn, onDate = { settledOn = it }, maximum = activity.planningToday())
     }, secondary = true)
     InputField("Motivo obrigatório da correção", reason, { reason = it })
     ActionButton("Salvar correção auditada", !activity.busy, onClick = {
@@ -3306,7 +4114,7 @@ private fun RefundEditor(activity: MainActivity, operation: org.json.JSONObject?
         BasicText(if (pending) "Previsão para ${formatDate(initial.optString("plannedOn"))}; ainda não altera o caixa." else if (initial.optString("status") == RefundStatus.RECEIVED.value) "Recebido em ${formatDate(initial.optString("receivedOn"))}." else "Previsão cancelada.", style = TextStyle(fontSize = 12.sp, color = Muted))
         if (pending) {
             ActionButton("Confirmar recebimento", !activity.busy, onClick = {
-                val today = LocalDate.now(ZoneId.systemDefault()).toString()
+                val today = activity.planningToday()
                 activity.chooseDate(today, onDate = { activity.receiveRefund(initial.optString("id"), it) }, maximum = today)
             })
             ActionButton("Cancelar previsão", !activity.busy, onClick = { activity.confirmCancelRefund(initial.optString("id")) }, secondary = true)
@@ -3315,7 +4123,7 @@ private fun RefundEditor(activity: MainActivity, operation: org.json.JSONObject?
         return
     }
 
-    val today = LocalDate.now(ZoneId.systemDefault()).toString()
+    val today = activity.planningToday()
     val accounts = activity.cashAccounts
     val operationCardId = original.optString("cardId").takeIf { it.isNotBlank() && it != "null" }
     var amount by remember(operationId) { mutableStateOf("") }
@@ -3376,7 +4184,7 @@ private fun RecurrenceOverrideEditor(activity: MainActivity, movement: Movement?
     val position = key.substring(separator + 1).toLongOrNull() ?: return
     var title by remember(key) { mutableStateOf(occurrence.title) }
     var amount by remember(key) { mutableStateOf(Money.brlInputFromMinor(occurrence.amountMinor)) }
-    var date by remember(key) { mutableStateOf(occurrence.expectedOn ?: LocalDate.now(ZoneId.systemDefault()).toString()) }
+    var date by remember(key) { mutableStateOf(occurrence.expectedOn ?: activity.planningToday()) }
 
     BasicText("Editar somente esta ocorrência", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     BasicText("A regra geral e as outras datas ficam preservadas. A data do fato e a data de caixa continuam independentes.", style = TextStyle(fontSize = 12.sp, color = Muted))
@@ -3391,6 +4199,30 @@ private fun RecurrenceOverrideEditor(activity: MainActivity, movement: Movement?
             title.isBlank() -> activity.showFormMessage("Informe a descrição desta ocorrência.")
             amountMinor == null -> activity.showFormMessage("Informe um valor positivo em reais.")
             else -> activity.saveRecurrenceOverride(ruleId, position, title.trim(), amountMinor, date)
+        }
+    })
+    ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
+}
+
+@Composable
+private fun RecurrenceRevisionEditor(activity: MainActivity, movement: Movement) {
+    val key = movement.recurrenceKey ?: return
+    val position = key.substringAfterLast(':').toLongOrNull() ?: return
+    var title by remember(key) { mutableStateOf(movement.title) }
+    var amount by remember(key) { mutableStateOf(Money.brlInputFromMinor(movement.amountMinor)) }
+    val date = movement.expectedOn ?: movement.plannedSettlementOn ?: movement.displayOn
+
+    BasicText("Revisar esta e as próximas ocorrências", style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink))
+    BasicText("A partir do ciclo ${position + 1}${date?.let { " · ${formatDate(it)}" }.orEmpty()}. Ocorrências pagas e seus históricos serão preservados.",
+        style = TextStyle(fontSize = 12.sp, color = Muted))
+    InputField("Descrição desta e das próximas ocorrências", title, { title = it })
+    InputField("Valor por ocorrência em reais", amount, { amount = it }, KeyboardType.Decimal)
+    ActionButton("Salvar revisão da série", !activity.busy, onClick = {
+        val amountMinor = Money.parseBrlToMinor(amount)
+        when {
+            title.isBlank() -> activity.showFormMessage("Informe a descrição da série.")
+            amountMinor == null -> activity.showFormMessage("Informe um valor positivo em reais.")
+            else -> activity.reviseRecurrence(movement, amountMinor, title.trim())
         }
     })
     ActionButton("Cancelar", !activity.busy, activity::closeManagementEditors, secondary = true)
@@ -3423,10 +4255,10 @@ private fun MovementEditor(activity: MainActivity, initial: Movement?) {
     var categoryId by remember(initial?.id) { mutableStateOf(initial?.categoryId) }
     var projectId by remember(initial?.id) { mutableStateOf(initial?.projectId) }
     var occurredDate by remember(initial?.id) {
-        mutableStateOf(initial?.occurredOn ?: if (initial == null) LocalDate.now(ZoneId.systemDefault()).toString() else null)
+        mutableStateOf(initial?.occurredOn ?: if (initial == null) activity.planningToday() else null)
     }
     var expectedDate by remember(initial?.id) { mutableStateOf(initial?.expectedOn) }
-    val eventDate = occurredDate ?: expectedDate ?: LocalDate.now(ZoneId.systemDefault()).toString()
+    val eventDate = occurredDate ?: expectedDate ?: activity.planningToday()
     var cashDate by remember(initial?.id) {
         mutableStateOf(initial?.settledOn ?: initial?.plannedSettlementOn ?: eventDate)
     }
@@ -3604,6 +4436,8 @@ private fun InputField(
     isPassword: Boolean = false,
 ) {
     val requester = remember { BringIntoViewRequester() }
+    val preview = LocalFloatingInputPreview.current
+    val previewOwner = remember { Any() }
     var isFocused by remember { mutableStateOf(false) }
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     LaunchedEffect(isFocused, imeVisible) {
@@ -3614,6 +4448,12 @@ private fun InputField(
                 requester.bringIntoView()
             }
         }
+    }
+    LaunchedEffect(isFocused, value, label, isPassword) {
+        if (isFocused) preview.show(previewOwner, label, value, isPassword)
+    }
+    DisposableEffect(previewOwner) {
+        onDispose { preview.clear(previewOwner) }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         BasicText(label, style = TextStyle(fontSize = 14.sp, color = Muted))
@@ -3627,6 +4467,7 @@ private fun InputField(
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Next),
             modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester)
                 .onFocusEvent { state -> isFocused = state.isFocused }
+                .semantics { contentDescription = label }
                 .border(1.dp, Border, RoundedCornerShape(10.dp)).padding(horizontal = 14.dp, vertical = 16.dp),
             decorationBox = { inner ->
                 Box {
@@ -3639,11 +4480,11 @@ private fun InputField(
 }
 
 @Composable
-private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, secondary: Boolean = false) {
+private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, secondary: Boolean = false, modifier: Modifier = Modifier) {
     val background = if (secondary) Surface else Accent
     val foreground = if (secondary) Ink else Color.White
     Box(
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+        modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .background(if (enabled) background else Border)
             .border(1.dp, if (secondary) Border else background, RoundedCornerShape(10.dp))
             .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 16.dp, vertical = 15.dp),
@@ -3652,6 +4493,106 @@ private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, s
         BasicText(label, style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = foreground))
     }
 }
+
+@Composable
+private fun FilterActionButton(
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier,
+    secondary: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val background = if (secondary) Surface else Accent
+    val foreground = if (secondary) Ink else Color.White
+    Box(
+        modifier = modifier.clip(RoundedCornerShape(10.dp))
+            .background(if (enabled) background else Border)
+            .border(1.dp, if (secondary) Border else background, RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 4.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(label, style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = foreground))
+    }
+}
+
+private fun chooseMovementFilterOption(
+    activity: MainActivity,
+    title: String,
+    options: List<String>,
+    selectedIndex: Int,
+    onSelected: (Int) -> Unit,
+) {
+    android.app.AlertDialog.Builder(activity)
+        .setTitle(title)
+        .setSingleChoiceItems(options.toTypedArray(), selectedIndex) { dialog, index ->
+            onSelected(index)
+            dialog.dismiss()
+        }
+        .setNegativeButton("Cancelar", null)
+        .show()
+}
+
+@Composable
+private fun <T> MovementFilterSelector(
+    activity: MainActivity,
+    title: String,
+    options: List<Pair<String, T>>,
+    selected: T,
+    modifier: Modifier = Modifier,
+    onSelected: (T) -> Unit,
+) {
+    val selectedIndex = options.indexOfFirst { it.second == selected }.coerceAtLeast(0)
+    ActionButton(
+        "$title · ${options.getOrNull(selectedIndex)?.first ?: "Todas"}",
+        !activity.busy,
+        onClick = {
+            chooseMovementFilterOption(activity, title, options.map { it.first }, selectedIndex) { index ->
+                if (index in options.indices) onSelected(options[index].second)
+            }
+        },
+        secondary = true,
+        modifier = modifier,
+    )
+}
+
+private fun movementEntityOptions(
+    book: org.json.JSONObject?,
+    table: String,
+    allLabel: String,
+    missingLabel: String,
+): List<Pair<String, MovementListSelection>> {
+    val options = mutableListOf(
+        allLabel to MovementListSelection.All,
+        missingLabel to MovementListSelection.Missing,
+    )
+    val rows = book?.optJSONArray(table) ?: return options
+    for (index in 0 until rows.length()) {
+        val row = rows.optJSONObject(index) ?: continue
+        val id = row.optString("id").takeIf(String::isNotBlank) ?: continue
+        val name = row.optString("name").takeIf(String::isNotBlank) ?: continue
+        options += name to MovementListSelection.Id(id)
+    }
+    return options
+}
+
+private fun movementSourceOptions(): List<Pair<String, MovementListSource?>> = listOf(
+    "Todas" to null,
+    "Movimento simples" to MovementListSource.MOVEMENT,
+    "Obrigação/parcela" to MovementListSource.OBLIGATION,
+    "Pagamento" to MovementListSource.PAYMENT,
+    "Reembolso" to MovementListSource.REFUND,
+    "Transferência" to MovementListSource.TRANSFER,
+    "Investimento" to MovementListSource.INVESTMENT,
+    "Recorrência" to MovementListSource.RECURRENCE,
+)
+
+private fun movementClassOptions(): List<Pair<String, MovementListClass?>> = listOf(
+    "Todas" to null,
+    "Externo" to MovementListClass.EXTERNAL,
+    "Transferência" to MovementListClass.TRANSFER,
+    "Investimento" to MovementListClass.INVESTMENT,
+    "Reembolso" to MovementListClass.REFUND,
+)
 
 private val Ink = Color(0xFF1B242A)
 private val Muted = Color(0xFF5D6B73)

@@ -11,10 +11,11 @@
 | **Editar** | erro de data, descrição, valor ou categoria | revisão auditada, recálculo de efeitos afetados |
 | **Estornar / registrar reembolso** | dinheiro pago que foi devolvido | nova liquidação reversa vinculada, na data efetiva |
 | **Aguardar reembolso** | cancelou e fornecedor ainda deve devolver | cria recebível previsto/confirmado, **não** credita banco |
+| **Cancelar previsão de reembolso** | fornecedor deixou de dever antes do recebimento | marca somente a previsão pendente como cancelada, remove seu efeito projetado e mantém caixa e histórico; recebimento real não pode ser cancelado |
 | **Cancelar compra** | encerrar operação e pendências válidas | cancela obrigações futuras legalmente dispensadas; mantém pagamentos realizados |
 | **Cancelar ocorrência prevista** | decidiu não realizar compra planejada | suprime só a previsão, sem receber dinheiro fictício |
 | **Dispensar obrigação** | credor perdoou/cancelou cobrança concreta | evento de extinção da obrigação; prova/motivo opcional |
-| **Adiar / reagendar** | data mudou, dívida continua | preserva vencimento original; altera data planejada |
+| **Adiar / reagendar** | data mudou, dívida continua | preserva e continua mostrando o vencimento original; altera e mostra a data planejada, usando-a como seleção inicial ao reagendar novamente |
 | **Pagar / receber** | liquidação efetiva integral ou parcial | saída/entrada em conta, com data e valor efetivos |
 | **Antecipar** | pagamento antes do previsto | liquida na data real, ajusta projeções e reduz passivo |
 | **Duplicar** | registrar operação parecida | cria nova identidade, sem ligar automaticamente eventos distintos |
@@ -34,6 +35,7 @@ Termos podem variar por módulo: no cartão o «estorno» pode surgir como créd
 - **RN-088** Reverter uma reversão exige evento compensatório ou correção auditada; não apagar um estorno real apenas para «fazer fechar» saldo.
 - **RN-089** Recalcular apenas contas, obrigações, reservas, projetos e datas impactados, mantendo baseline comparável e consistência transacional.
 - **RN-090** Duplicidade não se presume por data, valor e descrição parecidos: «LETREIRO» e «ZOKI» em 13/08 com R$ 120 são **vendas distintas**, mesmo que compartilhem valor/data.
+- **RN-091** Só uma previsão de reembolso ainda pendente pode ser cancelada. A ação auditada remove a previsão do fluxo projetado sem alterar o caixa efetivo nem apagar a compra ou o pedido de reembolso; um reembolso recebido só pode ser revertido por evento compensatório ou correção auditada.
 
 ## Cenários de exemplo
 

@@ -18,6 +18,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="ADB serial for a disposable Android emulator")
     parser.add_argument("--apk", type=Path, default=DEFAULT_APK)
+    parser.add_argument("--adb", type=Path, help="Path to adb; defaults to the configured Android SDK")
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
     if not args.serial.startswith("emulator-"):
@@ -28,7 +29,9 @@ def main() -> int:
     safe_to_clear = False
     adb = ""
     try:
-        adb = locate_adb()
+        adb = str(args.adb) if args.adb is not None else locate_adb()
+        if args.adb is not None and not args.adb.is_file():
+            raise SmokeFailure("The supplied adb executable does not exist.")
         smoke = UiSmoke(adb, args.serial, args.timeout)
         smoke.step = "emulator verification"
         if smoke.shell("getprop", "ro.kernel.qemu") != "1":
@@ -117,6 +120,49 @@ def main() -> int:
         smoke.tap_text("OK")
         smoke.wait_for_scrolled("Recebimento de reembolso registrado.", contains=True)
 
+        smoke.step = "canceling a pending refund without changing cash"
+        smoke.scroll_to_top()
+        smoke.tap_text("Registrar reembolso")
+        smoke.wait_for("Registrar reembolso")
+        smoke.type_field("Valor a devolver em reais", "1,00")
+        smoke.hide_keyboard()
+        smoke.type_field("Motivo", "ui-smoke-refund-cancel")
+        smoke.hide_keyboard()
+        smoke.tap_text("Salvar reembolso pendente")
+        smoke.wait_for_scrolled("Reembolso previsto.", contains=True)
+        smoke.tap_text("Cancelar previsão")
+        smoke.wait_for("Cancelar previsão de reembolso?")
+        smoke.tap_text("Confirmar cancelamento")
+        smoke.wait_for_scrolled("Previsão de reembolso cancelada.", contains=True)
+
+        smoke.step = "creating a tool linked to the expense operation"
+        smoke.scroll_to_top()
+        smoke.tap_text("＋ Cadastrar ferramenta")
+        smoke.wait_for("Nova ferramenta")
+        smoke.wait_for("Compra de origem · ui-smoke-installment · R$ 12,34", contains=True)
+        smoke.type_field("Nome da ferramenta", "ui-smoke-tool")
+        smoke.replace_field("Despesas atribuídas", "2,00")
+        smoke.hide_keyboard()
+        smoke.replace_field("Valor residual", "1,34")
+        smoke.hide_keyboard()
+        smoke.replace_field("Usos acumulados", "2")
+        smoke.hide_keyboard()
+        smoke.tap_text("Salvar ferramenta")
+        smoke.wait_for_scrolled("Ferramenta salva.", contains=True)
+        smoke.wait_for_scrolled("Compra R$ 12,34 · 2 uso(s) · custo por uso R$ 6,50", contains=True)
+
+        smoke.step = "recording one additional tool use"
+        smoke.scroll_to_top()
+        smoke.wait_for_scrolled("ui-smoke-tool")
+        smoke.tap_text("Registrar uso")
+        smoke.wait_for("Registrar uso da ferramenta")
+        smoke.type_field("Quantidade de usos", "1")
+        smoke.hide_keyboard()
+        smoke.tap_text("Registrar")
+        smoke.wait_for_scrolled("Uso da ferramenta registrado.", contains=True)
+        smoke.scroll_to_top()
+        smoke.wait_for_scrolled("Compra R$ 12,34 · 3 uso(s) · custo por uso R$ 4,33", contains=True)
+
         smoke.step = "restart before persistence verification"
         smoke.command("shell", "am", "force-stop", PACKAGE)
         smoke.command("shell", "am", "start", "-n", ACTIVITY)
@@ -129,7 +175,12 @@ def main() -> int:
 
         smoke.step = "verifying account, installment, payment and refund persistence"
         visible_values: set[str] = set()
-        checks = ("ui-smoke-digital", "ui-smoke-physical", "ui-smoke-installment", "Pagamento · R$ 6,17", "Reembolso · R$ 2,00 · recebido em")
+        checks = (
+            "ui-smoke-digital", "ui-smoke-physical", "ui-smoke-installment", "Pagamento · R$ 6,17",
+            "Reembolso · R$ 2,00 · recebido em", "Compra R$ 12,34 · 3 uso(s) · custo por uso R$ 4,33",
+            "Reembolso · R$ 1,00 · cancelado · ui-smoke-refund-cancel",
+        )
+        persisted = False
         for _ in range(28):
             nodes, _ = smoke.nodes()
             visible_values.update(
@@ -137,11 +188,14 @@ def main() -> int:
                 for node in nodes if smoke.value(node)
             )
             if all(any(check in value for value in visible_values) for check in checks):
-                print("AVD_UI_FINANCIAL_SMOKE_PASSED")
-                return 0
+                persisted = True
+                break
             smoke.scroll_form()
-        missing = [check for check in checks if not any(check in value for value in visible_values)]
-        raise SmokeFailure(f"Persisted financial UI values were not found: {', '.join(missing)}.")
+        if not persisted:
+            missing = [check for check in checks if not any(check in value for value in visible_values)]
+            raise SmokeFailure(f"Persisted financial UI values were not found: {', '.join(missing)}.")
+        print("AVD_UI_FINANCIAL_SMOKE_PASSED")
+        return 0
     except SmokeFailure as error:
         print(f"AVD_UI_FINANCIAL_SMOKE_FAILED: {error}", file=sys.stderr)
         return 1

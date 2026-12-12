@@ -68,6 +68,17 @@ def main() -> int:
         smoke.tap_text("Salvar projeto")
         smoke.wait_for_scrolled("Projeto salvo.", contains=True)
 
+        smoke.step = "editing project name and description"
+        smoke.scroll_to_top()
+        smoke.tap_text("Editar projeto")
+        smoke.wait_for("Editar projeto")
+        smoke.replace_field("Nome do projeto", "ui-smoke-stock-project-edited")
+        smoke.hide_keyboard()
+        smoke.replace_field("Descrição", "ui-smoke-project-description-edited")
+        smoke.hide_keyboard()
+        smoke.tap_text("Salvar projeto")
+        smoke.wait_for_scrolled("Projeto atualizado.", contains=True)
+
         smoke.step = "stock item UI"
         smoke.scroll_to_top()
         smoke.tap_text("Cadastrar item de estoque")
@@ -143,7 +154,8 @@ def main() -> int:
         smoke.step = "verifying project, stock, production cost and cash persistence"
         visible_values: set[str] = set()
         checks = (
-            "ui-smoke-stock-project",
+            "ui-smoke-stock-project-edited",
+            "ui-smoke-project-description-edited",
             "ui-smoke-stock",
             "Disponível · 1 un",
             "Comprado · R$ 15,00 · consumido 1,25 · perdas 0,25 un",
