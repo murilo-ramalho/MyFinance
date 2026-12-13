@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify biometric enrollment refusal and local-password recovery on an empty AVD."""
+"""Verify biometric unlock, enrollment invalidation and password recovery on an empty AVD."""
 
 from __future__ import annotations
 
@@ -58,7 +58,67 @@ def visible_labels(smoke: UiSmoke) -> set[str]:
     return {smoke.value(node).replace("\u00a0", " ") for node in nodes if smoke.value(node)}
 
 
-def run_journey(smoke: UiSmoke, apk: Path, pin: str) -> str:
+def confirm_android_pin(smoke: UiSmoke, pin: str) -> None:
+    smoke.wait_for("Enter your device PIN", timeout=30)
+    smoke.shell("input", "text", pin)
+    smoke.shell("input", "keyevent", "KEYCODE_ENTER")
+    time.sleep(2)
+
+
+def tap_settings_label(smoke: UiSmoke, label: str) -> None:
+    try:
+        smoke.tap_text(label)
+    except SmokeFailure:
+        node, _ = smoke.find(label)
+        smoke.tap(node)
+
+
+def enroll_second_virtual_fingerprint(smoke: UiSmoke, pin: str) -> None:
+    smoke.step = "opening Android security settings after biometric activation"
+    smoke.command("shell", "am", "start", "-a", "android.settings.SECURITY_SETTINGS")
+    smoke.wait_for("Device unlock", timeout=45)
+    smoke.tap_text("Device unlock")
+    actions = ("Add more", "ADD ANOTHER", "Add another fingerprint", "Add more fingerprints", "Add")
+    labels = visible_labels(smoke)
+    if not any(action in labels for action in actions):
+        if "Fingerprint" not in labels:
+            raise SmokeFailure("Android Settings did not expose fingerprint management.")
+        smoke.tap_text("Fingerprint")
+        confirm_android_pin(smoke, pin)
+        labels = visible_labels(smoke)
+    action = next((candidate for candidate in actions if candidate in labels), None)
+    if action is None:
+        smoke.wait_for("Add more", timeout=30)
+        action = "Add more"
+    tap_settings_label(smoke, action)
+    labels = visible_labels(smoke)
+    if "Enter your device PIN" in labels:
+        confirm_android_pin(smoke, pin)
+
+    # Android displays its disclosure pages before opening the virtual sensor.
+    tap_enrollment_control(smoke)  # MORE
+    time.sleep(1)
+    tap_enrollment_control(smoke)  # I agree
+    time.sleep(2)
+    scan_deadline = time.monotonic() + 30
+    while time.monotonic() < scan_deadline:
+        labels = visible_labels(smoke)
+        if any("sensor" in label.lower() or "put your finger" in label.lower() for label in labels):
+            break
+        time.sleep(0.5)
+    else:
+        raise SmokeFailure("Android Settings did not open the fingerprint sensor screen.")
+
+    smoke.step = "enrolling the second virtual fingerprint"
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline and fingerprint_count(smoke) != 2:
+        smoke.command("emu", "finger", "touch", "2")
+        time.sleep(0.8)
+    if fingerprint_count(smoke) != 2:
+        raise SmokeFailure("The AVD did not retain the second virtual fingerprint enrollment.")
+
+
+def run_journey(smoke: UiSmoke, apk: Path, pin: str, cancellation_only: bool = False) -> str:
     if smoke.shell("getprop", "ro.kernel.qemu") != "1":
         raise SmokeFailure("The selected target is not an Android emulator.")
     if smoke.shell("locksettings", "get-disabled") != "true":
@@ -150,11 +210,35 @@ def run_journey(smoke: UiSmoke, apk: Path, pin: str) -> str:
     else:
         smoke.step = "reopening the same vault with the virtual fingerprint"
         smoke.wait_for("Desbloquear com biometria")
+        smoke.tap_text("Desbloquear com biometria")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and "Início" not in visible_labels(smoke):
             smoke.command("emu", "finger", "touch", "1")
             time.sleep(0.8)
         smoke.wait_for("Início", timeout=30)
+
+        if cancellation_only:
+            smoke.command("shell", "am", "force-stop", PACKAGE)
+            smoke.command("shell", "am", "start", "-n", ACTIVITY)
+            smoke.wait_for("Desbloquear cofre", timeout=90)
+            smoke.step = "cancelling the biometric unlock prompt"
+            smoke.tap_text("Desbloquear com biometria")
+            time.sleep(2)
+            smoke.shell("input", "keyevent", "KEYCODE_BACK")
+            smoke.wait_for("A biometria não foi concluída. Use a senha local para continuar.", timeout=30)
+            outcome = "activation-succeeded-cancellation-recovered"
+        else:
+            enroll_second_virtual_fingerprint(smoke, pin)
+            smoke.command("shell", "am", "force-stop", PACKAGE)
+            smoke.command("shell", "am", "start", "-n", ACTIVITY)
+            smoke.wait_for("Desbloquear cofre", timeout=90)
+            smoke.step = "checking biometric invalidation after adding a fingerprint"
+            smoke.tap_text("Desbloquear com biometria")
+            smoke.wait_for(
+                "A biometria está bloqueada, indisponível ou foi alterada. Use a senha local.",
+                timeout=30,
+            )
+            outcome = "activation-succeeded-invalidation-enforced"
         smoke.command("shell", "am", "force-stop", PACKAGE)
         smoke.command("shell", "am", "start", "-n", ACTIVITY)
         smoke.wait_for("Desbloquear cofre", timeout=90)
@@ -174,6 +258,7 @@ def main() -> int:
     parser.add_argument("--serial", required=True, help="ADB serial for an empty Android emulator")
     parser.add_argument("--apk", type=Path, default=DEFAULT_APK)
     parser.add_argument("--adb", type=Path, help="Path to adb; defaults to the configured Android SDK")
+    parser.add_argument("--cancellation-only", action="store_true", help="Test biometric prompt cancellation and local-password recovery")
     args = parser.parse_args()
     if not args.serial.startswith("emulator-"):
         parser.error("This test accepts emulator serials only.")
@@ -198,7 +283,7 @@ def main() -> int:
             raise SmokeFailure("Use an AVD with no enrolled fingerprints; existing enrollment is left untouched.")
 
         safe_to_clean = True
-        outcome = run_journey(smoke, args.apk, pin)
+        outcome = run_journey(smoke, args.apk, pin, args.cancellation_only)
         print(f"AVD_BIOMETRIC_LOCAL_RECOVERY_PASSED {outcome}", flush=True)
         exit_code = 0
     except SmokeFailure as error:

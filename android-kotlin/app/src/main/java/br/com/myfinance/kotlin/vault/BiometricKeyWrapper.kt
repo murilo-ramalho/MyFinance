@@ -40,7 +40,6 @@ class BiometricKeyWrapper(context: Context, private val vault: VaultService) {
             cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, createKey())
         }
-        cipher.updateAAD(aad)
         return cipher
     }
 
@@ -51,6 +50,7 @@ class BiometricKeyWrapper(context: Context, private val vault: VaultService) {
         try {
             iv = cipher.iv.copyOf()
             require(iv.size == GCM_IV_BYTES && profilePayload.size in MIN_PROFILE_BYTES..MAX_PROFILE_BYTES)
+            cipher.updateAAD(aad)
             encrypted = cipher.doFinal(profilePayload)
             val wrapper = JSONObject().put("version", 1)
                 .put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
@@ -76,7 +76,6 @@ class BiometricKeyWrapper(context: Context, private val vault: VaultService) {
             require(iv.size == GCM_IV_BYTES && encrypted.size in (MIN_PROFILE_BYTES + GCM_TAG_BYTES)..(MAX_PROFILE_BYTES + GCM_TAG_BYTES))
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, loadKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD(aad)
             val result = PreparedUnlock(cipher, encrypted)
             encrypted = null
             return result
@@ -87,6 +86,7 @@ class BiometricKeyWrapper(context: Context, private val vault: VaultService) {
 
     fun finishUnlock(cipher: Cipher, encryptedProfile: ByteArray): ByteArray {
         try {
+            cipher.updateAAD(aad)
             return cipher.doFinal(encryptedProfile)
         } catch (_: Exception) {
             throw IOException("Não foi possível autenticar o material biométrico. Use a senha local.")
@@ -157,26 +157,6 @@ class BiometricKeyWrapper(context: Context, private val vault: VaultService) {
         return store.getKey(keyAlias, null) as? SecretKey ?: throw IOException("Chave biométrica indisponível.")
     }
 
-    private fun parseWrapper(serialized: String): JSONObject {
-        require(serialized.length <= MAX_WRAPPER_CHARACTERS)
-        JsonReader(StringReader(serialized)).use { reader ->
-            reader.strictness = Strictness.STRICT
-            reader.beginObject()
-            val names = mutableSetOf<String>()
-            while (reader.hasNext()) {
-                val name = reader.nextName()
-                require(name in setOf("version", "iv", "ciphertext") && names.add(name))
-                require(reader.peek() == if (name == "version") JsonToken.NUMBER else JsonToken.STRING)
-                reader.nextString()
-            }
-            reader.endObject()
-            require(reader.peek() == JsonToken.END_DOCUMENT && names == setOf("version", "iv", "ciphertext"))
-        }
-        val wrapper = JSONObject(serialized)
-        require(wrapper.getInt("version") == 1)
-        return wrapper
-    }
-
     private fun decodeBase64(value: String): ByteArray {
         require(value.isNotEmpty() && value.length <= MAX_WRAPPER_CHARACTERS && value.matches(BASE64_PATTERN))
         return Base64.decode(value, Base64.NO_WRAP)
@@ -196,5 +176,26 @@ class BiometricKeyWrapper(context: Context, private val vault: VaultService) {
         private const val MIN_PROFILE_BYTES = 4 + 2 + 1 + 7 + 32
         private const val MAX_PROFILE_BYTES = 4 + 2 + 200 + 7 + 32
         private val BASE64_PATTERN = Regex("^[A-Za-z0-9+/]+={0,2}$")
+
+        internal fun parseWrapper(serialized: String): JSONObject {
+            require(serialized.length <= MAX_WRAPPER_CHARACTERS)
+            JsonReader(StringReader(serialized)).use { reader ->
+                reader.strictness = Strictness.STRICT
+                reader.beginObject()
+                val names = mutableSetOf<String>()
+                while (reader.hasNext()) {
+                    val name = reader.nextName()
+                    require(name in setOf("version", "iv", "ciphertext") && names.add(name))
+                    require(reader.peek() == if (name == "version") JsonToken.NUMBER else JsonToken.STRING)
+                    val token = reader.nextString()
+                    if (name == "version") require(token == "1")
+                }
+                reader.endObject()
+                require(reader.peek() == JsonToken.END_DOCUMENT && names == setOf("version", "iv", "ciphertext"))
+            }
+            val wrapper = JSONObject(serialized)
+            require(wrapper.getInt("version") == 1)
+            return wrapper
+        }
     }
 }

@@ -27,7 +27,7 @@
 | 05 | [Telas e UX](docs/05-interfaces-e-ux.md) | interface simplificada |
 | 06 | [Segurança](docs/06-seguranca.md) | criptografia, autenticação, ameaças |
 | 07 | [Backup](docs/07-backup-e-intercambio.md) | importação/restauração |
-| 08 | [Testes](docs/08-testes-e-aceite.md) | CT-001–CT-141 (CT-133/136 biometria e recuperação no AVD; CT-139 round-trip completo entre AVDs; CT-140/141 cobertura e paridade dos comandos) |
+| 08 | [Testes](docs/08-testes-e-aceite.md) | CT-001–CT-153 (CT-133/136 recusa biométrica e recuperação local; CT-139 round-trip completo entre AVDs; CT-140/141 cobertura e paridade dos comandos; CT-142 UI compacta e persistência; CT-143 versão futura sem alteração; CT-144/145 rollback byte a byte das migrations; CT-146 cancelamento de série atômico; CT-147 compra de estoque atômica; CT-148 parser biométrico estrito; CT-149 biometria positiva/invalidação; CT-150 cancelamento do prompt e recuperação local; CT-151 retry idempotente de série; CT-152 jornada UI completa em 720×1280; CT-153 repetição idempotente de regra simples) |
 | 09 | [Roadmap](docs/09-roadmap.md) | implementação incremental |
 | 10 | [ADRs](docs/10-adrs.md) | decisões e pontos abertos |
 | 11 | [Referências](docs/11-referencias.md) | fontes oficiais |

@@ -243,6 +243,8 @@ class UiSmoke:
     def tap_list_item(self, needle: str) -> None:
         deadline = time.monotonic() + min(self.timeout, 30)
         last_labels: list[str] = []
+        last_scroll = 0.0
+        scroll_direction = 1
         while time.monotonic() < deadline:
             nodes, parents = self.nodes()
             last_labels = [self.value(node) for node in nodes if self.value(node)]
@@ -259,6 +261,20 @@ class UiSmoke:
                         raise SmokeFailure(f"Android list item '{needle}' is outside the screen during {self.step}.")
                     self.tap(row)
                     return
+            now = time.monotonic()
+            list_view = next(
+                (item for item in nodes if item.attrib.get("class") == "android.widget.ListView"),
+                None,
+            )
+            if list_view is not None and now - last_scroll >= 1.0:
+                left, top, right, bottom = self.bounds(list_view)
+                if bottom - top >= 100 and right > left:
+                    x = (left + right) // 2
+                    start_y = top + int((bottom - top) * (0.35 if scroll_direction > 0 else 0.70))
+                    end_y = top + int((bottom - top) * (0.70 if scroll_direction > 0 else 0.35))
+                    self.shell("input", "swipe", str(x), str(start_y), str(x), str(end_y), "300")
+                    scroll_direction *= -1
+                    last_scroll = now
             time.sleep(0.25)
         visible = " | ".join(last_labels[:32])
         raise SmokeFailure(
@@ -515,29 +531,49 @@ class UiSmoke:
         return indexes[label]
 
     def scroll_form(self) -> None:
-        x, start_y = self.input_point(self.width // 2, int(self.height * 0.78))
-        _, end_y = self.input_point(self.width // 2, int(self.height * 0.28))
+        top, bottom = self.scroll_viewport_vertical_bounds()
+        viewport_height = bottom - top
+        x = self.width // 2
+        start_y = top + int(viewport_height * 0.78)
+        end_y = top + int(viewport_height * 0.35)
         self.shell(
             "input", "swipe", str(x), str(start_y),
             str(x), str(end_y), "350",
         )
 
     def scroll_form_down(self) -> None:
-        x, start_y = self.input_point(self.width // 2, int(self.height * 0.28))
-        _, end_y = self.input_point(self.width // 2, int(self.height * 0.78))
+        top, bottom = self.scroll_viewport_vertical_bounds()
+        viewport_height = bottom - top
+        x = self.width // 2
+        start_y = top + int(viewport_height * 0.35)
+        end_y = top + int(viewport_height * 0.78)
         self.shell(
             "input", "swipe", str(x), str(start_y),
             str(x), str(end_y), "350",
         )
 
+    def scroll_viewport_vertical_bounds(self) -> tuple[int, int]:
+        nodes, _ = self.nodes()
+        viewport = next(
+            (node for node in nodes if node.attrib.get("class") == "android.widget.ScrollView" and node.attrib.get("scrollable") == "true"),
+            None,
+        )
+        if viewport is None:
+            raise SmokeFailure(f"Scrollable form viewport was not found during {self.step}.")
+        _, top, _, bottom = self.bounds(viewport)
+        if bottom - top < 120:
+            raise SmokeFailure(f"Scrollable form viewport is too small during {self.step}.")
+        return top, bottom
+
     def scroll_control_into_view(self, viewport_top: int, viewport_bottom: int, toward_bottom: bool) -> None:
         margin = min(80, max(24, (viewport_bottom - viewport_top) // 8))
+        safe_top = max(viewport_top + margin, self.fixed_navigation_bottom() + 24)
         if toward_bottom:
-            start_y = viewport_top + margin
+            start_y = safe_top
             end_y = viewport_bottom - margin
         else:
             start_y = viewport_bottom - margin
-            end_y = viewport_top + margin
+            end_y = safe_top
         if abs(end_y - start_y) < 100:
             if toward_bottom:
                 self.scroll_form_down()
@@ -546,6 +582,19 @@ class UiSmoke:
             return
         x = self.width // 2
         self.shell("input", "swipe", str(x), str(start_y), str(x), str(end_y), "350")
+
+    def fixed_navigation_bottom(self) -> int:
+        nodes, _ = self.nodes()
+        nav_bottom = max(
+            (
+                self.bounds(node)[3]
+                for node in nodes
+                if node.attrib.get("class") == "android.view.View"
+                and node.attrib.get("content-desc") == "Início"
+            ),
+            default=0,
+        )
+        return nav_bottom
 
     def scroll_to_top(self) -> None:
         for _ in range(10):
@@ -1231,11 +1280,12 @@ def main() -> int:
             raise SmokeFailure("Restarted movement did not preserve the distinct fact and payment dates.")
         smoke.wait_for_scrolled("ui-smoke-retroactive-edited")
         smoke.wait_for_scrolled("R$ 19,99", contains=True)
+        retro_date_fragment = (
+            f"Fato: {retro_fact_label} · Previsto: — · Caixa: {retro_payment_label}"
+        )
+        smoke.wait_for_scrolled(retro_date_fragment, contains=True)
         rows, _ = smoke.nodes()
-        if not any(
-            retro_fact_label in smoke.value(node) and retro_payment_label in smoke.value(node)
-            for node in rows
-        ):
+        if not any(retro_date_fragment in smoke.value(node) for node in rows):
             raise SmokeFailure("The edited retroactive fact and payment dates did not persist after process restart.")
         smoke.step = "opening next month forecast"
         smoke.tap_text("›")

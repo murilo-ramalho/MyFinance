@@ -30,8 +30,13 @@ def assert_cash_balance(smoke: UiSmoke, expected: str) -> None:
 
 
 def open_organizer(smoke: UiSmoke) -> None:
-    smoke.tap_text("Organizar")
-    smoke.wait_for("Organizar")
+    values = visible_values(smoke)
+    # Most successful organizer actions return to this tab. In that state the
+    # exact label also names the non-clickable screen heading, so tap_text()
+    # would select the heading instead of the navigation control.
+    if "＋ Cadastrar cartão" not in values and "＋ Cadastrar conta" not in values:
+        smoke.tap_text("Organizar")
+    smoke.wait_for("＋ Cadastrar cartão")
 
 
 def open_invoice_editor(smoke: UiSmoke) -> None:

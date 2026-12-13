@@ -2083,6 +2083,7 @@ private fun FinanceEntry(activity: MainActivity) {
     LaunchedEffect(activity.session, activity.selectedTab, activeEditorKey) {
         contentScrollState.scrollTo(0)
     }
+    val showHomeHeader = activity.session == null || (activity.selectedTab == "home" && !inlineEditorOpen)
 
     DisposableEffect(activity.session) {
         if (activity.session != null) {
@@ -2110,22 +2111,23 @@ private fun FinanceEntry(activity: MainActivity) {
         CompositionLocalProvider(LocalFloatingInputPreview provides floatingInputPreview) {
             Column(
                 modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()
+                    .padding(top = if (activity.session != null && !imeVisible) 84.dp else 0.dp)
                     .verticalScroll(contentScrollState).padding(
                         start = 24.dp,
-                        top = if (activity.session != null) 84.dp else 20.dp,
+                        top = 20.dp,
                         end = 24.dp,
                         bottom = 20.dp,
                     ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-        if (!inlineEditorOpen) {
+        if (showHomeHeader) {
             BasicText("myFinance", style = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink))
             BasicText("Android local · sem conta online", style = TextStyle(fontSize = 14.sp, color = Muted))
         }
 
         val active = activity.session
         if (active != null) {
-            if (!inlineEditorOpen) {
+            if (activity.selectedTab == "home" && !inlineEditorOpen) {
                 Spacer(Modifier.height(10.dp))
                 BasicText("Olá, ${activity.profileDisplayName()}", style = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Ink))
                 val bookOpeningMonth = activity.bookSnapshot?.optString("openingMonth")

@@ -817,14 +817,25 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         val command = JSONObject().put("kind", "save-recurrence").put("rule", recurrenceRuleJson(input))
         return executeAuditedMutation("save-recurrence", "série", command, context) { next ->
             Recurrences.validate(input)
-            require(input.simpleTemplate == null) { "Séries ligadas a um registro são criadas pelo formulário de movimentação." }
-            require(findById(next.getJSONArray("recurrenceRules"), input.id) == null) { "Esta série já existe." }
-            val account = findById(next.getJSONArray("accounts"), input.accountId!!)
-                ?: throw IllegalArgumentException("Conta da série inexistente.")
-            require(account.optString("kind") == "cash") { "Escolha uma conta de caixa para a série." }
-            input.categoryId?.let { require(findById(next.getJSONArray("categories"), it) != null) { "Categoria inexistente." } }
-            input.projectId?.let { validateProjectAssignment(next, it, input.anchorOn) }
-            next.getJSONArray("recurrenceRules").put(recurrenceRuleJson(input))
+            val rules = next.getJSONArray("recurrenceRules")
+            val existing = findById(rules, input.id)
+            if (existing != null) {
+                val requestedWithoutVersion = recurrenceRuleJson(input).put("version", 0)
+                val existingWithoutVersion = recurrenceRuleJson(recurrenceRuleFromJson(existing)).put("version", 0)
+                require(canonical(existingWithoutVersion) == canonical(requestedWithoutVersion)) {
+                    "Altere ocorrências por exceção ou encerre a regra e crie a próxima versão."
+                }
+                existing.put("version", input.version)
+                return@executeAuditedMutation
+            }
+            if (input.simpleTemplate == null) {
+                val account = findById(next.getJSONArray("accounts"), input.accountId!!)
+                    ?: throw IllegalArgumentException("Conta da série inexistente.")
+                require(account.optString("kind") == "cash") { "Escolha uma conta de caixa para a série." }
+                input.categoryId?.let { require(findById(next.getJSONArray("categories"), it) != null) { "Categoria inexistente." } }
+                input.projectId?.let { validateProjectAssignment(next, it, input.anchorOn) }
+            }
+            rules.put(recurrenceRuleJson(input))
         }
     }
 

@@ -47,6 +47,7 @@ import br.com.myfinance.kotlin.commands.SettlementMethod
 import br.com.myfinance.kotlin.commands.TransferInput
 import br.com.myfinance.kotlin.compatibility.LegacyBookBackup
 import br.com.myfinance.kotlin.compatibility.MovementCsv
+import br.com.myfinance.kotlin.persistence.EmptyBookFactory
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import br.com.myfinance.kotlin.queries.BookMovementQueries
 import br.com.myfinance.kotlin.queries.BookFinancialQueries
@@ -61,6 +62,7 @@ import br.com.myfinance.kotlin.queries.BookToolQueries
 import br.com.myfinance.kotlin.queries.MovementListFilter
 import br.com.myfinance.kotlin.queries.MovementListQueries
 import br.com.myfinance.kotlin.queries.MovementListSelection
+import br.com.myfinance.kotlin.vault.BiometricKeyWrapper
 import br.com.myfinance.kotlin.vault.VaultService
 import net.zetetic.database.DatabaseErrorHandler
 import net.zetetic.database.sqlcipher.SQLiteDatabase
@@ -94,6 +96,333 @@ class CipherProofActivity : Activity() {
         }.start()
     }
 
+    private fun proveRecurrenceSaveIdempotency(
+        session: VaultService.VaultSession,
+        rule: RecurrenceRule,
+        context: CommandContext,
+    ): JSONObject {
+        val created = session.saveRecurrenceRule(rule, context)
+        val auditCount = created.getJSONArray("audit").length()
+        check(session.saveRecurrenceRule(rule, context).getJSONArray("audit").length() == auditCount)
+        val repeatContext = context.copy(
+            requestId = "request-after-completion-rule-repeat", recordedAt = "2026-12-05T16:00:10.001Z",
+        )
+        val repeated = session.saveRecurrenceRule(rule, repeatContext)
+        check(repeated.getJSONArray("audit").length() == auditCount + 1
+            && repeated.getJSONArray("audit").getJSONObject(auditCount).getJSONArray("changes").length() == 0)
+        val versioned = session.saveRecurrenceRule(
+            rule.copy(version = rule.version + 1),
+            repeatContext.copy(requestId = "request-after-completion-rule-version", recordedAt = "2026-12-05T16:00:10.002Z"),
+        )
+        val change = versioned.getJSONArray("audit").getJSONObject(auditCount + 1).getJSONArray("changes").getJSONObject(0)
+        check(change.getString("table") == "recurrenceRules"
+            && change.getJSONObject("before").getLong("version") == rule.version
+            && change.getJSONObject("after").getLong("version") == rule.version + 1)
+        val beforeConflict = versioned.toString()
+        val conflictingRuleRejected = try {
+            session.saveRecurrenceRule(
+                rule.copy(version = rule.version + 1, amountMinor = rule.amountMinor + 1),
+                repeatContext.copy(requestId = "request-after-completion-rule-conflict", recordedAt = "2026-12-05T16:00:10.003Z"),
+            ); false
+        } catch (_: IllegalArgumentException) { true }
+        check(conflictingRuleRejected && session.snapshot().toString() == beforeConflict)
+
+        val simpleMovement = Movement(
+            id = "simple-recurrence-source-proof", title = "Conta simples de prova",
+            direction = Direction.EXPENSE, moneyType = MoneyType.DIGITAL, amountMinor = 1000,
+            nature = Nature.REALIZED, occurredOn = "2026-12-04", settledOn = "2026-12-05",
+        )
+        val simpleSeriesId = "simple-recurrence-rule-proof"
+        session.saveMovementSeries(
+            simpleMovement, "2027-01", simpleSeriesId,
+            context.copy(requestId = "request-simple-recurrence-create-proof", recordedAt = "2026-12-05T16:00:10.004Z"),
+        )
+        val simpleRule = RecurrenceRule(
+            id = simpleSeriesId, title = simpleMovement.title, version = 1,
+            kind = RecurrenceKind.MONTHLY, anchorOn = "2026-12-04", interval = 1,
+            endOn = null, count = 2, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+            canceledFrom = null, contractual = false, amountMinor = simpleMovement.amountMinor,
+            direction = simpleMovement.direction, accountId = null, categoryId = null, projectId = null,
+            lastCompletedOn = null, completedCount = 0, conditionNote = null, simpleTemplate = simpleMovement,
+        )
+        val simpleBefore = session.snapshot()
+        val repeatedSimple = session.saveRecurrenceRule(
+            simpleRule, context.copy(requestId = "request-simple-recurrence-rule-replay", recordedAt = "2026-12-05T16:00:10.005Z"),
+        )
+        check(repeatedSimple.getJSONArray("audit").length() == simpleBefore.getJSONArray("audit").length() + 1
+            && repeatedSimple.getJSONArray("audit").getJSONObject(repeatedSimple.getJSONArray("audit").length() - 1)
+                .getJSONArray("changes").length() == 0)
+        return versioned
+    }
+
+    private fun proveSimpleRecurrenceRuleReattachment(sqlCipherKey: ByteArray) {
+        proofStage = "simple-recurrence-reattach-setup"
+        val file = File.createTempFile("cipher-proof-simple-recurrence-", ".db", cacheDir)
+        var database: SqlCipherBookDatabase? = null
+        try {
+            // createTempFile leaves an empty file; the production database opener correctly
+            // rejects existing zero-byte databases as possible truncation/corruption.
+            check(file.delete())
+            proofStage = "simple-recurrence-reattach-open"
+            val db = SqlCipherBookDatabase.open(file, sqlCipherKey)
+            database = db
+            proofStage = "simple-recurrence-reattach-empty-book"
+            db.restoreBook(EmptyBookFactory.create("2026-12"), null)
+            val service = BookCommandService(db)
+            val movement = Movement(
+                id = "simple-recurrence-reattach-source", title = "Registro para religar série",
+                direction = Direction.EXPENSE, moneyType = MoneyType.DIGITAL, amountMinor = 1500,
+                nature = Nature.REALIZED, occurredOn = "2026-12-04", settledOn = "2026-12-05",
+            )
+            val ruleId = "simple-recurrence-reattach-rule"
+            proofStage = "simple-recurrence-reattach-create-source"
+            val created = service.saveMovementSeries(
+                movement, "2027-01", ruleId,
+                CommandContext("request-simple-recurrence-source", "2026-12-05", "2026-12-05T16:00:20.000Z"),
+            )
+            val orphaned = JSONObject(created.toString()).put("recurrenceRules", JSONArray())
+            proofStage = "simple-recurrence-reattach-orphan-fixture"
+            db.restoreBook(orphaned, created.getJSONArray("audit").length())
+            val source = db.loadBook()!!.getJSONArray("movements").getJSONObject(0)
+            check(source.getString("recurrenceKey") == "$ruleId:0")
+
+            val rule = RecurrenceRule(
+                id = ruleId, title = movement.title, version = 1,
+                kind = RecurrenceKind.MONTHLY, anchorOn = "2026-12-04", interval = 1,
+                endOn = null, count = 2, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                canceledFrom = null, contractual = false, amountMinor = movement.amountMinor,
+                direction = movement.direction, accountId = null, categoryId = null, projectId = null,
+                lastCompletedOn = null, completedCount = 0, conditionNote = null, simpleTemplate = movement,
+            )
+            val context = CommandContext("request-simple-recurrence-rule-reattach", "2026-12-05", "2026-12-05T16:00:20.001Z")
+            val before = db.loadBook()!!
+            proofStage = "simple-recurrence-reattach-save-rule"
+            val repaired = service.saveRecurrenceRule(rule, context)
+            val ruleRow = repaired.getJSONArray("recurrenceRules").getJSONObject(0)
+            val change = repaired.getJSONArray("audit").getJSONObject(repaired.getJSONArray("audit").length() - 1)
+                .getJSONArray("changes").getJSONObject(0)
+            check(ruleRow.getString("id") == ruleId && change.getString("table") == "recurrenceRules"
+                && change.getString("id") == ruleId && change.get("before") == JSONObject.NULL
+                && change.getJSONObject("after").getString("id") == ruleId
+                && repaired.getJSONArray("audit").length() == before.getJSONArray("audit").length() + 1)
+            val exactRetry = service.saveRecurrenceRule(rule, context)
+            check(exactRetry.toString() == repaired.toString())
+            val newRequestRetry = service.saveRecurrenceRule(
+                rule, context.copy(requestId = "request-simple-recurrence-rule-replay", recordedAt = "2026-12-05T16:00:20.002Z"),
+            )
+            check(newRequestRetry.getJSONArray("audit").length() == repaired.getJSONArray("audit").length() + 1
+                && newRequestRetry.getJSONArray("audit").getJSONObject(newRequestRetry.getJSONArray("audit").length() - 1)
+                    .getJSONArray("changes").length() == 0)
+
+            val beforeInvalid = db.loadBook()!!.toString()
+            val invalidRule = rule.copy(
+                id = "simple-recurrence-without-source",
+                simpleTemplate = movement.copy(id = "missing-simple-recurrence-source"),
+            )
+            proofStage = "simple-recurrence-reattach-reject-invalid-source"
+            val invalidRejected = try {
+                service.saveRecurrenceRule(
+                    invalidRule,
+                    context.copy(requestId = "request-simple-recurrence-invalid-source", recordedAt = "2026-12-05T16:00:20.003Z"),
+                ); false
+            } catch (_: IllegalArgumentException) { true }
+            check(invalidRejected && db.loadBook()!!.toString() == beforeInvalid)
+        } finally {
+            try { database?.close() } finally { SQLiteDatabase.deleteDatabase(file) }
+        }
+    }
+
+    private fun proveV1MigrationRollback(sqlCipherKey: ByteArray, rawKey: ByteArray) {
+        proofStage = "v1-rollback-setup"
+        val file = File.createTempFile("cipher-proof-v1-failure-", ".db", cacheDir)
+        val noDelete = DatabaseErrorHandler { _, _ -> }
+        fun open(password: ByteArray): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, password, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            noDelete, null,
+        )
+        fun scalar(db: SQLiteDatabase, query: String): String = db.rawQuery(query, emptyArray()).use { cursor ->
+            check(cursor.moveToFirst()); cursor.getString(0)
+        }
+        try {
+            open(rawKey).use { db ->
+                db.execSQL("CREATE TABLE categories (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")
+                db.execSQL("INSERT INTO categories VALUES (?, ?)", arrayOf<Any>("v1-collision", "\"preservar\""))
+                db.execSQL("PRAGMA user_version = 0")
+            }
+            val beforeFailure = file.readBytes()
+            proofStage = "v1-migration-failure"
+            val rejected = try { SqlCipherBookDatabase.open(file, sqlCipherKey).close(); false } catch (_: IOException) { true }
+            check(rejected && file.exists())
+            proofStage = "v1-rollback-preserved"
+            check(file.readBytes().contentEquals(beforeFailure))
+            open(rawKey).use { db ->
+                check(scalar(db, "PRAGMA user_version") == "0")
+                check(scalar(db, "PRAGMA integrity_check") == "ok")
+                check(scalar(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'") == "1")
+                check(scalar(db, "SELECT payload FROM categories WHERE id = 'v1-collision'") == "\"preservar\"")
+            }
+        } finally {
+            SQLiteDatabase.deleteDatabase(file)
+        }
+    }
+
+    private fun proveRecurrenceCancellationRollback(database: SqlCipherBookDatabase, file: File, rawKey: ByteArray) {
+        proofStage = "recurrence-cancellation-rollback-setup"
+        val existing = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val empty = JSONObject(existing.toString())
+        for (table in BookStructureChecks.tableNames) empty.put(table, JSONArray())
+        empty.put("baselineMovements", JSONArray()).put("requests", JSONArray()).put("audit", JSONArray())
+        database.restoreBook(empty, database.currentRevision())
+        val commands = BookCommandService(database)
+        val ruleId = "atomic-series-cancel-proof"
+        val movement = Movement(
+            id = "atomic-series-cancel-source", title = "Fato sintético para rollback",
+            direction = Direction.EXPENSE, moneyType = MoneyType.DIGITAL, amountMinor = 1000,
+            nature = Nature.REALIZED, occurredOn = "2026-12-04", settledOn = "2026-12-05",
+        )
+        val template = JSONObject()
+            .put("id", movement.id).put("title", movement.title).put("currency", "BRL")
+            .put("direction", "expense").put("moneyType", "digital").put("amountMinor", 1000)
+            .put("nature", "realized").put("occurredOn", movement.occurredOn)
+            .put("expectedOn", JSONObject.NULL).put("plannedSettlementOn", JSONObject.NULL)
+            .put("settledOn", movement.settledOn).put("occurredTime", JSONObject.NULL)
+            .put("settledTime", JSONObject.NULL).put("cardId", JSONObject.NULL)
+            .put("projectId", JSONObject.NULL).put("flowKind", JSONObject.NULL)
+            .put("displayOn", JSONObject.NULL).put("accountId", JSONObject.NULL)
+            .put("categoryId", JSONObject.NULL).put("recurrenceKey", JSONObject.NULL)
+        val fixtureRule = JSONObject()
+            .put("id", ruleId).put("title", movement.title).put("version", 1)
+            .put("kind", "monthly").put("anchorOn", movement.occurredOn).put("interval", 1)
+            .put("endOn", JSONObject.NULL).put("count", 2).put("shortMonthPolicy", "last-day")
+            .put("canceledFrom", JSONObject.NULL).put("contractual", false).put("amountMinor", 1000)
+            .put("direction", "expense").put("accountId", JSONObject.NULL)
+            .put("categoryId", JSONObject.NULL).put("projectId", JSONObject.NULL)
+            .put("lastCompletedOn", JSONObject.NULL).put("completedCount", 0)
+            .put("conditionNote", JSONObject.NULL).put("simpleTemplate", template)
+        val projectedSeries = JSONObject(empty.toString())
+        projectedSeries.getJSONArray("recurrenceRules").put(fixtureRule)
+        projectedSeries.getJSONArray("movements").put(JSONObject(template.toString()).put("recurrenceKey", "$ruleId:0"))
+        BookStructureChecks.check(projectedSeries)
+        val created = commands.saveMovementSeries(
+            movement, "2027-01", ruleId,
+            CommandContext("request-atomic-series-create-proof", "2026-12-05", "2026-12-05T16:16:00.000Z"),
+        )
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val exceptionId = "$ruleId:exception:1"
+        val seriesFlows = BookMovementQueries.cashFlows(before, "2027-01-31").map { it.movement }
+            .filter { it.recurrenceKey?.startsWith("$ruleId:") == true }
+        check(before.getJSONArray("recurrenceRules").let { rows ->
+            (0 until rows.length()).any { rows.getJSONObject(it).optString("id") == ruleId }
+        } && created.toString() == before.toString()
+            && seriesFlows.map { it.recurrenceKey } == listOf("$ruleId:0", "$ruleId:1"))
+
+        val noDelete = DatabaseErrorHandler { _, _ -> }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            noDelete, null,
+        )
+        openRaw().use { db ->
+            db.execSQL("""CREATE TRIGGER abort_series_exception BEFORE INSERT ON recurrenceExceptions
+                WHEN NEW.id = '$exceptionId' BEGIN SELECT RAISE(ABORT, 'synthetic recurrence cancellation failure'); END""".trimIndent())
+        }
+        val beforeFailureBytes = file.readBytes()
+        proofStage = "recurrence-cancellation-rollback-attempt"
+        val rejected = try {
+            commands.cancelRecurrence(
+                ruleId, RecurrenceScope.PENDING, 0, null, false,
+                CommandContext("request-atomic-series-cancel-proof", "2026-12-05", "2026-12-05T16:16:01.000Z"),
+            ); false
+        } catch (_: IOException) { true }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética.")
+            check(rejected && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == "request-atomic-series-cancel-proof"
+                }
+                && (0 until after.getJSONArray("recurrenceExceptions").length()).none {
+                    after.getJSONArray("recurrenceExceptions").getJSONObject(it).optString("id") == exceptionId
+                })
+        } finally {
+            openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_series_exception") }
+        }
+    }
+
+    private fun proveStockPurchaseRollback(database: SqlCipherBookDatabase, file: File, rawKey: ByteArray, stockItemId: String) {
+        proofStage = "stock-purchase-write-rollback-setup"
+        val commands = BookCommandService(database)
+        val operationId = "atomic-stock-purchase-proof"
+        val lotId = "atomic-stock-lot-proof"
+        val requestId = "request-atomic-stock-purchase-proof"
+        val operation = OperationInput(
+            id = operationId, title = "Compra sintética para rollback", direction = Direction.EXPENSE,
+            amountMinor = 2000, nature = Nature.COMMITMENT, occurredOn = "2026-12-05", expectedOn = null,
+            accountId = "digital", categoryId = null, projectId = null, cardId = null,
+            dueOn = "2026-12-05", installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+        )
+        val lot = StockLotInput(lotId, stockItemId, operationId, 1_000_000, 1500, "2026-12-05")
+        val context = CommandContext(requestId, "2026-12-05", "2026-12-05T16:16:30.000Z")
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val noDelete = DatabaseErrorHandler { _, _ -> }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            noDelete, null,
+        )
+        openRaw().use { db ->
+            db.execSQL("""CREATE TRIGGER abort_stock_lot BEFORE INSERT ON stockLots
+                WHEN NEW.id = '$lotId' BEGIN SELECT RAISE(ABORT, 'synthetic stock purchase failure'); END""".trimIndent())
+        }
+        val beforeFailureBytes = file.readBytes()
+        proofStage = "stock-purchase-write-rollback-attempt"
+        val rejected = try { commands.purchaseStock(operation, lot, context); false } catch (_: IOException) { true }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética.")
+            check(rejected && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("operations").length()).none {
+                    after.getJSONArray("operations").getJSONObject(it).optString("id") == operationId
+                }
+                && (0 until after.getJSONArray("obligations").length()).none {
+                    after.getJSONArray("obligations").getJSONObject(it).optString("operationId") == operationId
+                }
+                && (0 until after.getJSONArray("stockLots").length()).none {
+                    after.getJSONArray("stockLots").getJSONObject(it).optString("id") == lotId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                })
+        } finally {
+            openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_stock_lot") }
+        }
+    }
+
+    private fun proveBiometricEnvelopeParsing() {
+        proofStage = "biometric-envelope-parser"
+        val valid = """{"version":1,"iv":"AAAAAAAAAAAAAAAA","ciphertext":"AAAAAAAAAAAAAAAAAAAAAA=="}"""
+        val parsed = BiometricKeyWrapper.parseWrapper(valid)
+        check(parsed.getInt("version") == 1 && parsed.getString("iv") == "AAAAAAAAAAAAAAAA")
+        val invalid = listOf(
+            valid.replace("\"version\":1", "\"version\":1.0"),
+            valid.replace("\"version\":1", "\"version\":1e0"),
+            valid.replace("\"version\":1", "\"version\":2"),
+            valid.replace("\"version\":1", "\"version\":\"1\""),
+            valid.replace("\"iv\":\"AAAAAAAAAAAAAAAA\"", "\"iv\":\"AAAAAAAAAAAAAAAA\",\"iv\":\"BBBBBBBBBBBBBBBB\""),
+            valid.replace("\"ciphertext\":", "\"extra\":0,\"ciphertext\":"),
+            "$valid trailing",
+            valid + " ".repeat(1024),
+        )
+        check(invalid.all { value ->
+            try { BiometricKeyWrapper.parseWrapper(value); false } catch (_: Exception) { true }
+        })
+    }
+
     private fun prove() {
         proofStage = "money-parser"
         check(Money.parseBrlToMinor("10,50") == 1050L)
@@ -104,6 +433,7 @@ class CipherProofActivity : Activity() {
         check(Money.parseBrlToMinor("-0,00", allowNegative = true, allowZero = true) == 0L)
         check(Money.parseBrlToMinor("90.071.992.547.409,91", allowZero = true) != null)
         check(Money.parseBrlToMinor("90.071.992.547.409,92", allowZero = true) == null)
+        proveBiometricEnvelopeParsing()
         proofStage = "cipher-open"
         System.loadLibrary("sqlcipher")
         val file = File.createTempFile("cipher-proof-", ".db", cacheDir)
@@ -113,7 +443,8 @@ class CipherProofActivity : Activity() {
         val key = rawKey(random); val wrongKey = rawKey(wrong)
         // A wrong key must never trigger SQLCipher's default corruption handler, which may delete a database.
         val noDelete = DatabaseErrorHandler { _, _ -> }
-        fun open(password: ByteArray): SQLiteDatabase = SQLiteDatabase.openDatabase(file.path, password, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY, noDelete, null)
+        fun openFile(target: File, password: ByteArray): SQLiteDatabase = SQLiteDatabase.openDatabase(target.path, password, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY, noDelete, null)
+        fun open(password: ByteArray): SQLiteDatabase = openFile(file, password)
         fun scalar(db: SQLiteDatabase, query: String): String = db.rawQuery(query, emptyArray()).use { cursor -> check(cursor.moveToFirst()); cursor.getString(0) }
         var proofCompleted = false
         try {
@@ -146,10 +477,13 @@ class CipherProofActivity : Activity() {
                 db.execSQL("PRAGMA user_version = 1")
                 db.execSQL("CREATE TRIGGER abort_v2_update BEFORE UPDATE ON categories BEGIN SELECT RAISE(ABORT, 'synthetic migration failure'); END")
             }
+            val v2BeforeFailure = file.readBytes()
             proofStage = "v2-open-attempt"
             val v2Failure = try { SqlCipherBookDatabase.open(file, random).close(); null } catch (error: Throwable) { error }
             proofStage = if (v2Failure == null) "v2-did-not-fail" else "v2-failure-type"
             check(v2Failure is IOException && file.exists())
+            proofStage = "v2-rollback-preserved"
+            check(file.readBytes().contentEquals(v2BeforeFailure))
             proofStage = "v2-persisted-check"
             open(key).use { db ->
                 check(scalar(db, "PRAGMA user_version") == "1")
@@ -178,9 +512,12 @@ class CipherProofActivity : Activity() {
                 }
                 db.execSQL("CREATE TRIGGER abort_v3_update BEFORE UPDATE ON projects BEGIN SELECT RAISE(ABORT, 'synthetic migration failure'); END")
             }
+            val v3BeforeFailure = file.readBytes()
             proofStage = "v3-rollback-check"
             val rejectedV3 = try { SqlCipherBookDatabase.open(file, random).close(); false } catch (_: IOException) { true }
             check(rejectedV3 && file.exists())
+            proofStage = "v3-rollback-preserved"
+            check(file.readBytes().contentEquals(v3BeforeFailure))
             open(key).use { db ->
                 check(scalar(db, "PRAGMA user_version") == "2")
                 db.rawQuery("SELECT payload FROM projects", emptyArray()).use { cursor ->
@@ -193,14 +530,27 @@ class CipherProofActivity : Activity() {
             }
             proofStage = "v3-migration"
             SqlCipherBookDatabase.open(file, random).use { check(it.schemaVersion == 3) }
-            proofStage = "future-version-check"
+            proofStage = "future-version-setup"
             open(key).use { db ->
                 LegacySchemaProof.verifyMigrated(db, fixture) { proofStage = it }
                 db.execSQL("PRAGMA user_version = 4")
                 val rejectedFuture = try { LegacySnapshotReader.read(db); false } catch (_: IllegalArgumentException) { true }
                 check(rejectedFuture)
-                db.execSQL("PRAGMA user_version = 3")
             }
+            val futureVersionBytes = file.readBytes()
+            proofStage = "future-version-production-open"
+            val rejectedProductionFuture = try { SqlCipherBookDatabase.open(file, random).close(); false } catch (_: IOException) { true }
+            check(rejectedProductionFuture)
+            proofStage = "future-version-preserved"
+            check(file.exists() && file.readBytes().contentEquals(futureVersionBytes))
+            open(key).use { db ->
+                check(scalar(db, "PRAGMA user_version") == "4")
+                check(scalar(db, "PRAGMA integrity_check") == "ok")
+                db.rawQuery("PRAGMA foreign_key_check", emptyArray()).use { check(!it.moveToFirst()) }
+                db.execSQL("PRAGMA user_version = 3")
+                LegacySchemaProof.verifyMigrated(db, fixture)
+            }
+            proveV1MigrationRollback(random, key)
             proofStage = "wrong-key-check"
             val rejectedProductionWrongKey = try { SqlCipherBookDatabase.open(file, wrong).close(); false } catch (_: IOException) { true }
             check(rejectedProductionWrongKey && file.exists())
@@ -538,6 +888,7 @@ class CipherProofActivity : Activity() {
                 check(invalidStockPurchaseRejected && (0 until bookAfterInvalidStockPurchase.getJSONArray("operations").length()).none {
                     bookAfterInvalidStockPurchase.getJSONArray("operations").getJSONObject(it).optString("id") == invalidStockOperation.id
                 } && bookAfterInvalidStockPurchase.getJSONArray("audit").length() == useAuditCount)
+                proveStockPurchaseRollback(operationDb, file, key, stockItem.id)
                 proofStage = "production-cost-command"
                 val costContext = stockContext.copy(requestId = "request-production-cost-proof", recordedAt = "2026-12-05T16:12:20.000Z")
                 val productionCost = ProductionCostInput("production-cost-command-proof", "  Custo calculado fora do app  ", "printer-3d", "synthetic-sale", 700, "2026-12-05")
@@ -1688,6 +2039,10 @@ class CipherProofActivity : Activity() {
                 check(generatedReceivedMinor > 0 && generatedPendingMinor > 0 && generatedCancelledCount > 0)
             }
 
+            SqlCipherBookDatabase.open(file, random).use { operationDb ->
+                proveRecurrenceCancellationRollback(operationDb, file, key)
+            }
+
             proofStage = "vault-profile-create"
             val vault = VaultService(this)
             val localPassword = freshPassword()
@@ -1841,9 +2196,8 @@ class CipherProofActivity : Activity() {
                 val completionContext = recurrenceActionContext.copy(
                     requestId = "request-after-completion-rule", recordedAt = "2026-12-05T16:00:10.000Z",
                 )
-                val afterCompletionRule = reopenedSession.saveRecurrenceRule(completionRule, completionContext)
-                val ruleAuditCount = afterCompletionRule.getJSONArray("audit").length()
-                check(reopenedSession.saveRecurrenceRule(completionRule, completionContext).getJSONArray("audit").length() == ruleAuditCount)
+                val afterCompletionRule = proveRecurrenceSaveIdempotency(reopenedSession, completionRule, completionContext)
+                proveSimpleRecurrenceRuleReattachment(random)
                 val initialCompletionForecasts = BookMovementQueries.cashFlows(afterCompletionRule, "2026-12-31")
                     .map { it.movement }.filter { it.recurrenceKey?.startsWith("after-completion-proof:") == true }
                 check(initialCompletionForecasts.map { it.recurrenceKey to it.expectedOn } == listOf("after-completion-proof:0" to "2026-10-15"))

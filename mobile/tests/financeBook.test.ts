@@ -175,6 +175,28 @@ function rule(overrides: Partial<RecurrenceRule> = {}): RecurrenceRule {
     projectId: null, lastCompletedOn: null, completedCount: 0, conditionNote: null, ...overrides };
 }
 
+test('re-saving an unchanged recurrence under a new request preserves it; changed series content is rejected', () => {
+  const original = rule();
+  const saved = apply(initial(), { kind: 'save-recurrence', rule: original }, 'save-recurrence-original');
+  const repeated = apply(saved, { kind: 'save-recurrence', rule: original }, 'save-recurrence-repeat');
+
+  assert.deepEqual(repeated.recurrenceRules[0], original);
+  assert.equal(repeated.audit.at(-1)?.kind, 'save-recurrence');
+  assert.deepEqual(repeated.audit.at(-1)?.changes, []);
+  const versioned = apply(repeated, {
+    kind: 'save-recurrence', rule: { ...original, version: original.version + 1 },
+  }, 'save-recurrence-version-only');
+  assert.equal(versioned.recurrenceRules[0]?.version, original.version + 1);
+  assert.equal(versioned.audit.at(-1)?.changes.length, 1);
+  const versionChange = versioned.audit.at(-1)?.changes[0];
+  assert.equal((versionChange?.before as { version: number } | null)?.version, original.version);
+  assert.equal((versionChange?.after as { version: number } | null)?.version, original.version + 1);
+  assert.throws(() => apply(repeated, {
+    kind: 'save-recurrence', rule: { ...original, version: original.version + 1, amountMinor: original.amountMinor + 1 },
+  }, 'save-recurrence-conflict'), /encerre a regra e crie a próxima versão/);
+  assert.deepEqual(repeated.recurrenceRules[0], original);
+});
+
 test('account commands preserve account identity and opening cash while rejecting type rewrites', () => {
   const book = initial();
   const cashBefore = financialPosition(book, '2026-12-20').cashMinor;
@@ -632,6 +654,14 @@ test('monthly repetition preserves accountless history, distinct dates, short mo
   assert.equal(created.movements.length, 1);
   assert.equal(created.recurrenceRules.length, 1);
   assert.strictEqual(applyFinanceCommand(created, command, context('simple-series')), created);
+  const repeatedRule = apply(created, { kind: 'save-recurrence', rule: created.recurrenceRules[0]! }, 'simple-series-rule-replay');
+  assert.deepEqual(repeatedRule.recurrenceRules, created.recurrenceRules);
+  assert.deepEqual(repeatedRule.audit.at(-1)?.changes, []);
+  const orphanedRule: FinanceBook = { ...created, recurrenceRules: [] };
+  validateBook(orphanedRule);
+  const reattachedRule = apply(orphanedRule, { kind: 'save-recurrence', rule: created.recurrenceRules[0]! }, 'simple-series-rule-reattach');
+  assert.deepEqual(reattachedRule.recurrenceRules, created.recurrenceRules);
+  assert.deepEqual(reattachedRule.audit.at(-1)?.changes.map((change) => [change.table, change.id]), [['recurrenceRules', 'sale-series']]);
   const projections = bookMovements(created, '2027-02-28');
   assert.equal(projections.length, 4);
   assert.deepEqual(projections.map((entry) => entry.occurredOn ?? entry.expectedOn), ['2026-10-31', '2026-11-30', '2026-12-31', '2027-01-31']);
