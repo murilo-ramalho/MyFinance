@@ -67,19 +67,27 @@ class UiSmoke:
         except subprocess.TimeoutExpired as exc:
             raise SmokeFailure(f"ADB timed out during {self.step}.") from exc
         if result.returncode != 0:
-            raise SmokeFailure(f"ADB failed during {self.step}.")
+            detail = (result.stderr or result.stdout).strip().replace("\n", " ")
+            suffix = f" ({detail})" if detail else ""
+            raise SmokeFailure(f"ADB failed during {self.step} running {' '.join(args)}{suffix}.")
         return result.stdout.strip()
 
     def shell(self, *args: str, timeout: int = 30) -> str:
         return self.command("shell", *args, timeout=timeout)
 
     def hierarchy(self) -> ET.Element:
-        self.command("shell", "uiautomator", "dump", HIERARCHY, timeout=45)
-        source = self.shell("cat", HIERARCHY)
-        try:
-            return ET.fromstring(source)
-        except ET.ParseError as exc:
-            raise SmokeFailure(f"Could not read the UI hierarchy during {self.step}.") from exc
+        # Never accept a stale hierarchy if UIAutomator has not produced a fresh file yet.
+        last_error: Exception | None = None
+        for _ in range(12):
+            self.shell("rm", "-f", HIERARCHY)
+            try:
+                self.command("shell", "uiautomator", "dump", HIERARCHY, timeout=45)
+                source = self.shell("cat", HIERARCHY)
+                return ET.fromstring(source)
+            except (SmokeFailure, ET.ParseError) as exc:
+                last_error = exc
+                time.sleep(0.5)
+        raise SmokeFailure(f"Could not read a fresh UI hierarchy during {self.step}.") from last_error
 
     @staticmethod
     def value(node: ET.Element) -> str:
@@ -143,10 +151,19 @@ class UiSmoke:
 
     def find(self, needle: str, contains: bool = False) -> tuple[ET.Element, dict[ET.Element, ET.Element]]:
         nodes, parents = self.nodes()
+        fallback: ET.Element | None = None
         for node in nodes:
             value = self.value(node)
             if (needle in value) if contains else (value == needle):
-                return node, parents
+                if fallback is None:
+                    fallback = node
+                control = node
+                while control.attrib.get("clickable") != "true" and control in parents:
+                    control = parents[control]
+                if control.attrib.get("clickable") == "true":
+                    return node, parents
+        if fallback is not None:
+            return fallback, parents
         raise SmokeFailure(f"Expected UI control was not found during {self.step}.")
 
     @staticmethod

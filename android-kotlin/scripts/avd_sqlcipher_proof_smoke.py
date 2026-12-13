@@ -37,10 +37,11 @@ def main() -> int:
         safe_to_clear = True
 
         smoke.step = "isolated debug package setup"
+        smoke.shell("am", "force-stop", PACKAGE)
         smoke.command("install", "-r", str(args.apk))
         smoke.shell("pm", "clear", PACKAGE)
         smoke.step = "SQLCipher and migration proof"
-        smoke.command("shell", "am", "start", "-n", PROOF_ACTIVITY)
+        smoke.command("shell", "am", "start", "-S", "-f", "0x10008000", "-n", PROOF_ACTIVITY)
 
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:

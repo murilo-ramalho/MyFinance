@@ -320,6 +320,30 @@ test('installments preserve the total and contractual due dates across month end
   validateBook(book);
 });
 
+test('operation commands accept 1200 installments and reject 1201 without partial state', () => {
+  const operationAtLimit = operation('maximum-installments', {
+    amountMinor: 1200, dueOn: '2026-12-31', installmentCount: 1200,
+  });
+  const command: FinanceCommand = { kind: 'create-operation', operation: operationAtLimit };
+  const commandContext = context('maximum-installments-request');
+  const book = applyFinanceCommand(initial(), command, commandContext);
+  const obligations = book.obligations.filter((entry) => entry.operationId === operationAtLimit.id);
+
+  assert.equal(obligations.length, 1200);
+  assert.equal(obligations[0]!.dueOn, '2026-12-31');
+  assert.equal(obligations.at(-1)!.dueOn, '2126-11-30');
+  assert.ok(obligations.every((entry) => entry.amountMinor === 1));
+  assert.equal(obligations.reduce((total, entry) => total + entry.amountMinor, 0), operationAtLimit.amountMinor);
+  validateBook(book);
+  assert.strictEqual(applyFinanceCommand(book, command, commandContext), book, 'retry must not duplicate 1200 obligations');
+
+  const beforeRejectedCommand = JSON.stringify(book);
+  assert.throws(() => applyFinanceCommand(book, {
+    kind: 'create-operation', operation: { ...operationAtLimit, id: 'over-limit-installments', amountMinor: 1201, installmentCount: 1201 },
+  }, context('over-limit-installments-request')));
+  assert.equal(JSON.stringify(book), beforeRejectedCommand, 'rejection must not alter the accepted book');
+});
+
 test('partial early and late payments affect cash only on their actual dates and preserve the original due date', () => {
   let book = apply(initial(), { kind: 'create-operation', operation: operation() });
   const id = book.obligations[0].id;
@@ -369,6 +393,39 @@ test('card credits reduce an invoice without inventing bank income or duplicatin
   assert.equal(invoiceSummary(book, 'card', '2026-11').payableMinor, 0);
   assert.equal(summarizeMonth(bookMovements(book, '2026-11-30'), '2026-11', 490000).outflowMinor, 0);
   assert.equal(book.operations[0].amountMinor, 12000);
+});
+
+test('maximum safe card refund splits remain exact and reject one cent above the eligible limit atomically', () => {
+  const totalMinor = Number.MAX_SAFE_INTEGER;
+  const firstMinor = Math.floor(totalMinor / 2);
+  const secondMinor = totalMinor - firstMinor;
+  let book = apply(initial(), { kind: 'create-operation', operation: operation('max-card-purchase', {
+    amountMinor: totalMinor, cardId: 'card', paymentMethod: 'credit-card',
+  }) }, 'max-card-purchase');
+  const cashBefore = accountBalance(book, 'bank', '2026-10-25');
+  assert.equal(invoiceSummary(book, 'card', '2026-11').payableMinor, totalMinor);
+
+  const firstRefund = { id: 'max-card-refund-a', operationId: 'max-card-purchase', amountMinor: firstMinor, status: 'pending' as const,
+    plannedOn: '2026-10-25' as const, receivedOn: null, destination: 'card' as const, accountId: null, cardId: 'card', reason: 'Parcial exato A' };
+  const secondRefund = { ...firstRefund, id: 'max-card-refund-b', amountMinor: secondMinor, reason: 'Parcial exato B' };
+  book = apply(book, { kind: 'request-refund', refund: firstRefund }, 'max-card-refund-a');
+  book = apply(book, { kind: 'request-refund', refund: secondRefund }, 'max-card-refund-b');
+  assert.equal(firstMinor + secondMinor, totalMinor);
+  assert.equal(invoiceSummary(book, 'card', '2026-11').payableMinor, totalMinor);
+  const pendingSnapshot = JSON.stringify(book);
+  assert.throws(() => apply(book, { kind: 'request-refund', refund: { ...firstRefund, id: 'max-card-refund-excess', amountMinor: 1 } },
+    'max-card-refund-excess'));
+  assert.equal(JSON.stringify(book), pendingSnapshot);
+
+  book = apply(book, { kind: 'receive-refund', refundId: firstRefund.id, receivedOn: '2026-10-25' }, 'receive-max-card-refund-a');
+  assert.equal(invoiceSummary(book, 'card', '2026-11').payableMinor, secondMinor);
+  book = apply(book, { kind: 'receive-refund', refundId: secondRefund.id, receivedOn: '2026-10-25' }, 'receive-max-card-refund-b');
+  assert.equal(invoiceSummary(book, 'card', '2026-11').payableMinor, 0);
+  assert.equal(accountBalance(book, 'bank', '2026-10-25'), cashBefore);
+  const receivedSnapshot = JSON.stringify(book);
+  assert.throws(() => apply(book, { kind: 'request-refund', refund: { ...firstRefund, id: 'max-card-refund-after-limit', amountMinor: 1 } },
+    'max-card-refund-after-limit'));
+  assert.equal(JSON.stringify(book), receivedSnapshot);
 });
 
 test('a retroactive invoice payment cannot spend a card credit received on a later date', () => {
@@ -526,6 +583,16 @@ test('single and future recurrence changes preserve stable keys and paid history
   assert.equal(book.obligations[0].plannedOn, '2026-12-04');
   book = apply(book, { kind: 'revise-recurrence', ruleId: 'monthly', fromPosition: 2, amountMinor: 3000, title: 'Valor revisado' });
   assert.deepEqual(expandRecurrence(book.recurrenceRules[0], book.recurrenceExceptions, '2026-11-01', '2027-01-31').map((entry) => entry.amountMinor), [1000, 2000, 3000]);
+  book = apply(book, { kind: 'settle', settlement: {
+    id: 'paid-occurrence', obligationId: 'occurrence:monthly:1:installment:1', amountMinor: 2000,
+    settledOn: '2026-12-04', accountId: 'bank', method: 'cash', creditRefundId: null,
+  } }, 'settle-recurrence-occurrence');
+  const beforePaidOverride = book;
+  assert.throws(() => apply(book, { kind: 'recurrence-exception', exception: {
+    id: 'change', ruleId: 'monthly', position: 1, action: 'override', date: '2026-12-06', amountMinor: 1800,
+    title: 'Alteração depois de pagar',
+  } }, 'override-paid-recurrence'), /pagamento histórico/);
+  assert.deepEqual(book, beforePaidOverride);
 });
 
 test('contracted recurrence cannot be skipped; cancellation requires real release and preserves payments', () => {

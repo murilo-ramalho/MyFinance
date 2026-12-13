@@ -238,6 +238,158 @@ test('a real SQLite failure halfway through replacement rolls back records, meta
   } finally { repository.close(); }
 });
 
+test('a settlement write failure rolls back the payment, audit, request and published book', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = createDemoBook('2026-10', '2026-10-25');
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    const operationId = 'atomic-settlement-operation';
+    store.execute({ kind: 'create-operation', operation: {
+      id: operationId, title: 'Pagamento com falha sintética', direction: 'expense', amountMinor: 10000,
+      nature: 'commitment', occurredOn: '2026-10-20', expectedOn: '2026-10-20', accountId: 'digital',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-10-20', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+    } }, { ...context, requestId: 'create-atomic-settlement-operation' });
+    const before = store.snapshot();
+    database.exec("CREATE TRIGGER reject_settlement BEFORE INSERT ON settlements WHEN NEW.id = 'atomic-settlement-payment' BEGIN SELECT RAISE(ABORT, 'synthetic settlement failure'); END");
+
+    assert.throws(() => store.execute({ kind: 'settle', settlement: {
+      id: 'atomic-settlement-payment', obligationId: `${operationId}:installment:1`, amountMinor: 4000,
+      settledOn: '2026-10-25', accountId: 'digital', method: 'cash', creditRefundId: null,
+    } }, { ...context, requestId: 'atomic-settlement-request' }), /synthetic settlement failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM settlements WHERE id = ?').get('atomic-settlement-payment')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('atomic-settlement-request')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('atomic-settlement-request')!.total, 0);
+  } finally { repository.close(); }
+});
+
+test('a multi-obligation invoice write failure rolls back the first payment row', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = createDemoBook('2026-10', '2026-10-25');
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    for (const operationId of ['atomic-invoice-a', 'atomic-invoice-b']) {
+      store.execute({ kind: 'create-operation', operation: {
+        id: operationId, title: operationId, direction: 'expense', amountMinor: 5000, nature: 'commitment',
+        occurredOn: '2026-10-20', expectedOn: null, accountId: 'digital', categoryId: null, projectId: null,
+        cardId: 'demo-card', paymentMethod: 'credit-card', dueOn: '2026-11-10', installmentCount: 1,
+        shortMonthPolicy: 'last-day',
+      } }, { ...context, requestId: `create-${operationId}` });
+    }
+    const before = store.snapshot();
+    assert.deepEqual(before.obligations.filter((entry) => entry.operationId.startsWith('atomic-invoice-')).map((entry) => entry.id), [
+      'atomic-invoice-a:installment:1', 'atomic-invoice-b:installment:1',
+    ]);
+    database.exec("CREATE TRIGGER reject_second_invoice_payment BEFORE INSERT ON settlements WHEN NEW.id = 'atomic-invoice-payment:cash:atomic-invoice-b:installment:1' BEGIN SELECT RAISE(ABORT, 'synthetic second invoice payment failure'); END");
+
+    assert.throws(() => store.execute({ kind: 'pay-invoice', cardId: 'demo-card', month: '2026-11', amountMinor: 7000,
+      accountId: 'digital', settledOn: '2026-10-25', paymentMethod: 'pix' },
+    { ...context, requestId: 'atomic-invoice-payment' }), /synthetic second invoice payment failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare("SELECT count(*) AS total FROM settlements WHERE id LIKE 'atomic-invoice-payment:%'").get()!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('atomic-invoice-payment')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('atomic-invoice-payment')!.total, 0);
+  } finally { repository.close(); }
+});
+
+test('a batch waiver failure preserves four paid and eight open installments', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = createDemoBook('2026-10', '2026-10-25');
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    const operationId = 'atomic-waiver-operation';
+    store.execute({ kind: 'create-operation', operation: {
+      id: operationId, title: 'Parcelamento para rollback', direction: 'expense', amountMinor: 12000,
+      nature: 'commitment', occurredOn: '2026-01-20', expectedOn: '2026-01-31', accountId: 'digital',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-01-31', installmentCount: 12,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 4000, settledOn: '2026-02-02',
+    } }, { ...context, requestId: 'create-atomic-waiver-operation' });
+    const before = store.snapshot();
+    const operationObligations = before.obligations.filter((entry) => entry.operationId === operationId);
+    assert.equal(operationObligations.length, 12);
+    assert.equal(before.settlements.filter((entry) => operationObligations.some((obligation) => obligation.id === entry.obligationId)).length, 4);
+    const pendingIds = operationObligations.filter((entry) => entry.position >= 5).map((entry) => entry.id);
+    assert.equal(pendingIds.length, 8);
+    database.exec(`CREATE TRIGGER reject_last_waiver BEFORE UPDATE ON obligations WHEN NEW.id = '${operationId}:installment:12' BEGIN SELECT RAISE(ABORT, 'synthetic batch waiver failure'); END`);
+
+    assert.throws(() => store.execute({ kind: 'waive', obligationIds: pendingIds, legalReleaseConfirmed: true },
+      { ...context, requestId: 'atomic-waiver-request' }), /synthetic batch waiver failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('atomic-waiver-request')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('atomic-waiver-request')!.total, 0);
+  } finally { repository.close(); }
+});
+
+test('an import batch write failure rolls back earlier records, audit, request and published book', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = createDemoBook('2026-10', '2026-10-25');
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    const source = initialBook.movements.find((movement) => movement.id === 'demo-salary')!;
+    const imported = ['atomic-import-a', 'atomic-import-b', 'atomic-import-c'].map((id, index) => ({
+      ...source, id, title: `Venda distinta ${index + 1}`,
+    }));
+    const before = store.snapshot();
+    database.exec("CREATE TRIGGER reject_last_import BEFORE INSERT ON movements WHEN NEW.id = 'atomic-import-c' BEGIN SELECT RAISE(ABORT, 'synthetic last import failure'); END");
+
+    assert.throws(() => store.execute({ kind: 'import-movements', movements: imported }, {
+      ...context, requestId: 'atomic-import-request',
+    }), /synthetic last import failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare("SELECT count(*) AS total FROM movements WHERE id LIKE 'atomic-import-%'").get()!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('atomic-import-request')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('atomic-import-request')!.total, 0);
+  } finally { repository.close(); }
+});
+
+test('an import audit write failure rolls back imported records and request marker', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = createDemoBook('2026-10', '2026-10-25');
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    const source = initialBook.movements.find((movement) => movement.id === 'demo-salary')!;
+    const imported = ['atomic-audit-import-a', 'atomic-audit-import-b', 'atomic-audit-import-c'].map((id) => ({
+      ...source, id, title: 'Importação sintética',
+    }));
+    const before = store.snapshot();
+    database.exec("CREATE TRIGGER reject_import_audit BEFORE INSERT ON book_audit WHEN NEW.request_id = 'atomic-import-audit-request' BEGIN SELECT RAISE(ABORT, 'synthetic import audit failure'); END");
+
+    assert.throws(() => store.execute({ kind: 'import-movements', movements: imported }, {
+      ...context, requestId: 'atomic-import-audit-request',
+    }), /synthetic import audit failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare("SELECT count(*) AS total FROM movements WHERE id LIKE 'atomic-audit-import-%'").get()!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('atomic-import-audit-request')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('atomic-import-audit-request')!.total, 0);
+  } finally { repository.close(); }
+});
+
 test('command commits update changed rows without rewriting unrelated tables', () => {
   const database = new DatabaseSync(':memory:');
   const repository = new BookRepository(adapter(database));

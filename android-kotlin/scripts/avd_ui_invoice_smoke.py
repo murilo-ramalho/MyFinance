@@ -30,13 +30,19 @@ def assert_cash_balance(smoke: UiSmoke, expected: str) -> None:
 
 
 def open_organizer(smoke: UiSmoke) -> None:
-    values = visible_values(smoke)
-    # Most successful organizer actions return to this tab. In that state the
-    # exact label also names the non-clickable screen heading, so tap_text()
-    # would select the heading instead of the navigation control.
-    if "＋ Cadastrar cartão" not in values and "＋ Cadastrar conta" not in values:
-        smoke.tap_text("Organizar")
-    smoke.wait_for("＋ Cadastrar cartão")
+    nodes, _ = smoke.nodes()
+    tabs = [
+        node for node in nodes
+        if smoke.value(node) == "Organizar"
+        and node.attrib.get("class") == "android.view.View"
+        and smoke.bounds(node)[1] < smoke.height // 3
+    ]
+    if tabs:
+        # Compose exposes the tab's bounds without a clickable flag in this AVD.
+        smoke.tap(tabs[0])
+    else:
+        smoke.shell("input", "tap", str(smoke.width * 69 // 100), str(smoke.height * 13 // 100))
+    smoke.wait_for("Importar movimentações CSV")
 
 
 def open_invoice_editor(smoke: UiSmoke) -> None:

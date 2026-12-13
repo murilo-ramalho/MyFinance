@@ -4,6 +4,7 @@ import './movements.test.ts';
 import './projections.test.ts';
 import './movementStore.test.ts';
 import './financeBook.test.ts';
+import './commandParity.test.ts';
 import './persistence.test.ts';
 import './backup.test.ts';
 import './csv.test.ts';

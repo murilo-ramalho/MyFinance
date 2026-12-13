@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Bundle
 import android.widget.TextView
 import br.com.myfinance.domain.Direction
+import br.com.myfinance.domain.Exact
 import br.com.myfinance.domain.FlowKind
 import br.com.myfinance.domain.MoneyType
 import br.com.myfinance.domain.Movement
@@ -90,7 +91,8 @@ class CipherProofActivity : Activity() {
         Thread {
             val result = try { prove(); "SQLCIPHER_PROOF_PASSED" } catch (error: Throwable) {
                 android.util.Log.e("MyFinanceProof", "Synthetic proof failed at $proofStage", error)
-                "SQLCIPHER_PROOF_FAILED_${proofStage}_${error.javaClass.simpleName}"
+                val detail = error.toString().replace(Regex("\\s+"), "_").take(320)
+                "SQLCIPHER_PROOF_FAILED_${proofStage}_DETAIL_$detail"
             }
             runOnUiThread { view.text = result }
         }.start()
@@ -423,6 +425,144 @@ class CipherProofActivity : Activity() {
         })
     }
 
+    private fun proveMaximumSafeRefundBoundary(
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        accountId: String,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "partial-refund-safe-integer-boundary"
+        val totalMinor = Exact.MAX_SAFE_INTEGER
+        val firstMinor = totalMinor / 2
+        val secondMinor = totalMinor - firstMinor
+        val card = CardInput("max-refund-boundary-card", "Cartão de limite sintético")
+        commands.saveCard(card, baseContext.copy(
+            requestId = "request-max-refund-boundary-card", recordedAt = "2026-12-05T16:15:09.000Z",
+        ))
+        fun context(requestId: String, second: String) = baseContext.copy(
+            requestId = requestId, recordedAt = "2026-12-05T16:15:$second.000Z",
+        )
+
+        val operation = OperationInput(
+            id = "max-refund-boundary-operation", title = "Compra sintética no limite exato",
+            direction = Direction.EXPENSE, amountMinor = totalMinor, nature = Nature.COMMITMENT,
+            occurredOn = "2026-12-05", expectedOn = null, accountId = accountId,
+            categoryId = null, projectId = null, cardId = card.id, dueOn = "2026-12-20",
+            installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+            paymentMethod = PaymentMethod.CREDIT_CARD,
+        )
+        val cashBefore = BookFinancialQueries.cashPosition(database.loadBook()!!, "2026-12-05")
+        var book = commands.createOperation(operation, context("request-max-refund-boundary-operation", "10"))
+        check(BookInvoiceQueries.summary(book, card.id, "2026-12", "2026-12-05").payableMinor == totalMinor)
+
+        val first = RefundInput(
+            id = "max-refund-boundary-a", operationId = operation.id, amountMinor = firstMinor,
+            status = RefundStatus.PENDING, plannedOn = "2026-12-05", receivedOn = null,
+            destination = RefundDestination.CARD, accountId = null, cardId = card.id, reason = "Parcial exato A",
+        )
+        val second = first.copy(
+            id = "max-refund-boundary-b", amountMinor = secondMinor, reason = "Parcial exato B",
+        )
+        book = commands.requestRefund(first, context("request-max-refund-boundary-a", "11"))
+        book = commands.requestRefund(second, context("request-max-refund-boundary-b", "12"))
+        check(firstMinor + secondMinor == totalMinor
+            && BookInvoiceQueries.summary(book, card.id, "2026-12", "2026-12-05").payableMinor == totalMinor
+            && BookFinancialQueries.cashPosition(book, "2026-12-05") == cashBefore)
+
+        val auditCount = book.getJSONArray("audit").length()
+        val requestCount = book.getJSONArray("requests").length()
+        val pendingExcessRejected = try {
+            commands.requestRefund(first.copy(id = "max-refund-boundary-excess", amountMinor = 1),
+                context("request-max-refund-boundary-excess", "13"))
+            false
+        } catch (_: Exception) { true }
+        var after = database.loadBook()!!
+        check(pendingExcessRejected
+            && after.getJSONArray("refunds").length() == book.getJSONArray("refunds").length()
+            && after.getJSONArray("audit").length() == auditCount
+            && after.getJSONArray("requests").length() == requestCount
+            && BookFinancialQueries.cashPosition(after, "2026-12-05") == cashBefore)
+
+        book = commands.receiveRefund(first.id, "2026-12-05", context("request-receive-max-refund-boundary-a", "14"))
+        check(BookInvoiceQueries.summary(book, card.id, "2026-12", "2026-12-05").payableMinor == secondMinor)
+        book = commands.receiveRefund(second.id, "2026-12-05", context("request-receive-max-refund-boundary-b", "15"))
+        val invoice = BookInvoiceQueries.summary(book, card.id, "2026-12", "2026-12-05")
+        check(invoice.creditMinor == totalMinor && invoice.payableMinor == 0L
+            && BookFinancialQueries.cashPosition(book, "2026-12-05") == cashBefore)
+
+        val receivedAuditCount = book.getJSONArray("audit").length()
+        val receivedRequestCount = book.getJSONArray("requests").length()
+        val receivedExcessRejected = try {
+            commands.requestRefund(first.copy(id = "max-refund-boundary-after-receipt", amountMinor = 1),
+                context("request-max-refund-boundary-after-receipt", "16"))
+            false
+        } catch (_: Exception) { true }
+        after = database.loadBook()!!
+        check(receivedExcessRejected
+            && after.getJSONArray("audit").length() == receivedAuditCount
+            && after.getJSONArray("requests").length() == receivedRequestCount
+            && BookInvoiceQueries.summary(after, card.id, "2026-12", "2026-12-05").payableMinor == 0L
+            && BookFinancialQueries.cashPosition(after, "2026-12-05") == cashBefore)
+    }
+
+    private fun proveImportedMovementBatch(
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "import-equal-value-sales-batch"
+        val context = baseContext.copy(
+            requestId = "request-import-equal-value-sales", recordedAt = "2026-12-05T16:13:12.000Z",
+        )
+        fun sale(id: String) = Movement(
+            id = id, title = id, direction = Direction.INCOME, moneyType = MoneyType.DIGITAL,
+            amountMinor = 500, nature = Nature.REALIZED, occurredOn = "2026-10-20",
+            settledOn = "2026-10-21", paymentMethod = PaymentMethod.PIX, flowKind = FlowKind.EXTERNAL,
+        )
+        val batch = listOf(sale("batch-sale-a"), sale("batch-sale-b"))
+        val before = database.loadBook()!!
+        val imported = commands.importMovements(batch, context)
+        val rows = imported.getJSONArray("movements")
+        val saved = (0 until rows.length()).map { rows.getJSONObject(it) }
+            .filter { it.optString("id") in setOf("batch-sale-a", "batch-sale-b") }
+        val importAudit = imported.getJSONArray("audit").getJSONObject(imported.getJSONArray("audit").length() - 1)
+        check(saved.size == 2 && saved.map { it.optString("id") }.toSet() == setOf("batch-sale-a", "batch-sale-b")
+            && saved.all {
+                it.optString("title") == it.optString("id") && it.optLong("amountMinor") == 500L
+                    && it.optString("occurredOn") == "2026-10-20" && it.optString("settledOn") == "2026-10-21"
+            }
+            && importAudit.optString("kind") == "import-movements"
+            && (0 until importAudit.getJSONArray("changes").length()).count {
+                importAudit.getJSONArray("changes").getJSONObject(it).optString("table") == "movements"
+            } == 2)
+
+        val auditCount = imported.getJSONArray("audit").length()
+        val requestCount = imported.getJSONArray("requests").length()
+        val retry = commands.importMovements(batch, context)
+        check(retry.getJSONArray("audit").length() == auditCount
+            && retry.getJSONArray("requests").length() == requestCount)
+
+        val beforeReject = database.loadBook()!!.toString()
+        val duplicateRejected = try {
+            commands.importMovements(listOf(sale("batch-sale-c"), sale("batch-sale-a")), context.copy(
+                requestId = "request-import-duplicate-batch", recordedAt = "2026-12-05T16:13:13.000Z",
+            )); false
+        } catch (_: Exception) { true }
+        val afterDuplicate = database.loadBook()!!
+        check(duplicateRejected && afterDuplicate.toString() == beforeReject
+            && (0 until afterDuplicate.getJSONArray("movements").length()).none {
+                afterDuplicate.getJSONArray("movements").getJSONObject(it).optString("id") == "batch-sale-c"
+            })
+
+        val oversizedRejected = try {
+            commands.importMovements((0..10_000).map { sale("batch-over-limit-$it") }, context.copy(
+                requestId = "request-import-over-limit", recordedAt = "2026-12-05T16:13:14.000Z",
+            )); false
+        } catch (_: Exception) { true }
+        check(oversizedRejected && database.loadBook()!!.toString() == beforeReject
+            && database.loadBook()!!.getJSONArray("movements").length() == before.getJSONArray("movements").length() + 2)
+    }
+
     private fun prove() {
         proofStage = "money-parser"
         check(Money.parseBrlToMinor("10,50") == 1050L)
@@ -441,6 +581,8 @@ class CipherProofActivity : Activity() {
         val wrong = ByteArray(32).also(SecureRandom()::nextBytes)
         fun rawKey(bytes: ByteArray): ByteArray = ("x'" + bytes.joinToString("") { "%02x".format(it) } + "'").toByteArray(Charsets.US_ASCII)
         val key = rawKey(random); val wrongKey = rawKey(wrong)
+        proofStage = "typescript-kotlin-command-parity"
+        CommandParityProof.run(this, random) { proofStage = it }
         // A wrong key must never trigger SQLCipher's default corruption handler, which may delete a database.
         val noDelete = DatabaseErrorHandler { _, _ -> }
         fun openFile(target: File, password: ByteArray): SQLiteDatabase = SQLiteDatabase.openDatabase(target.path, password, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY, noDelete, null)
@@ -1238,6 +1380,8 @@ class CipherProofActivity : Activity() {
                             .optString("canceledFrom") == contractualScopeRule.anchorOn
                     })
 
+                open(key).use { rawDb -> proveSettlementWriteRollback(file, rawDb, operationDb, commands, operationContext) }
+                open(key).use { rawDb -> proveOperationCancelWriteRollback(file, rawDb, operationDb, commands, operationContext) }
                 proofStage = "settlement-command-commit"
                 val settlementContext = operationContext.copy(requestId = "request-settlement-proof", recordedAt = "2026-12-05T16:11:00.000Z")
                 val settlement = SettlementInput(
@@ -1599,6 +1743,12 @@ class CipherProofActivity : Activity() {
                 )
                 val afterInvoiceCard = featureCommands.saveCard(invoiceCard, invoiceCardContext)
                 val invoiceBaselineCash = BookFinancialQueries.cashPosition(afterInvoiceCard, "2026-12-05")
+                open(key).use { rawDb ->
+                    proveInvoicePaymentWriteRollback(
+                        file, rawDb, operationDb, featureCommands, invoiceCard.id,
+                        invoiceAccount.getString("id"), categoryContext,
+                    )
+                }
                 val invoicePurchase = OperationInput(
                     id = "invoice-proof-purchase", title = "Compra sintética no cartão", direction = Direction.EXPENSE,
                     amountMinor = 10_000, nature = Nature.COMMITMENT, occurredOn = "2026-12-05", expectedOn = null,
@@ -1881,6 +2031,7 @@ class CipherProofActivity : Activity() {
                 val tooManyRowsRejected = try { MovementCsv.parse("row\n".repeat(10_002)); false } catch (_: Exception) { true }
                 check(badCsvRejected && repeatedIdRejected && missingAccountRejected && futureDateRejected
                     && oversizedFileRejected && oversizedCellRejected && tooManyRowsRejected)
+                proveImportedMovementBatch(operationDb, featureCommands, categoryContext)
 
                 proofStage = "forecast-confirmation-preserves-baseline-and-payment-history"
                 val forecastInput = operation.copy(
@@ -2037,6 +2188,9 @@ class CipherProofActivity : Activity() {
                         && BookFinancialQueries.cashPosition(afterExcess, "2026-12-05") == cashBeforeGeneratedRefunds)
                 }
                 check(generatedReceivedMinor > 0 && generatedPendingMinor > 0 && generatedCancelledCount > 0)
+
+                proveMaximumSafeRefundBoundary(operationDb, featureCommands,
+                    invoiceAccount.getString("id"), categoryContext)
             }
 
             SqlCipherBookDatabase.open(file, random).use { operationDb ->
@@ -2372,6 +2526,23 @@ class CipherProofActivity : Activity() {
                 } catch (_: Exception) { true }
                 check(invalidRevisionRejected && reopenedSession.snapshot().getJSONArray("audit").length() == revisedAuditCount)
 
+                proofStage = "recurrence-exception-paid-occurrence-rejected"
+                val beforePaidException = reopenedSession.snapshot()
+                val paidOccurrenceOverrideRejected = try {
+                    reopenedSession.saveRecurrenceException(
+                        RecurrenceException(
+                            id = "${revisionRule.id}:exception:0", ruleId = revisionRule.id, position = 0,
+                            action = ExceptionAction.OVERRIDE, date = "2026-11-10", amountMinor = 5000,
+                            title = "Tentativa de reescrita de pagamento",
+                        ),
+                        revisionContext.copy(
+                            requestId = "request-paid-recurrence-exception-rejected",
+                            recordedAt = "2026-12-05T16:00:25.500Z",
+                        ),
+                    ); false
+                } catch (_: Exception) { true }
+                check(paidOccurrenceOverrideRejected && beforePaidException.toString() == reopenedSession.snapshot().toString())
+
                 proofStage = "recurrence-simple-revision-guard"
                 val simpleRevisionMovement = Movement(
                     id = "simple-revision-guard-movement", title = "Série simples protegida", direction = Direction.EXPENSE,
@@ -2598,6 +2769,425 @@ class CipherProofActivity : Activity() {
             && (0 until after.getJSONArray("requests").length()).none {
                 after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
             })
+    }
+
+    private fun proveSettlementWriteRollback(
+        file: File,
+        rawDb: SQLiteDatabase,
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "settlement-write-rollback"
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val settlementId = "synthetic-settlement-write-failure-proof"
+        val requestId = "request-synthetic-settlement-write-failure-proof"
+        val obligationId = "synthetic-cash:installment:1"
+        check(BookOperationQueries.openObligations(before).any { it.obligationId == obligationId && it.remainingMinor >= 1000L })
+        rawDb.execSQL("""CREATE TRIGGER abort_settlement_insert BEFORE INSERT ON settlements
+            WHEN NEW.id = '$settlementId' BEGIN SELECT RAISE(ABORT, 'synthetic settlement write failure'); END""".trimIndent())
+        val beforeFailureBytes = file.readBytes()
+        val writeFailed = try {
+            commands.settlePayment(
+                SettlementInput(
+                    id = settlementId, obligationId = obligationId, amountMinor = 1000,
+                    settledOn = "2026-10-25", accountId = "digital", method = SettlementMethod.CASH,
+                    creditRefundId = null, paymentMethod = PaymentMethod.PIX,
+                ),
+                baseContext.copy(requestId = requestId, recordedAt = "2026-12-05T16:10:59.000Z"),
+            )
+            false
+        } catch (_: IOException) {
+            true
+        }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética de pagamento.")
+            check(writeFailed && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("settlements").length()).none {
+                    after.getJSONArray("settlements").getJSONObject(it).optString("id") == settlementId
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                })
+        } finally {
+            rawDb.execSQL("DROP TRIGGER IF EXISTS abort_settlement_insert")
+        }
+        proveImportBatchWriteRollback(file, rawDb, database, commands, baseContext)
+    }
+
+    private fun proveImportBatchWriteRollback(
+        file: File,
+        rawDb: SQLiteDatabase,
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "import-batch-write-rollback"
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val requestId = "request-synthetic-import-batch-failure-proof"
+        val ids = listOf("atomic-import-a", "atomic-import-b", "atomic-import-c")
+        val movements = ids.mapIndexed { index, id ->
+            Movement(
+                id = id, title = "Venda distinta ${index + 1}", direction = Direction.EXPENSE,
+                moneyType = MoneyType.DIGITAL, amountMinor = 1234, nature = Nature.REALIZED,
+                occurredOn = "2026-12-04", settledOn = "2026-12-04", flowKind = FlowKind.EXTERNAL,
+                accountId = "digital",
+            )
+        }
+        rawDb.execSQL("""CREATE TRIGGER abort_last_import BEFORE INSERT ON movements
+            WHEN NEW.id = 'atomic-import-c' BEGIN SELECT RAISE(ABORT, 'synthetic last import failure'); END""".trimIndent())
+        val beforeFailureBytes = file.readBytes()
+        val writeFailed = try {
+            commands.importMovements(
+                movements,
+                baseContext.copy(requestId = requestId, recordedAt = "2026-12-05T16:10:59.500Z"),
+            )
+            false
+        } catch (_: IOException) {
+            true
+        }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética de importação.")
+            check(writeFailed && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("movements").length()).none {
+                    after.getJSONArray("movements").getJSONObject(it).optString("id") in ids
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                })
+        } finally {
+            rawDb.execSQL("DROP TRIGGER IF EXISTS abort_last_import")
+        }
+        proveImportAuditWriteRollback(file, rawDb, database, commands, baseContext)
+    }
+
+    private fun proveImportAuditWriteRollback(
+        file: File,
+        rawDb: SQLiteDatabase,
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "import-audit-write-rollback"
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val requestId = "request-synthetic-import-audit-failure-proof"
+        val ids = listOf("atomic-audit-import-a", "atomic-audit-import-b", "atomic-audit-import-c")
+        val movements = ids.mapIndexed { index, id ->
+            Movement(
+                id = id, title = "Importação sintética ${index + 1}", direction = Direction.EXPENSE,
+                moneyType = MoneyType.DIGITAL, amountMinor = 1234, nature = Nature.REALIZED,
+                occurredOn = "2026-12-04", settledOn = "2026-12-04", flowKind = FlowKind.EXTERNAL,
+                accountId = "digital",
+            )
+        }
+        rawDb.execSQL("""CREATE TRIGGER abort_import_audit BEFORE INSERT ON book_audit
+            WHEN NEW.request_id = '$requestId' BEGIN SELECT RAISE(ABORT, 'synthetic import audit failure'); END""".trimIndent())
+        val beforeFailureBytes = file.readBytes()
+        val writeFailed = try {
+            commands.importMovements(
+                movements,
+                baseContext.copy(requestId = requestId, recordedAt = "2026-12-05T16:10:59.600Z"),
+            )
+            false
+        } catch (_: IOException) {
+            true
+        }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética na auditoria da importação.")
+            check(writeFailed && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("movements").length()).none {
+                    after.getJSONArray("movements").getJSONObject(it).optString("id") in ids
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                })
+        } finally {
+            rawDb.execSQL("DROP TRIGGER IF EXISTS abort_import_audit")
+        }
+        proveSqlCipherStaleRevisionRejected(file, database, commands, baseContext)
+    }
+
+    private fun proveSqlCipherStaleRevisionRejected(
+        file: File,
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "sqlcipher-stale-revision-rejection"
+        val staleBook = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val staleRevision = database.currentRevision() ?: error("Revisão SQLCipher sintética ausente.")
+        val newerBook = commands.setCushion(
+            staleBook.getLong("cushionMinor") + 1,
+            baseContext.copy(requestId = "request-synthetic-newer-revision-proof", recordedAt = "2026-12-05T16:10:59.700Z"),
+        )
+        val committedBook = database.loadBook() ?: error("Livro SQLCipher ausente após a revisão mais nova.")
+        val committedRevision = database.currentRevision()
+        val committedBytes = file.readBytes()
+        val staleWriteRejected = try {
+            database.restoreBook(staleBook, staleRevision)
+            false
+        } catch (_: IOException) {
+            true
+        }
+        val after = database.loadBook() ?: error("Livro SQLCipher ausente após recusa da revisão antiga.")
+        check(staleWriteRejected && newerBook.toString() == committedBook.toString()
+            && committedBook.toString() == after.toString()
+            && file.readBytes().contentEquals(committedBytes)
+            && database.currentRevision() == committedRevision
+            && committedRevision == staleRevision + 1)
+        proveMaximumImportBatchBoundary(database, commands, baseContext)
+    }
+
+    private fun proveMaximumImportBatchBoundary(
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "maximum-import-batch-boundary"
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision() ?: error("Revisão SQLCipher sintética ausente.")
+        val movements = (0 until 10_000).map { index ->
+            Movement(
+                id = "maximum-import-sale-$index", title = "Venda sintética", direction = Direction.INCOME,
+                moneyType = MoneyType.DIGITAL, amountMinor = 500, nature = Nature.REALIZED,
+                occurredOn = "2026-12-04", settledOn = "2026-12-04", paymentMethod = PaymentMethod.PIX,
+                flowKind = FlowKind.EXTERNAL, accountId = "digital",
+            )
+        }
+        val requestId = "request-maximum-import-batch-proof"
+        val imported = commands.importMovements(
+            movements,
+            baseContext.copy(requestId = requestId, recordedAt = "2026-12-05T16:10:59.800Z"),
+        )
+        val newRows = (0 until imported.getJSONArray("movements").length()).map {
+            imported.getJSONArray("movements").getJSONObject(it)
+        }.filter { it.optString("id").startsWith("maximum-import-sale-") }
+        val newIds = newRows.map { it.getString("id") }.toSet()
+        val audit = imported.getJSONArray("audit")
+        val requests = imported.getJSONArray("requests")
+        check(imported.getJSONArray("movements").length() == before.getJSONArray("movements").length() + 10_000
+            && newRows.size == 10_000 && newIds.size == 10_000
+            && newRows.all {
+                it.getLong("amountMinor") == 500L && it.getString("occurredOn") == "2026-12-04"
+                    && it.getString("settledOn") == "2026-12-04"
+            }
+            && audit.length() == before.getJSONArray("audit").length() + 1
+            && audit.getJSONObject(audit.length() - 1).optString("requestId") == requestId
+            && requests.length() == before.getJSONArray("requests").length() + 1
+            && requests.getJSONObject(requests.length() - 1).optString("id") == requestId
+            && database.currentRevision() == beforeRevision + 1)
+        database.restoreBook(before, database.currentRevision())
+        check(database.loadBook()?.toString() == before.toString())
+        proveMaximumInstallmentCommandBoundary(database, commands, baseContext)
+    }
+
+    private fun proveMaximumInstallmentCommandBoundary(
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "maximum-installment-command-boundary"
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision() ?: error("Revisão SQLCipher sintética ausente.")
+        val input = OperationInput(
+            id = "maximum-installment-operation", title = "Parcelamento sintético no limite",
+            direction = Direction.EXPENSE, amountMinor = 1200, nature = Nature.COMMITMENT,
+            occurredOn = null, expectedOn = null, accountId = "digital", categoryId = null,
+            projectId = null, cardId = null, dueOn = "2026-12-31", installmentCount = 1200,
+            shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+        )
+        val context = baseContext.copy(
+            requestId = "request-maximum-installment-command-proof",
+            recordedAt = "2026-12-05T16:11:00.000Z",
+        )
+        val created = commands.createOperation(input, context)
+        val operationRows = (0 until created.getJSONArray("obligations").length())
+            .map { created.getJSONArray("obligations").getJSONObject(it) }
+            .filter { it.optString("operationId") == input.id }
+            .sortedBy { it.getInt("position") }
+        val first = operationRows.firstOrNull() ?: error("Parcelamento máximo não criou parcelas.")
+        val last = operationRows.last()
+        check(operationRows.size == 1200
+            && first.getInt("position") == 1 && first.getLong("amountMinor") == 1L
+            && first.getString("dueOn") == "2026-12-31"
+            && last.getInt("position") == 1200 && last.getLong("amountMinor") == 1L
+            && last.getString("dueOn") == "2126-11-30"
+            && operationRows.sumOf { it.getLong("amountMinor") } == input.amountMinor)
+
+        val revisionAfterCreate = database.currentRevision() ?: error("Revisão SQLCipher ausente após parcelamento máximo.")
+        val retry = commands.createOperation(input, context)
+        check(retry.toString() == created.toString()
+            && database.currentRevision() == revisionAfterCreate)
+
+        val beforeReject = database.loadBook() ?: error("Livro SQLCipher ausente antes da rejeição do limite.")
+        val overLimitRejected = try {
+            commands.createOperation(input.copy(
+                id = "over-limit-installment-operation", amountMinor = 1201, installmentCount = 1201,
+            ), context.copy(
+                requestId = "request-over-limit-installment-command-proof",
+                recordedAt = "2026-12-05T16:11:00.001Z",
+            ))
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        val afterReject = database.loadBook() ?: error("Livro SQLCipher ausente após rejeição do limite.")
+        check(overLimitRejected && afterReject.toString() == beforeReject.toString()
+            && database.currentRevision() == revisionAfterCreate)
+
+        database.restoreBook(before, database.currentRevision())
+        check(database.loadBook()?.toString() == before.toString()
+            && database.currentRevision() == beforeRevision)
+    }
+
+    private fun proveInvoicePaymentWriteRollback(
+        file: File,
+        rawDb: SQLiteDatabase,
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        cardId: String,
+        accountId: String,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "invoice-payment-write-rollback-setup"
+        val firstOperation = OperationInput(
+            id = "atomic-invoice-a", title = "Fatura atômica A", direction = Direction.EXPENSE,
+            amountMinor = 5000, nature = Nature.COMMITMENT, occurredOn = "2026-10-20", expectedOn = null,
+            accountId = accountId, categoryId = null, projectId = null, cardId = cardId,
+            dueOn = "2026-11-10", installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+            paymentMethod = PaymentMethod.CREDIT_CARD,
+        )
+        val secondOperation = firstOperation.copy(id = "atomic-invoice-b", title = "Fatura atômica B")
+        commands.createOperation(firstOperation, baseContext.copy(
+            requestId = "request-atomic-invoice-a", recordedAt = "2026-12-05T16:13:01.050Z",
+        ))
+        commands.createOperation(secondOperation, baseContext.copy(
+            requestId = "request-atomic-invoice-b", recordedAt = "2026-12-05T16:13:01.060Z",
+        ))
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val invoice = BookInvoiceQueries.summary(before, cardId, "2026-11", "2026-12-05")
+        val expectedObligations = listOf("atomic-invoice-a:installment:1", "atomic-invoice-b:installment:1")
+        check(invoice.payableMinor == 10_000L && invoice.obligations.map { it.id } == expectedObligations)
+
+        val requestId = "request-atomic-invoice-payment"
+        val failingSettlementId = "$requestId:cash:atomic-invoice-b:installment:1"
+        rawDb.execSQL("""CREATE TRIGGER abort_second_invoice_settlement BEFORE INSERT ON settlements
+            WHEN NEW.id = '$failingSettlementId' BEGIN SELECT RAISE(ABORT, 'synthetic second invoice settlement failure'); END""".trimIndent())
+        val beforeFailureBytes = file.readBytes()
+        val writeFailed = try {
+            commands.payInvoice(
+                InvoicePaymentInput(
+                    cardId = cardId, month = "2026-11", amountMinor = 7000, accountId = accountId,
+                    settledOn = "2026-12-05", paymentMethod = PaymentMethod.PIX,
+                ),
+                baseContext.copy(requestId = requestId, recordedAt = "2026-12-05T16:13:01.070Z"),
+            )
+            false
+        } catch (_: IOException) {
+            true
+        }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética de pagamento de fatura.")
+            check(writeFailed && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("settlements").length()).none {
+                    after.getJSONArray("settlements").getJSONObject(it).optString("id").startsWith("$requestId:")
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                })
+        } finally {
+            rawDb.execSQL("DROP TRIGGER IF EXISTS abort_second_invoice_settlement")
+        }
+    }
+
+    private fun proveOperationCancelWriteRollback(
+        file: File,
+        rawDb: SQLiteDatabase,
+        database: SqlCipherBookDatabase,
+        commands: BookCommandService,
+        baseContext: CommandContext,
+    ) {
+        proofStage = "operation-cancel-write-rollback-setup"
+        val operationId = "atomic-waiver-operation"
+        commands.createOperation(
+            OperationInput(
+                id = operationId, title = "Parcelamento sintético para rollback", direction = Direction.EXPENSE,
+                amountMinor = 12_000, nature = Nature.COMMITMENT, occurredOn = "2026-01-20",
+                expectedOn = "2026-01-31", accountId = "digital", categoryId = null, projectId = null,
+                cardId = null, dueOn = "2026-01-31", installmentCount = 12,
+                shortMonthPolicy = ShortMonthPolicy.LAST_DAY, paymentMethod = PaymentMethod.PIX,
+                initialPaidMinor = 4_000, settledOn = "2026-02-02",
+            ),
+            baseContext.copy(requestId = "request-atomic-waiver-create", recordedAt = "2026-12-05T16:10:59.100Z"),
+        )
+        val before = database.loadBook() ?: error("Livro SQLCipher sintético ausente.")
+        val beforeRevision = database.currentRevision()
+        val obligations = (0 until before.getJSONArray("obligations").length())
+            .map { before.getJSONArray("obligations").getJSONObject(it) }
+            .filter { it.optString("operationId") == operationId }
+        val operationObligationIds = obligations.map { it.optString("id") }.toSet()
+        val paidCount = (0 until before.getJSONArray("settlements").length()).count {
+            before.getJSONArray("settlements").getJSONObject(it).optString("obligationId") in operationObligationIds
+        }
+        val pending = BookOperationQueries.openObligations(before).filter { it.operationId == operationId }
+        check(obligations.size == 12 && paidCount == 4 && pending.map { it.position } == (5..12).toList())
+
+        val requestId = "request-atomic-waiver-cancel"
+        rawDb.execSQL("""CREATE TRIGGER abort_last_batch_waiver BEFORE INSERT ON obligations
+            WHEN NEW.id = '$operationId:installment:12' BEGIN SELECT RAISE(ABORT, 'synthetic batch waiver failure'); END""".trimIndent())
+        val beforeFailureBytes = file.readBytes()
+        val writeFailed = try {
+            commands.cancelOperation(
+                operationId, legalReleaseConfirmed = true,
+                context = baseContext.copy(requestId = requestId, recordedAt = "2026-12-05T16:10:59.110Z"),
+            )
+            false
+        } catch (_: IOException) {
+            true
+        }
+        try {
+            val after = database.loadBook() ?: error("Livro SQLCipher ausente após falha sintética de cancelamento.")
+            val afterPending = BookOperationQueries.openObligations(after).filter { it.operationId == operationId }
+            check(writeFailed && file.readBytes().contentEquals(beforeFailureBytes)
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && afterPending.map { it.position } == (5..12).toList()
+                && (0 until after.getJSONArray("settlements").length()).count {
+                    after.getJSONArray("settlements").getJSONObject(it).optString("obligationId") in operationObligationIds
+                } == 4
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                })
+        } finally {
+            rawDb.execSQL("DROP TRIGGER IF EXISTS abort_last_batch_waiver")
+        }
     }
 
     private fun proveInclusiveSeriesEndDate(database: SqlCipherBookDatabase) {

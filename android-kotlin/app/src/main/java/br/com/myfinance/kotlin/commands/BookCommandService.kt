@@ -276,7 +276,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                         accountId = null,
                         method = SettlementMethod.CARD_CREDIT,
                         creditRefundId = credit.refundId,
-                    )))
+                    ), includeNullSettledTime = false))
                     creditRemaining[credit.refundId] = available - amount
                     obligationRemaining -= amount
                 }
@@ -292,7 +292,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                     method = SettlementMethod.CASH,
                     creditRefundId = null,
                     paymentMethod = input.paymentMethod,
-                )))
+                ), includeNullSettledTime = false))
                 cashRemaining -= cashAmount
             }
         }
@@ -783,33 +783,40 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         return executeAuditedMutation("recurrence-exception", "série", command, context) { next ->
             val rule = findById(next.getJSONArray("recurrenceRules"), input.ruleId)
                 ?: throw IllegalArgumentException("Série inexistente.")
-            require(rule.has("simpleTemplate") && !rule.isNull("simpleTemplate")) {
-                "A exceção pela interface está disponível para séries mensais simples."
-            }
-            validateSimpleOccurrence(rule, input.position)
-            require(!input.id.isBlank() && input.id == "${input.ruleId}:exception:${input.position}") {
-                "O identificador da exceção não corresponde à ocorrência."
-            }
-            require(input.position > 0) { "A primeira ocorrência está registrada no histórico e deve ser alterada individualmente." }
+            Exact.requireSafe(input.position)
+            require(input.position >= 0) { "Posição da exceção inválida." }
             require(input.action != ExceptionAction.SKIP || rule.optBoolean("contractual").not()) {
                 "Não é permitido pular dívida contratada."
             }
-            require(input.title == null || input.title.isNotBlank()) { "Informe um título excepcional válido." }
-            input.date?.let(Movements::validateDate)
-            input.amountMinor?.let { Exact.requireSafe(it, positive = true) }
-            require(input.action == ExceptionAction.SKIP || input.date != null || input.amountMinor != null || input.title != null) {
-                "Informe o que deve mudar nesta ocorrência."
-            }
             val key = "${input.ruleId}:${input.position}"
-            require(!hasMaterializedSimpleOccurrence(next, key)) {
-                "Esta ocorrência já está registrada; altere-a individualmente."
-            }
-            val baseDate = recurrenceOccurrenceDate(rule, input.position)
-            val canceledFrom = nullableString(rule, "canceledFrom")
-            require(canceledFrom == null || baseDate < canceledFrom) {
-                "A série já foi encerrada antes desta ocorrência."
+            val operations = rows(next, "operations")
+            require(operations.none { operation ->
+                nullableString(operation, "recurrenceKey") == key && operationPaidMinor(next, operation.getString("id")) > 0L
+            }) { "A ocorrência com pagamento histórico não pode ser reescrita pela série." }
+            val simple = rule.has("simpleTemplate") && !rule.isNull("simpleTemplate")
+            if (simple) {
+                require(!hasMaterializedSimpleOccurrence(next, key)) {
+                    "Esta ocorrência já foi registrada; altere-a individualmente."
+                }
             }
             putRecurrenceException(next.getJSONArray("recurrenceExceptions"), input)
+            for (operation in operations.filter { nullableString(it, "recurrenceKey") == key }) {
+                input.title?.let { operation.put("title", it) }
+                val obligations = rows(next, "obligations").filter { it.optString("operationId") == operation.optString("id") }
+                if (input.action == ExceptionAction.SKIP) {
+                    obligations.forEach { it.put("status", "cancelled-forecast") }
+                } else {
+                    input.amountMinor?.let { amountMinor ->
+                        operation.put("amountMinor", amountMinor)
+                        val allocations = Exact.allocateMinor(amountMinor, obligations.size)
+                        obligations.forEachIndexed { index, obligation -> obligation.put("amountMinor", allocations[index]) }
+                    }
+                    input.date?.let { date ->
+                        operation.put("expectedOn", date)
+                        obligations.forEach { it.put("plannedOn", date) }
+                    }
+                }
+            }
         }
     }
 
@@ -1618,7 +1625,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         .put("settledOn", input.settledOn)
         .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
 
-    private fun settlementJson(input: SettlementInput): JSONObject = JSONObject()
+    private fun settlementJson(input: SettlementInput, includeNullSettledTime: Boolean = true): JSONObject = JSONObject()
         .put("id", input.id)
         .put("obligationId", input.obligationId)
         .put("amountMinor", input.amountMinor)
@@ -1626,8 +1633,10 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         .put("accountId", input.accountId ?: JSONObject.NULL)
         .put("method", input.method.value)
         .put("creditRefundId", input.creditRefundId ?: JSONObject.NULL)
-        .put("settledTime", input.settledTime ?: JSONObject.NULL)
-        .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
+        .apply {
+            if (input.settledTime != null || includeNullSettledTime) put("settledTime", input.settledTime ?: JSONObject.NULL)
+            input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) }
+        }
 
     private fun safeLong(row: JSONObject, key: String): Long {
         val number = row.get(key) as? Number ?: throw IllegalArgumentException("Número inválido")
@@ -1722,7 +1731,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
 
         val next = JSONObject(current.toString())
         mutation(next)
-        appendAudit(current, next, context, kind, content)
+        appendAudit(current, next, context, command.optString("kind", kind), content)
         try {
             BookStructureChecks.check(next)
         } catch (_: Exception) {
@@ -1910,7 +1919,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         for (table in BookStructureChecks.tableNames) {
             val beforeRows = byId(before.getJSONArray(table))
             val afterRows = byId(after.getJSONArray(table))
-            for (id in (beforeRows.keys + afterRows.keys).toSortedSet()) {
+            for (id in (beforeRows.keys + afterRows.keys).distinct()) {
                 val old = beforeRows[id]
                 val new = afterRows[id]
                 if (canonical(old ?: JSONObject.NULL) == canonical(new ?: JSONObject.NULL)) continue
@@ -1955,11 +1964,13 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         .put("cardId", m.cardId ?: JSONObject.NULL)
         .put("projectId", m.projectId ?: JSONObject.NULL)
         .put("flowKind", m.flowKind?.name?.lowercase(Locale.ROOT)?.replace('_', '-') ?: JSONObject.NULL)
-        .put("displayOn", m.displayOn ?: JSONObject.NULL)
         .put("accountId", m.accountId ?: JSONObject.NULL)
         .put("categoryId", m.categoryId ?: JSONObject.NULL)
         .put("recurrenceKey", m.recurrenceKey ?: JSONObject.NULL)
-        .apply { m.paymentMethod?.let { put("paymentMethod", it.name.lowercase(Locale.ROOT).replace('_', '-')) } }
+        .apply {
+            m.displayOn?.let { put("displayOn", it) }
+            m.paymentMethod?.let { put("paymentMethod", it.name.lowercase(Locale.ROOT).replace('_', '-')) }
+        }
 
     private fun contextJson(context: CommandContext): JSONObject = JSONObject()
         .put("requestId", context.requestId)
