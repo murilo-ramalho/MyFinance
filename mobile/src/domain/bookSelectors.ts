@@ -9,7 +9,7 @@ import { projectCashMonths } from './projections.ts';
 
 /** Reject unsupported aggregate amounts before publishing or persisting a command. */
 export function assertBookAmounts(book: FinanceBook, asOf: CivilDate): void {
-  const records = bookMovements(book, monthEnd(monthAtOffset(monthOf(asOf), 1)));
+  const records = bookMovements(book, monthEnd(monthAtOffset(monthOf(asOf), 1)), true, true);
   const opening = openingCashForMonth(records, book.baselineMovements,
     { month: book.openingMonth, cash: bookOpeningCash(book) }, book.openingMonth);
   let balance = BigInt(sumMinor([opening.digital, opening.physical]));
@@ -52,7 +52,8 @@ export function historicalMonthSummary(book: FinanceBook, month: FinanceBook['op
 
 export function eligibleMovements(book: FinanceBook, movements: readonly Movement[]): Movement[] {
   const ids = new Set(book.accounts.filter((entry) => entry.kind === 'cash' && entry.eligible).map((entry) => entry.id));
-  return movements.filter((entry) => entry.accountId ? ids.has(entry.accountId) : entry.flowKind !== 'investment');
+  return movements.filter((entry) => entry.accountId ? ids.has(entry.accountId)
+    : !['investment', 'investment-dividend'].includes(entry.flowKind ?? ''));
 }
 
 export function eligibleOpeningBalance(book: FinanceBook, movements: readonly Movement[], month: FinanceBook['openingMonth']): number {
@@ -72,7 +73,7 @@ export function bookTimeZone(book: FinanceBook): string {
 
 export function forecastHorizon(book: FinanceBook, movements: readonly Movement[], asOf: CivilDate): CivilDate | null {
   const policy = book.preferences.find((entry) => entry.id === 'safe-horizon')?.value ?? 'next-income';
-  return policy === 'next-income' ? nextExpectedIncomeOn(movements, asOf) : addDays(asOf, policy === '30-days' ? 30 : 90);
+  return policy === 'next-income' ? nextExpectedIncomeOn(eligibleMovements(book, movements), asOf) : addDays(asOf, policy === '30-days' ? 30 : 90);
 }
 
 export function simulateAcquisition(book: FinanceBook, planId: string, date: CivilDate, accountId: string): Movement[] {
@@ -160,7 +161,7 @@ function movementFrom(
 }
 
 /** One cash stream for every screen. Purchases, payments and invoices are never summed twice. */
-export function bookMovements(book: FinanceBook, through: CivilDate, includeVirtual = true): Movement[] {
+export function bookMovements(book: FinanceBook, through: CivilDate, includeVirtual = true, includeAllSimpleForecasts = false): Movement[] {
   const records: Movement[] = book.movements.map((movement) => ({ ...movement }));
   const projectedCredits = new Map(book.cards.map((card) => [card.id, cardCreditMinor(book, card.id)]));
   for (const obligation of book.obligations.slice().sort((a, b) => a.dueOn.localeCompare(b.dueOn) || a.id.localeCompare(b.id))) {
@@ -215,17 +216,53 @@ export function bookMovements(book: FinanceBook, through: CivilDate, includeVirt
       trade.kind === 'buy' ? 'expense' : 'income', trade.amountMinor, 'realized', trade.occurredOn, null,
       trade.occurredOn, { flowKind: 'investment' }));
   }
+  for (const dividend of book.investmentDividends) {
+    const account = accountFor(book, dividend.accountId);
+    if (account.kind === 'cash') records.push(movementFrom(account, `investment-dividend:${dividend.id}`,
+      `Provento recebido · ${book.assets.find((entry) => entry.id === dividend.assetId)!.name}`,
+      'income', dividend.amountMinor, 'realized', dividend.receivedOn, dividend.expectedOn, dividend.receivedOn,
+      { flowKind: 'investment-dividend' }));
+  }
   if (includeVirtual) {
+    const receivedDates = new Set(book.investmentDividends.filter((entry) => entry.expectedOn !== null)
+      .map((entry) => `${entry.assetId}:${entry.expectedOn}`));
+    const tradesByAsset = new Map<string, typeof book.trades>();
+    for (const trade of book.trades) {
+      const trades = tradesByAsset.get(trade.assetId) ?? [];
+      trades.push(trade);
+      tradesByAsset.set(trade.assetId, trades);
+    }
+    for (const asset of book.assets) {
+      const estimate = asset.estimatedDividendPerUnitMinor;
+      const period = asset.dividendPeriodMonths;
+      const first = asset.nextDividendOn;
+      if (estimate == null || period == null || first == null) continue;
+      for (let offset = 0; ; offset += period) {
+        const expectedOn = addMonths(first, offset, 'last-day');
+        if (expectedOn === null || expectedOn > through) break;
+        if (receivedDates.has(`${asset.id}:${expectedOn}`)) continue;
+        const quantity = sumMinor((tradesByAsset.get(asset.id) ?? []).filter((entry) => entry.occurredOn <= expectedOn)
+          .map((entry) => entry.kind === 'buy' ? entry.quantity : -entry.quantity));
+        if (quantity <= 0) continue;
+        const amountMinor = roundRatio(BigInt(estimate) * BigInt(quantity), BigInt(QUANTITY_SCALE));
+        if (amountMinor <= 0) continue;
+        records.push({ id: `investment-dividend-estimate:${asset.id}:${expectedOn}`,
+          title: `Provento estimado · ${asset.name}`, currency: 'BRL', direction: 'income', moneyType: 'digital',
+          amountMinor, nature: 'forecast', cardId: null, projectId: null, occurredOn: null,
+          expectedOn, plannedSettlementOn: expectedOn, settledOn: null, flowKind: 'investment-dividend' });
+      }
+    }
     const materialized = new Set([...book.operations, ...book.movements].map((entry) => entry.recurrenceKey).filter(Boolean));
     for (const rule of book.recurrenceRules) {
       if (rule.simpleTemplate) {
         const template = rule.simpleTemplate;
         const cashAnchor = template.settledOn ?? template.plannedSettlementOn!;
         const last = addMonths(rule.anchorOn, rule.count! - 1, 'last-day')!;
-        for (const occurrence of expandRecurrence(rule, book.recurrenceExceptions, rule.anchorOn, through > last ? through : last)) {
+        const seriesThrough = includeAllSimpleForecasts ? '9999-12-31' as CivilDate : through;
+        for (const occurrence of expandRecurrence(rule, book.recurrenceExceptions, rule.anchorOn, seriesThrough > last ? seriesThrough : last)) {
           if (occurrence.position === 0 || materialized.has(occurrence.key)) continue;
           const cash = cashAnchor === rule.anchorOn ? occurrence.date : addMonths(cashAnchor, occurrence.position, 'last-day')!;
-          if (occurrence.date > through && cash > through) continue;
+          if (occurrence.date > seriesThrough && cash > seriesThrough) continue;
           records.push({ ...template, id: `recurrence:${occurrence.key}`, title: occurrence.title,
             amountMinor: occurrence.amountMinor, recurrenceKey: occurrence.key, nature: 'forecast', occurredOn: null,
             expectedOn: occurrence.date, plannedSettlementOn: cash, settledOn: null, occurredTime: null, settledTime: null });
@@ -342,7 +379,7 @@ export function budgetSummary(book: FinanceBook, budgetId: string) {
 export function productionSummary(book: FinanceBook, projectId: string) {
   const salesMinor = sumMinor([
     ...book.movements.filter((entry) => entry.projectId === projectId && entry.direction === 'income' && entry.nature === 'realized'
-      && !['investment', 'transfer', 'refund'].includes(entry.flowKind ?? '')).map((entry) => entry.amountMinor),
+      && !['investment', 'investment-dividend', 'transfer', 'refund'].includes(entry.flowKind ?? '')).map((entry) => entry.amountMinor),
     ...book.operations.filter((entry) => entry.projectId === projectId && entry.direction === 'income' && entry.occurredOn !== null).map((entry) => entry.amountMinor),
   ]);
   const informedCostMinor = sumMinor(book.productionCosts.filter((entry) => entry.projectId === projectId).map((entry) => entry.amountMinor));
@@ -354,7 +391,7 @@ export function productionSummary(book: FinanceBook, projectId: string) {
 export function financialPosition(book: FinanceBook, asOf: CivilDate) {
   const accountCashMinor = sumMinor(book.accounts.filter((entry) => entry.kind === 'cash').map((entry) => accountBalance(book, entry.id, asOf)));
   const unassignedCashMinor = sumMinor(bookMovements(book, asOf, false)
-    .filter((entry) => !entry.accountId && entry.flowKind !== 'investment' && entry.flowKind !== 'transfer'
+    .filter((entry) => !entry.accountId && !['investment', 'investment-dividend', 'transfer'].includes(entry.flowKind ?? '')
       && entry.nature === 'realized' && entry.settledOn !== null && entry.settledOn <= asOf)
     .map((entry) => entry.direction === 'income' ? entry.amountMinor : -entry.amountMinor));
   const cashMinor = sumMinor([accountCashMinor, unassignedCashMinor]);

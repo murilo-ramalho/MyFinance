@@ -11,6 +11,7 @@ import br.com.myfinance.kotlin.commands.ProjectEditInput
 import br.com.myfinance.kotlin.commands.BudgetInput
 import br.com.myfinance.kotlin.commands.InvestmentAssetInput
 import br.com.myfinance.kotlin.commands.InvestmentTradeInput
+import br.com.myfinance.kotlin.commands.InvestmentDividendInput
 import br.com.myfinance.kotlin.commands.StockItemInput
 import br.com.myfinance.kotlin.commands.StockLotInput
 import br.com.myfinance.kotlin.commands.StockUseInput
@@ -29,6 +30,7 @@ import br.com.myfinance.kotlin.compatibility.LegacyBookBackup
 import br.com.myfinance.kotlin.compatibility.LegacyEnvelope
 import br.com.myfinance.kotlin.persistence.EmptyBookFactory
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
+import br.com.myfinance.kotlin.queries.BookFinancialQueries
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import org.json.JSONObject
 import br.com.myfinance.domain.Movement
@@ -44,6 +46,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 
@@ -104,6 +107,7 @@ class VaultService(context: Context) {
             val book = initialBook()
             require(book.getString("openingMonth") == openingMonth) { "O mês inicial do livro não corresponde ao perfil." }
             BookStructureChecks.check(book)
+            BookFinancialQueries.assertSafeAmounts(book, monthEnd(todayMonth))
 
             key = ByteArray(32).also(SecureRandom()::nextBytes)
             verifySqlCipherCapability(key)
@@ -212,10 +216,14 @@ class VaultService(context: Context) {
                 val pending = pendingFile.readText(StandardCharsets.UTF_8)
                 val keyPassword = rawKeyPassword(material.key)
                 val recovered = LegacyBookBackup.decrypt(pending, keyPassword)
+                BookStructureChecks.check(recovered)
+                BookFinancialQueries.assertSafeAmounts(recovered, monthEnd(todayMonth))
                 store.restoreBook(recovered, null)
                 book = store.loadBook() ?: throw IOException("A recuperação do livro não foi confirmada.")
                 check(sameJson(book, recovered))
             }
+            BookStructureChecks.check(book)
+            BookFinancialQueries.assertSafeAmounts(book, monthEnd(todayMonth))
             validateMonth(book.getString("openingMonth"))
             if (book.getString("openingMonth") > todayMonth) throw IOException("A abertura do livro está no futuro. Confira a data do aparelho.")
             removePending()
@@ -286,6 +294,8 @@ class VaultService(context: Context) {
         require(MONTH_PATTERN.matches(month) && month.substring(0, 4) != "0000") { "Mês inicial inválido." }
         try { LocalDate.parse("$month-01", MONTH_DATE_FORMAT) } catch (_: Exception) { throw IllegalArgumentException("Mês inicial inválido.") }
     }
+
+    private fun monthEnd(month: String): String = YearMonth.parse(month).atEndOfMonth().toString()
 
     private data class ProfileMaterial(val username: String, val openingMonth: String, var key: ByteArray)
 
@@ -449,6 +459,11 @@ class VaultService(context: Context) {
         fun recordInvestmentTrade(trade: InvestmentTradeInput, context: CommandContext): JSONObject {
             check(live) { "A sessão foi bloqueada." }
             return BookCommandService(database).recordInvestmentTrade(trade, context)
+        }
+
+        fun saveInvestmentDividend(dividend: InvestmentDividendInput, context: CommandContext): JSONObject {
+            check(live) { "A sessão foi bloqueada." }
+            return BookCommandService(database).saveInvestmentDividend(dividend, context)
         }
 
         fun closeProject(projectId: String, closedOn: String, context: CommandContext): JSONObject {

@@ -29,7 +29,7 @@ const historyLabels: Record<string, string> = {
   preferences: 'Preferências', operations: 'Operação', obligations: 'Parcela', settlements: 'Liquidação', refunds: 'Reembolso',
   transfers: 'Transferência', reserves: 'Reserva', plans: 'Aquisição', budgets: 'Orçamento', recurrenceRules: 'Recorrência',
   recurrenceExceptions: 'Exceção da recorrência', stockItems: 'Material', stockLots: 'Compra de material', stockUses: 'Consumo de material',
-  productionCosts: 'Custo informado', assets: 'Ativo', trades: 'Investimento', tools: 'Ferramenta', settings: 'Margem de segurança',
+  productionCosts: 'Custo informado', assets: 'Ativo', trades: 'Investimento', investmentDividends: 'Provento recebido', tools: 'Ferramenta', settings: 'Margem de segurança',
 };
 function historyValue(value: unknown): string {
   if (value === null) return 'Ausente';
@@ -443,19 +443,55 @@ export function FinanceWorkspace({ book, today, onCommand, selectedOperationId, 
         <Text>Obrigações {formatBrl(position.debtMinor)} · recebíveis de fatos registrados {formatBrl(position.receivableMinor)}</Text>
         <Text>Patrimônio líquido financeiro {formatBrl(position.netMinor)}</Text><Text style={ws.note}>Não soma reservas novamente. Não inclui avaliação de estoque ou ferramentas sem valor patrimonial informado.</Text>
       </Card>
-      <Action label="Cadastrar ativo" onPress={() => { const request = id('asset'); open({ title: 'Ativo e avaliação manual', fields: [{ key: 'name', label: 'Nome do ativo' }, { key: 'price', label: 'Preço de mercado por unidade' }, { key: 'date', label: 'Data da avaliação', value: todayText }], submit: (values) => execute({ kind: 'save-asset', asset: { id: request, name: values.name.trim(), marketUnitPriceMinor: amount(values.price, true), valuedOn: date(values.date)! } }, request) }); }} />
+      <Action label="Cadastrar ativo" onPress={() => { const request = id('asset'); open({ title: 'Ativo e hipótese de proventos', note: 'A hipótese é opcional e não representa pagamento garantido. Um provento só entra no caixa quando você registra o recebimento.', fields: [
+        { key: 'name', label: 'Nome do ativo' }, { key: 'price', label: 'Preço de mercado por unidade' }, { key: 'date', label: 'Data da avaliação', value: todayText },
+        { key: 'estimateEnabled', label: 'Projeção de proventos', value: 'no', choices: [{ value: 'no', label: 'Sem projeção' }, { value: 'yes', label: 'Informar hipótese' }] },
+        { key: 'dividendEstimate', label: 'Provento estimado por unidade (R$)' }, { key: 'dividendPeriod', label: 'Periodicidade em meses' },
+        { key: 'nextDividend', label: 'Data do próximo pagamento estimado', value: todayText },
+      ], submit: (values) => {
+        const enabled = values.estimateEnabled === 'yes';
+        const estimate = enabled ? amount(values.dividendEstimate) : null;
+        const period = enabled ? Number(values.dividendPeriod) : null;
+        if (enabled && (!Number.isSafeInteger(period) || period! < 1 || period! > 1200)) throw new RangeError('Informe uma periodicidade de 1 a 1200 meses.');
+        execute({ kind: 'save-asset', asset: { id: request, name: values.name.trim(), marketUnitPriceMinor: amount(values.price, true), valuedOn: date(values.date)!,
+          estimatedDividendPerUnitMinor: estimate, dividendPeriodMonths: period, nextDividendOn: enabled ? date(values.nextDividend)! : null } }, request);
+      } }); }} />
       {book.assets.map((asset) => { const position = assetPosition(book, asset.id); return <Card key={asset.id} title={asset.name}>
         <Text>{formatQuantity(position.quantity)} unidades · custo {formatBrl(position.costMinor)}</Text>
         <Text>Mercado {formatBrl(position.marketMinor)} · resultado realizado {formatBrl(position.realizedGainMinor)}</Text>
         <Text style={ws.note}>Variação ainda não realizada {formatBrl(position.unrealizedGainMinor)} · avaliação {formatBrazilianDate(asset.valuedOn)}</Text>
+        {asset.estimatedDividendPerUnitMinor != null && asset.dividendPeriodMonths != null && asset.nextDividendOn ?
+          <Text style={ws.note}>Hipótese: {formatBrl(asset.estimatedDividendPerUnitMinor)} por unidade a cada {asset.dividendPeriodMonths} mês(es), a partir de {formatBrazilianDate(asset.nextDividendOn)}. Não é pagamento garantido.</Text> : null}
+        {book.investmentDividends.filter((entry) => entry.assetId === asset.id).map((entry) => <Text key={entry.id}>Provento recebido {formatBrl(entry.amountMinor)} · {formatBrazilianDate(entry.receivedOn)}</Text>)}
+        <Action label={`Registrar provento recebido de ${asset.name}`} onPress={() => { const request = id('investment-dividend'); open({ title: `Provento recebido · ${asset.name}`, note: 'O caixa só muda na data efetiva. O registro não altera quantidade, custo ou venda do ativo.', fields: [
+          { key: 'amount', label: 'Valor efetivamente recebido' }, { key: 'receivedOn', label: 'Data do recebimento', value: todayText },
+          { key: 'linkExpected', label: 'Vincular previsão', value: asset.nextDividendOn ? 'yes' : 'no', choices: [{ value: 'yes', label: 'Sim' }, { value: 'no', label: 'Não' }] },
+          { key: 'expectedOn', label: 'Data esperada do pagamento', value: asset.nextDividendOn ? formatBrazilianDate(asset.nextDividendOn) : todayText }, accountField(),
+        ], submit: (values) => execute({ kind: 'save-investment-dividend', dividend: { id: request, assetId: asset.id,
+          amountMinor: amount(values.amount), receivedOn: date(values.receivedOn)!,
+          expectedOn: values.linkExpected === 'yes' ? date(values.expectedOn)! : null, accountId: values.account } }, request) }); }} />
         <Action label={`Registrar aporte ou resgate de ${asset.name}`} onPress={() => { const request = id('trade'); open({ title: 'Aporte ou resgate já realizado', fields: [{ key: 'kind', label: 'Movimentação', value: 'buy', choices: [{ value: 'buy', label: 'Aporte / compra' }, { value: 'sell', label: 'Resgate / venda' }] },
           { key: 'quantity', label: 'Quantidade de unidades' }, { key: 'amount', label: 'Valor total em dinheiro, com taxas' },
           { key: 'cost', label: 'Custo de aquisição baixado no resgate', value: '0,00', hint: 'Informe o custo da parte vendida. Não é o valor de venda.' }, accountField(), { key: 'date', label: 'Data efetiva do investimento', value: todayText }],
           submit: (values) => execute({ kind: 'trade', trade: { id: request, assetId: asset.id, kind: values.kind as 'buy' | 'sell', quantity: quantity(values.quantity), amountMinor: amount(values.amount),
             costBasisMinor: amount(values.cost, true), accountId: values.account, occurredOn: date(values.date)! } }, request) }); }} />
-        <Action label={`Atualizar avaliação de ${asset.name}`} onPress={() => { const request = id('valuation'); open({ title: 'Avaliação manual', fields: [{ key: 'price', label: 'Novo preço por unidade', value: inputMoney(asset.marketUnitPriceMinor) }, { key: 'date', label: 'Data da avaliação', value: todayText }], submit: (values) => execute({ kind: 'save-asset', asset: { ...asset, marketUnitPriceMinor: amount(values.price, true), valuedOn: date(values.date)! } }, request) }); }} />
+        <Action label={`Atualizar ativo e previsão de ${asset.name}`} onPress={() => { const request = id('valuation'); open({ title: 'Atualizar ativo e hipótese', note: 'A projeção é opcional e nunca confirma recebimento automaticamente.', fields: [
+          { key: 'name', label: 'Nome do ativo', value: asset.name }, { key: 'price', label: 'Preço de mercado por unidade', value: inputMoney(asset.marketUnitPriceMinor) },
+          { key: 'date', label: 'Data da avaliação', value: todayText },
+          { key: 'estimateEnabled', label: 'Projeção de proventos', value: asset.estimatedDividendPerUnitMinor != null ? 'yes' : 'no', choices: [{ value: 'no', label: 'Sem projeção' }, { value: 'yes', label: 'Informar hipótese' }] },
+          { key: 'dividendEstimate', label: 'Provento estimado por unidade (R$)', value: asset.estimatedDividendPerUnitMinor != null ? inputMoney(asset.estimatedDividendPerUnitMinor) : '' },
+          { key: 'dividendPeriod', label: 'Periodicidade em meses', value: asset.dividendPeriodMonths?.toString() ?? '' },
+          { key: 'nextDividend', label: 'Data do próximo pagamento estimado', value: asset.nextDividendOn ? formatBrazilianDate(asset.nextDividendOn) : todayText },
+        ], submit: (values) => {
+          const enabled = values.estimateEnabled === 'yes';
+          const estimate = enabled ? amount(values.dividendEstimate) : null;
+          const period = enabled ? Number(values.dividendPeriod) : null;
+          if (enabled && (!Number.isSafeInteger(period) || period! < 1 || period! > 1200)) throw new RangeError('Informe uma periodicidade de 1 a 1200 meses.');
+          execute({ kind: 'save-asset', asset: { ...asset, name: values.name.trim(), marketUnitPriceMinor: amount(values.price, true), valuedOn: date(values.date)!,
+            estimatedDividendPerUnitMinor: estimate, dividendPeriodMonths: period, nextDividendOn: enabled ? date(values.nextDividend)! : null } }, request);
+        } }); }} />
       </Card>; })}
-      <Text style={ws.note}>Dividendos podem ser registrados como receitas previstas ou efetivamente recebidas em Compras e pagamentos, com suas datas. Não são confirmados automaticamente.</Text>
+      <Text style={ws.note}>As previsões usam a quantidade registrada e ficam separadas do patrimônio investido. Proventos efetivos entram no caixa apenas ao registrar o recebimento.</Text>
     </> : null}
     {panel === 'tools' ? <>
       {book.tools.length === 0 ? (

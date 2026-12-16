@@ -1,6 +1,13 @@
 import { BOOK_TABLES } from '../../domain/bookCommands.ts';
 import type { BookDatabase } from './types.ts';
 
+/** Frozen table list for the published v1 schema. New collections belong in later migrations. */
+const V1_TABLES = [
+  'movements', 'accounts', 'categories', 'projects', 'cards', 'preferences', 'operations', 'obligations',
+  'settlements', 'refunds', 'transfers', 'reserves', 'plans', 'budgets', 'recurrenceRules',
+  'recurrenceExceptions', 'stockItems', 'stockLots', 'stockUses', 'productionCosts', 'assets', 'trades', 'tools',
+] as const satisfies readonly (typeof BOOK_TABLES[number])[];
+
 const RELATIONS: Partial<Record<typeof BOOK_TABLES[number], Record<string, string>>> = {
   movements: { accountId: 'accounts', categoryId: 'categories', projectId: 'projects', cardId: 'cards' },
   operations: { accountId: 'accounts', categoryId: 'categories', projectId: 'projects', cardId: 'cards', planId: 'plans' },
@@ -30,7 +37,7 @@ export function migrateV1(database: BookDatabase): void {
     baseline_json TEXT NOT NULL CHECK(json_valid(baseline_json)), revision INTEGER NOT NULL CHECK(revision >= 0)
   )`);
   // Identifiers and JSON paths below come exclusively from this fixed schema, never user input.
-  for (const table of BOOK_TABLES) {
+  for (const table of V1_TABLES) {
     const relations = Object.entries(RELATIONS[table] ?? {}).map(([field, target]) =>
       `${field} TEXT GENERATED ALWAYS AS (json_extract(payload, '$.${field}')) STORED REFERENCES ${target}(id) DEFERRABLE INITIALLY DEFERRED`);
     const money = MONEY_FIELDS[table];

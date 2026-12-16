@@ -10,6 +10,7 @@ import { createDemoBook } from '../src/demo/demoData.ts';
 import { emptyBook } from '../src/domain/book.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
 import { accountBalance, bookMovements } from '../src/domain/bookSelectors.ts';
+import { summarizeMonth } from '../src/domain/movements.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
 import { SCRYPT_PROFILE, type CryptoProvider } from '../src/security/envelope.ts';
 import { loadOrRecoverInitialBook, stageInitialBook, type PendingBookStorage } from '../src/platform/pendingBook.ts';
@@ -98,7 +99,7 @@ test('real SQLite schema initializes idempotently and round-trips all demo data 
     repository.save(book, null);
     assert.deepEqual(repository.load(), book);
     assert.equal(database.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1);
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
     assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { repository.close(); }
 });
@@ -173,6 +174,58 @@ test('retroactive accountless movement preserves its earlier ledger start after 
   } finally { unlinkSync(file); rmdirSync(directory); }
 });
 
+test('reconciling a saved forecast replaces the same movement and persists actual cash once', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-reconcile-'));
+  const file = join(directory, 'test.sqlite');
+  const initial = emptyBook('2026-10');
+  const forecast = {
+    id: 'reconciled-forecast', title: 'Compra prevista', currency: 'BRL' as const, direction: 'expense' as const,
+    moneyType: 'digital' as const, amountMinor: 60000, nature: 'forecast' as const, occurredOn: null,
+    expectedOn: '2026-10-25' as const, settledOn: null, plannedSettlementOn: '2026-10-25' as const,
+    cardId: null, projectId: null, categoryId: null,
+  };
+  const actual = { ...forecast, title: 'Compra realizada', amountMinor: 63600, nature: 'realized' as const,
+    occurredOn: '2026-10-25' as const, expectedOn: null, settledOn: '2026-10-25' as const,
+    plannedSettlementOn: null };
+  let first: BookRepository | null = null;
+  try {
+    first = new BookRepository(adapter(new DatabaseSync(file)));
+    first.initialize(); first.save(initial, null);
+    const store = new FinanceStore(initial, (next, revision, previous) => first!.commit(next, previous, revision));
+    store.save({ ...context, requestId: 'save-reconciliation-forecast', movement: forecast });
+    const before = store.snapshot();
+    const beforeRows = bookMovements(before, '2026-10-31').filter((row) => row.id === forecast.id);
+    const beforeMonth = summarizeMonth(bookMovements(before, '2026-10-31'), '2026-10', 0);
+    assert.equal(beforeRows.length, 1);
+    assert.equal(beforeMonth.forecastOutflowMinor, 60000);
+    assert.equal(beforeMonth.realizedOutflowMinor, 0);
+
+    store.save({ ...context, requestId: 'reconcile-forecast-as-actual', movement: actual });
+    const reconciled = store.snapshot();
+    const rows = bookMovements(reconciled, '2026-10-31').filter((row) => row.id === forecast.id);
+    const month = summarizeMonth(bookMovements(reconciled, '2026-10-31'), '2026-10', 0);
+    assert.equal(reconciled.movements.filter((row) => row.id === forecast.id).length, 1);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.nature, 'realized');
+    assert.equal(month.forecastOutflowMinor, 0);
+    assert.equal(month.realizedOutflowMinor, 63600);
+    assert.equal(month.closingBalanceMinor, -63600);
+    const revision = reconciled.audit.find((entry) => entry.requestId === 'reconcile-forecast-as-actual')!;
+    const change = revision.changes.find((entry) => entry.table === 'movements' && entry.id === forecast.id)!;
+    assert.deepEqual(change.before, forecast);
+    assert.deepEqual(change.after, actual);
+
+    first.close(); first = null;
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      assert.deepEqual(reopened.load(), reconciled);
+    } finally { reopened.close(); }
+  } finally {
+    first?.close(); unlinkSync(file); rmdirSync(directory);
+  }
+});
+
 test('accountless monthly series commits atomically and survives SQLite reopen', () => {
   const directory = mkdtempSync(join(tmpdir(), 'myfinance-series-'));
   const file = join(directory, 'test.sqlite');
@@ -211,6 +264,211 @@ test('a failure while saving the series rolls back both the record and its rule'
     assert.deepEqual(repository.load(), book);
     assert.deepEqual(store.snapshot(), book);
   } finally { repository.close(); }
+});
+
+test('a materialized recurrence override rolls back on failure and commits the matching operation and obligation on retry', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initial = emptyBook('2026-10');
+    initial.accounts = [{ id: 'recurrence-cash', name: 'Conta sintética', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: true }];
+    const rule = { id: 'atomic-override-series', title: 'Conta mensal', version: 1, kind: 'monthly' as const,
+      anchorOn: '2026-11-10' as const, interval: 1, endOn: '2027-01-10' as const, count: 3,
+      shortMonthPolicy: 'last-day' as const, canceledFrom: null, contractual: false, amountMinor: 5000,
+      direction: 'expense' as const, accountId: 'recurrence-cash', categoryId: null, projectId: null,
+      lastCompletedOn: null, completedCount: 0, conditionNote: null };
+    const withRule = applyFinanceCommand(initial, { kind: 'save-recurrence', rule },
+      { ...context, requestId: 'create-atomic-override-rule' });
+    const seeded = applyFinanceCommand(withRule, { kind: 'materialize-occurrence', ruleId: rule.id, position: 1,
+      through: '2026-12-31' }, { ...context, requestId: 'materialize-atomic-override-cycle' });
+    repository.save(seeded, null);
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository.commit(next, previous, revision));
+    const before = store.snapshot();
+    const exceptionId = 'atomic-override-exception';
+    database.exec(`CREATE TRIGGER reject_materialized_override BEFORE INSERT ON recurrenceExceptions
+      WHEN NEW.id = '${exceptionId}' BEGIN SELECT RAISE(ABORT, 'synthetic recurrence override failure'); END`);
+
+    assert.throws(() => store.execute({ kind: 'recurrence-exception', exception: { id: exceptionId,
+      ruleId: rule.id, position: 1, action: 'override', date: '2026-12-15', amountMinor: 7000,
+      title: 'Ciclo revisado' } }, { ...context, requestId: 'fail-materialized-override' }), /synthetic recurrence override failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM recurrenceExceptions WHERE id = ?').get(exceptionId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('fail-materialized-override')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('fail-materialized-override')!.total, 0);
+
+    database.exec('DROP TRIGGER IF EXISTS reject_materialized_override');
+    const successfulRequest = { ...context, requestId: 'save-materialized-override' };
+    store.execute({ kind: 'recurrence-exception', exception: { id: exceptionId,
+      ruleId: rule.id, position: 1, action: 'override', date: '2026-12-15', amountMinor: 7000,
+      title: 'Ciclo revisado' } }, successfulRequest);
+    const committed = store.snapshot();
+    const revisedOperation = committed.operations.find((entry) => entry.id === before.operations[0].id);
+    const revisedObligation = committed.obligations.find((entry) => entry.id === before.obligations[0].id);
+    assert.equal(revisedOperation?.amountMinor, 7000);
+    assert.equal(revisedOperation?.expectedOn, '2026-12-15');
+    assert.equal(revisedObligation?.amountMinor, 7000);
+    assert.equal(revisedObligation?.plannedOn, '2026-12-15');
+    assert.deepEqual(repository.load(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, before.audit.length + 1);
+    const revisionAfterCommit = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+
+    store.execute({ kind: 'recurrence-exception', exception: { id: exceptionId,
+      ruleId: rule.id, position: 1, action: 'override', date: '2026-12-15', amountMinor: 7000,
+      title: 'Ciclo revisado' } }, successfulRequest);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.deepEqual(repository.load(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterCommit);
+  } finally { repository.close(); }
+});
+
+test('materializing a recurrence rolls back its operation when saving the obligation fails', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initial = emptyBook('2026-10');
+    initial.accounts = [{ id: 'materialize-cash', name: 'Conta sintética', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: true }];
+    const rule = { id: 'atomic-materialize-series', title: 'Conta mensal', version: 1, kind: 'monthly' as const,
+      anchorOn: '2026-11-10' as const, interval: 1, endOn: '2027-01-10' as const, count: 3,
+      shortMonthPolicy: 'last-day' as const, canceledFrom: null, contractual: false, amountMinor: 5000,
+      direction: 'expense' as const, accountId: 'materialize-cash', categoryId: null, projectId: null,
+      lastCompletedOn: null, completedCount: 0, conditionNote: null };
+    const seeded = applyFinanceCommand(initial, { kind: 'save-recurrence', rule },
+      { ...context, requestId: 'create-atomic-materialize-rule' });
+    repository.save(seeded, null);
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository.commit(next, previous, revision));
+    const before = store.snapshot();
+    const operationId = `occurrence:${rule.id}:0`;
+    const obligationId = `${operationId}:installment:1`;
+    const request = { ...context, requestId: 'materialize-atomic-occurrence' };
+    database.exec(`CREATE TRIGGER reject_materialized_obligation BEFORE INSERT ON obligations
+      WHEN NEW.id = '${obligationId}' BEGIN SELECT RAISE(ABORT, 'synthetic occurrence obligation failure'); END`);
+
+    assert.throws(() => store.execute({ kind: 'materialize-occurrence', ruleId: rule.id, position: 0,
+      through: '2026-11-30' }, request), /synthetic occurrence obligation failure/);
+
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM operations WHERE id = ?').get(operationId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM obligations WHERE id = ?').get(obligationId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get(request.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get(request.requestId)!.total, 0);
+
+    database.exec('DROP TRIGGER IF EXISTS reject_materialized_obligation');
+    store.execute({ kind: 'materialize-occurrence', ruleId: rule.id, position: 0, through: '2026-11-30' }, request);
+    const committed = store.snapshot();
+    const committedOperation = committed.operations.find((entry) => entry.id === operationId);
+    const committedObligation = committed.obligations.find((entry) => entry.id === obligationId);
+    assert.equal(committedOperation?.recurrenceKey, `${rule.id}:0`);
+    assert.equal(committedOperation?.expectedOn, '2026-11-10');
+    assert.equal(committedObligation?.operationId, operationId);
+    assert.equal(committedObligation?.plannedOn, '2026-11-10');
+    assert.deepEqual(repository.load(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, before.audit.length + 1);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get(request.requestId)!.total, 1);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get(request.requestId)!.total, 1);
+    const revisionAfterCommit = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+
+    store.execute({ kind: 'materialize-occurrence', ruleId: rule.id, position: 0, through: '2026-11-30' }, request);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.deepEqual(repository.load(), committed);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM operations WHERE id = ?').get(operationId)!.total, 1);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM obligations WHERE id = ?').get(obligationId)!.total, 1);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterCommit);
+  } finally { repository.close(); }
+});
+
+test('correcting a payment to before its due date and receiving a refund preserves both cash dates and history after reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-payment-refund-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const initial = emptyBook('2026-11');
+    initial.accounts = [{ id: 'ct050-cash', name: 'Conta sintética CT-050', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-11-01', openingMinor: 50000, eligible: true }];
+    const request = (requestId: string, second: string, reason?: string) => ({
+      requestId, today: '2026-12-01' as const, recordedAt: `2026-12-01T10:00:${second}.000Z`,
+      ...(reason ? { reason } : {}),
+    });
+    const operationId = 'ct050-early-paid-operation';
+    const seeded = applyFinanceCommand(initial, { kind: 'create-operation', operation: {
+      id: operationId, title: 'Compra sintética CT-050', direction: 'expense', amountMinor: 25000,
+      nature: 'commitment', occurredOn: '2026-11-03', expectedOn: null, accountId: 'ct050-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-30', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+    } }, request('ct050-create-operation', '00'));
+    repository.save(seeded, null);
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const obligationId = `${operationId}:installment:1`;
+    const dueDatePayment = { id: 'ct050-payment', obligationId, amountMinor: 25000,
+      settledOn: '2026-11-30' as const, accountId: 'ct050-cash', method: 'cash' as const, creditRefundId: null };
+    store.execute({ kind: 'settle', settlement: dueDatePayment }, request('ct050-settle-on-due-date', '01'));
+    const correctionReason = 'Data de pagamento corrigida para a data efetiva.';
+    store.execute({ kind: 'correct-settlement', settlement: { ...dueDatePayment, settledOn: '2026-11-10' } },
+      request('ct050-correct-payment-date', '02', correctionReason));
+    const correctedBook = store.snapshot();
+    const correctionAudit = correctedBook.audit.at(-1)!;
+    const settlementChange = correctionAudit.changes.find((change) => change.table === 'settlements' && change.id === dueDatePayment.id);
+    assert.equal(correctionAudit.kind, 'correct-settlement');
+    assert.equal(correctionAudit.reason, correctionReason);
+    assert.equal((settlementChange?.before as { settledOn: string }).settledOn, '2026-11-30');
+    assert.equal((settlementChange?.after as { settledOn: string }).settledOn, '2026-11-10');
+
+    const refund = { id: 'ct050-refund', operationId, amountMinor: 10000, status: 'pending' as const,
+      plannedOn: '2026-11-15' as const, receivedOn: null, destination: 'account' as const,
+      accountId: 'ct050-cash', cardId: null, reason: 'Devolução parcial sintética' };
+    store.execute({ kind: 'request-refund', refund }, request('ct050-request-refund', '03'));
+    const pending = store.snapshot();
+    assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-09'), 50000);
+    assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-10'), 25000);
+    assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-19'), 25000);
+    assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-30'), 25000);
+
+    const receivedContext = request('ct050-receive-refund', '04');
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' }, receivedContext);
+    const committed = store.snapshot();
+    const operation = committed.operations.find((entry) => entry.id === operationId);
+    const obligation = committed.obligations.find((entry) => entry.id === obligationId);
+    const payment = committed.settlements.find((entry) => entry.id === dueDatePayment.id);
+    const received = committed.refunds.find((entry) => entry.id === refund.id);
+    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-19'), 25000);
+    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-20'), 35000);
+    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-30'), 35000);
+    assert.equal(operation?.occurredOn, '2026-11-03');
+    assert.equal(operation?.amountMinor, 25000);
+    assert.equal(obligation?.dueOn, '2026-11-30');
+    assert.equal(payment?.settledOn, '2026-11-10');
+    assert.equal(received?.status, 'received');
+    assert.equal(received?.receivedOn, '2026-11-20');
+    assert.equal(committed.settlements.length, 1);
+    assert.equal(committed.refunds.length, 1);
+    assert.deepEqual(repository.load(), committed);
+
+    const revisionAfterReceipt = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' }, receivedContext);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterReceipt);
+
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    assert.deepEqual(reopenedRepository.load(), committed);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
 });
 
 test('real foreign keys and integer constraints reject orphan references and fractional centavos', () => {
@@ -266,6 +524,43 @@ test('a settlement write failure rolls back the payment, audit, request and publ
     assert.equal(database.prepare('SELECT count(*) AS total FROM settlements WHERE id = ?').get('atomic-settlement-payment')!.total, 0);
     assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get('atomic-settlement-request')!.total, 0);
     assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get('atomic-settlement-request')!.total, 0);
+  } finally { repository.close(); }
+});
+
+test('a dividend audit failure rolls back the receipt and permits an idempotent retry', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = createDemoBook('2026-10', '2026-10-25');
+    initialBook.assets = [{ id: 'atomic-dividend-asset', name: 'Ativo sintético', marketUnitPriceMinor: 1200, valuedOn: '2026-10-20' }];
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    const before = store.snapshot();
+    const request = { ...context, requestId: 'atomic-dividend-request' };
+    const dividend = { id: 'atomic-dividend-receipt', assetId: 'atomic-dividend-asset', amountMinor: 275,
+      receivedOn: '2026-10-25' as const, expectedOn: '2026-10-20' as const, accountId: 'digital' };
+    database.exec("CREATE TRIGGER reject_dividend_audit BEFORE INSERT ON book_audit WHEN NEW.request_id = 'atomic-dividend-request' BEGIN SELECT RAISE(ABORT, 'synthetic dividend audit failure'); END");
+
+    assert.throws(() => store.execute({ kind: 'save-investment-dividend', dividend }, request), /synthetic dividend audit failure/);
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM investmentDividends WHERE id = ?').get(dividend.id)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get(request.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get(request.requestId)!.total, 0);
+
+    database.exec('DROP TRIGGER reject_dividend_audit');
+    store.execute({ kind: 'save-investment-dividend', dividend }, request);
+    const committed = store.snapshot();
+    assert.deepEqual(repository.load(), committed);
+    assert.equal(committed.investmentDividends.length, 1);
+    assert.equal(committed.audit.filter((entry) => entry.requestId === request.requestId).length, 1);
+    assert.equal(committed.requests.filter((entry) => entry.id === request.requestId).length, 1);
+    const revision = committed.audit.length;
+
+    store.execute({ kind: 'save-investment-dividend', dividend }, request);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.equal(repository.load()!.audit.length, revision);
   } finally { repository.close(); }
 });
 
@@ -488,7 +783,7 @@ test('an interrupted schema migration rolls back tables and version and can be r
     assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 0);
     assert.equal(database.prepare('SELECT count(*) AS total FROM sqlite_master').get()!.total, 0);
     new BookRepository(port).initialize();
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
   } finally { database.close(); }
 });
 
@@ -502,10 +797,10 @@ test('category defaults migrate additively, preserve linked movements, and roll 
     book.categories.push({ id: 'old-unexpected-category', name: 'Imprevisto' });
     book.movements[0] = { ...book.movements[0]!, categoryId: 'old-unexpected-category' };
     repository.save(book, null);
-    database.prepare('DELETE FROM categories WHERE id LIKE ?').run('system-category-%');
-    database.exec('PRAGMA user_version = 1');
     const prior = repository.load()!;
     const priorRows = database.prepare('SELECT id, payload FROM categories ORDER BY rowid').all();
+    database.prepare('DELETE FROM categories WHERE id LIKE ?').run('system-category-%');
+    database.exec('DROP TABLE investmentDividends; PRAGMA user_version = 1');
 
     let inserted = 0;
     const failing = new BookRepository({ ...port, runSync: (sql, ...parameters) => {
@@ -518,7 +813,7 @@ test('category defaults migrate additively, preserve linked movements, and roll 
 
     repository.initialize();
     const migrated = repository.load()!;
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
     assert.deepEqual(migrated.movements, prior.movements);
     assert.deepEqual(migrated.audit, prior.audit);
     assert.deepEqual(migrated.requests, prior.requests);
@@ -538,7 +833,7 @@ test('project lifecycle migration marks legacy dates unknown and preserves the b
     book.projects = book.projects.map(({ id, name, description }) => ({ id, name, description }));
     repository.save(book, null);
     const prior = repository.load()!;
-    database.exec('PRAGMA user_version = 2');
+    database.exec('DROP TABLE investmentDividends; PRAGMA user_version = 2');
 
     let updates = 0;
     const failing = new BookRepository({ ...port, runSync: (sql, ...parameters) => {
@@ -551,10 +846,56 @@ test('project lifecycle migration marks legacy dates unknown and preserves the b
 
     repository.initialize();
     const migrated = repository.load()!;
-    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
     assert.deepEqual(migrated.projects.map((project) => [project.effectiveFrom, project.closedOn]), [[null, null], [null, null]]);
     assert.deepEqual(migrated.movements, prior.movements);
     assert.deepEqual(migrated.audit, prior.audit);
     assert.deepEqual(migrated.requests, prior.requests);
+  } finally { repository.close(); }
+});
+
+test('schema v3 upgrade adds the dividend table without changing prior rows or audit history', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const book = emptyBook('2026-10');
+    book.accounts = [{ id: 'migration-cash', name: 'Caixa sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 5000, eligible: true }];
+    book.assets = [{ id: 'migration-asset', name: 'Ativo sintético', marketUnitPriceMinor: 1200, valuedOn: '2026-10-10' }];
+    repository.save(book, null);
+    const prior = repository.load()!;
+    database.exec('DROP TABLE investmentDividends; PRAGMA user_version = 3');
+
+    repository.initialize();
+    const migrated = repository.load()!;
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
+    assert.deepEqual(migrated, prior);
+    assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
+    const dividendForeignKeys = database.prepare('PRAGMA foreign_key_list(investmentDividends)').all() as { table: string }[];
+    assert.deepEqual(new Set(dividendForeignKeys.map((row) => row.table)), new Set(['assets', 'accounts']));
+  } finally { repository.close(); }
+});
+
+test('failed v4 table creation rolls back its version and leaves legacy records intact', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const book = createDemoBook('2026-10', '2026-10-25');
+    repository.save(book, null);
+    const prior = repository.load()!;
+    // A colliding table forces the additive v4 migration to fail inside its transaction.
+    database.exec('PRAGMA user_version = 3');
+    assert.throws(() => repository.initialize());
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 3);
+    assert.equal(database.prepare("SELECT count(*) AS total FROM sqlite_master WHERE type = 'table' AND name = 'investmentDividends'").get()!.total, 1);
+    assert.deepEqual(repository.load(), prior);
+    const legacyMovement = database.prepare('SELECT payload FROM movements WHERE id = ?').get(book.movements[0]!.id)!.payload;
+    assert.deepEqual(JSON.parse(legacyMovement as string), book.movements[0]);
+    database.exec('DROP TABLE investmentDividends');
+    repository.initialize();
+    assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
+    assert.deepEqual(repository.load(), prior);
   } finally { repository.close(); }
 });

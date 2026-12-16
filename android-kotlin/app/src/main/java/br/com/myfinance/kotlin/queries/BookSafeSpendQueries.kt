@@ -20,10 +20,13 @@ object BookSafeSpendQueries {
         }.map { it.getString("id") }.toSet()
         fun eligible(movement: br.com.myfinance.domain.Movement): Boolean =
             if (movement.accountId != null) movement.accountId in eligibleAccountIds
-            else movement.flowKind != br.com.myfinance.domain.FlowKind.INVESTMENT
+            else movement.flowKind !in setOf(
+                br.com.myfinance.domain.FlowKind.INVESTMENT,
+                br.com.myfinance.domain.FlowKind.INVESTMENT_DIVIDEND,
+            )
 
         val horizon = when (preference(book, "safe-horizon") ?: "next-income") {
-            "next-income" -> BookMovementQueries.nextIncomeDate(book, asOf)
+            "next-income" -> BookMovementQueries.nextEligibleIncomeDate(book, asOf, eligibleAccountIds)
             "30-days" -> Recurrences.addDays(asOf, 30)
             "90-days" -> Recurrences.addDays(asOf, 90)
             else -> throw IllegalArgumentException("Horizonte do disponível inválido.")

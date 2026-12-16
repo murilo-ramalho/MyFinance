@@ -15,7 +15,9 @@ function planningScenario(name) {
   const forecast = { ...overdue, id: 'next', title: 'Previsão', direction: 'income', amountMinor: 1000, nature: 'forecast', plannedSettlementOn: '2026-10-20' };
   const later = { ...overdue, id: 'later', title: 'Obrigação', amountMinor: 600, plannedSettlementOn: '2026-10-25' };
   const transfer = { ...income, id: 'transfer', amountMinor: 300, flowKind: 'transfer' };
-  const records = [income, expense, overdue, forecast, later, transfer];
+  const receivedDividend = { ...income, id: 'received-dividend', amountMinor: 275, flowKind: 'investment-dividend' };
+  const forecastDividend = { ...forecast, id: 'forecast-dividend', amountMinor: 125, flowKind: 'investment-dividend' };
+  const records = [income, expense, overdue, forecast, later, transfer, receivedDividend, forecastDividend];
   if (name.startsWith('cash')) { const c = currentCashByType(records, name === 'cash' ? '2026-10' : '2026-09', '2026-10-15', { digital: 100, physical: 200 }); return `${c.digital},${c.physical}`; }
   if (name.startsWith('annual')) return projectAnnualIncome(records, name === 'annual' ? 2026 : 2025, '2026-10-15');
   const s = estimateSafeToSpend(records, { openingBalanceMinor: 1000, asOf: '2026-10-15', horizonDate: name === 'invalid-horizon' ? '2026-10-01' : '2026-10-31', protectedMinor: name === 'overflow' ? Number.MAX_SAFE_INTEGER : 500, cushionMinor: 200, scenario: name === 'expected' ? 'expected' : 'conservative' });

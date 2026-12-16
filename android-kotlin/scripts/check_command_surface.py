@@ -55,6 +55,7 @@ KOTLIN_METHODS = {
     "save-production-cost": "saveProductionCost",
     "save-asset": "saveInvestmentAsset",
     "trade": "recordInvestmentTrade",
+    "save-investment-dividend": "saveInvestmentDividend",
     "save-tool": "saveTool",
     "tool-use": "recordToolUse",
     "set-cushion": "setCushion",

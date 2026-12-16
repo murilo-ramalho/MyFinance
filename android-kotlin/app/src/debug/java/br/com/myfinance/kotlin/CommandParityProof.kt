@@ -21,6 +21,7 @@ import br.com.myfinance.kotlin.commands.CategoryInput
 import br.com.myfinance.kotlin.commands.CommandContext
 import br.com.myfinance.kotlin.commands.InvoicePaymentInput
 import br.com.myfinance.kotlin.commands.InvestmentTradeInput
+import br.com.myfinance.kotlin.commands.InvestmentDividendInput
 import br.com.myfinance.kotlin.commands.InvestmentTradeKind
 import br.com.myfinance.kotlin.commands.OperationInput
 import br.com.myfinance.kotlin.commands.OperationConfirmationInput
@@ -40,6 +41,7 @@ import br.com.myfinance.kotlin.commands.ToolInput
 import br.com.myfinance.kotlin.commands.TransferInput
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import br.com.myfinance.kotlin.commands.InvestmentAssetInput
+import net.zetetic.database.DatabaseErrorHandler
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
@@ -65,7 +67,12 @@ internal object CommandParityProof {
             db.restoreBook(fixture.getJSONObject("seedBook"), null)
             val service = BookCommandService(db)
             val steps = fixture.getJSONArray("steps")
-            require(steps.length() == 53) { "Expected 53 persisted positive command transitions." }
+            require(steps.length() == 54) { "Expected 54 persisted positive command transitions." }
+            verifySeriesWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
+            verifyOperationWriteRollbacks(service, db, file, sqlCipherKey, steps, onStage)
+            verifyPlanConversionWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
+            verifyOperationRevisionWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
+            verifyInvalidSeriesEndMonths(service, db, file, steps, onStage)
             for (index in 0 until steps.length()) {
                 val step = steps.getJSONObject(index)
                 val label = step.getString("label")
@@ -77,6 +84,16 @@ internal object CommandParityProof {
                     context = commandContext(step.getJSONObject("context")),
                 )
                 val persisted = db.loadBook() ?: throw IllegalStateException("SQLCipher book disappeared after $label.")
+                val request = findById(persisted.getJSONArray("requests"), commandContext(step.getJSONObject("context")).requestId)
+                    ?: throw IllegalStateException("SQLCipher request disappeared after $label.")
+                val requestContentDifference = firstDifference(
+                    comparableRequestContent(request.getString("content")),
+                    comparableRequestContent(step.getString("expectedRequestContent")),
+                    "request-content-$label",
+                )
+                if (requestContentDifference != null) throw IllegalStateException(
+                    "Kotlin/TypeScript idempotency payload diverged after step ${index + 1} ($label): $requestContentDifference",
+                )
                 val returnedComparable = normalizeRequestContents(returned)
                 val actualComparable = normalizeRequestContents(persisted)
                 val returnPersistenceDifference = firstDifference(actualComparable, returnedComparable, "returned-vs-sqlcipher-$label")
@@ -88,10 +105,14 @@ internal object CommandParityProof {
                 if (difference != null) throw IllegalStateException(
                     "Kotlin/TypeScript command result diverged at step ${index + 1} ($label): $difference",
                 )
+                verifyChangedRequestForStep(service, db, step, index, onStage)
             }
 
+            verifyDelayedExactRetries(service, db, steps, onStage)
+            verifyChangedRequestPayloads(service, db, steps, onStage)
+
             val negativeCases = fixture.getJSONArray("negativeCases")
-            require(negativeCases.length() == 43) { "Expected one negative command case for each FinanceCommand kind." }
+            require(negativeCases.length() == 44) { "Expected one negative command case for each FinanceCommand kind." }
             val rejectedKinds = mutableSetOf<String>()
             for (index in 0 until negativeCases.length()) {
                 val negative = negativeCases.getJSONObject(index)
@@ -112,7 +133,7 @@ internal object CommandParityProof {
                 val difference = firstDifference(after, before, "book-after-rejected-$kind")
                 check(difference == null) { "Rejected command changed SQLCipher state for $label: $difference" }
             }
-            check(rejectedKinds.size == 43) { "Negative command proof missed a FinanceCommand kind." }
+            check(rejectedKinds.size == 44) { "Negative command proof missed a FinanceCommand kind." }
         } finally {
             try { database?.close() } finally { SQLiteDatabase.deleteDatabase(file) }
         }
@@ -199,6 +220,7 @@ internal object CommandParityProof {
             "save-budget" -> service.saveBudget(budget(command.getJSONObject("budget")), context)
             "save-asset" -> service.saveInvestmentAsset(investmentAsset(command.getJSONObject("asset")), context)
             "trade" -> service.recordInvestmentTrade(investmentTrade(command.getJSONObject("trade")), context)
+            "save-investment-dividend" -> service.saveInvestmentDividend(investmentDividend(command.getJSONObject("dividend")), context)
             "close-project" -> service.closeProject(command.getString("projectId"), command.getString("closedOn"), context)
             "set-cushion" -> service.setCushion(command.getLong("amountMinor"), context)
             "set-profile-name" -> service.setProfileName(command.getString("name"), context)
@@ -213,6 +235,858 @@ internal object CommandParityProof {
         recordedAt = row.getString("recordedAt"),
         reason = nullableString(row, "reason"),
     )
+
+    private fun verifyDelayedExactRetries(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        for (index in 0 until steps.length()) {
+            val step = steps.getJSONObject(index)
+            val label = "${index + 1}-${step.getString("label")}"
+            onStage("command-idempotency-delayed-$label")
+            val before = database.loadBook()
+                ?: throw IllegalStateException("SQLCipher book disappeared before delayed retry $label.")
+            val returned = execute(
+                service,
+                database,
+                step.getJSONObject("command"),
+                commandContext(step.getJSONObject("context")),
+            )
+            val returnedDifference = firstDifference(returned, before, "delayed-retry-return-$label")
+            check(returnedDifference == null) {
+                "Delayed identical retry returned a different book for $label: $returnedDifference"
+            }
+            val after = database.loadBook()
+                ?: throw IllegalStateException("SQLCipher book disappeared after delayed retry $label.")
+            val persistedDifference = firstDifference(after, before, "delayed-retry-persisted-$label")
+            check(persistedDifference == null) {
+                "Delayed identical retry mutated SQLCipher state for $label: $persistedDifference"
+            }
+        }
+    }
+
+    private fun verifySeriesWriteRollback(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        file: File,
+        sqlCipherKey: ByteArray,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        val source = (0 until steps.length()).asSequence()
+            .map { steps.getJSONObject(it) }
+            .firstOrNull { it.getJSONObject("command").optString("kind") == "save-movement-series" }
+            ?: error("Missing save-movement-series fixture.")
+        val command = JSONObject(source.getJSONObject("command").toString())
+            .put("ruleId", "ct174-series-rollback-rule")
+        command.getJSONObject("movement")
+            .put("id", "ct174-series-rollback-movement")
+            .put("accountId", JSONObject.NULL)
+            .put("categoryId", JSONObject.NULL)
+            .put("cardId", JSONObject.NULL)
+            .put("paymentMethod", JSONObject.NULL)
+            .put("projectId", JSONObject.NULL)
+        val context = JSONObject(source.getJSONObject("context").toString())
+            .put("requestId", "ct174-series-rollback-request")
+        val before = database.loadBook() ?: error("SQLCipher seed book is missing before the series rollback proof.")
+        val beforeRevision = database.currentRevision()
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in sqlCipherKey.indices) {
+                val value = sqlCipherKey[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRawDatabase(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path,
+            rawKey,
+            null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> },
+            null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file,
+            File("${file.path}-journal"),
+            File("${file.path}-wal"),
+            File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+
+        var triggerCreated = false
+        try {
+            onStage("command-series-rollback-setup")
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL("""CREATE TRIGGER abort_ct174_series_rule BEFORE INSERT ON recurrenceRules
+                    WHEN NEW.id = 'ct174-series-rollback-rule' BEGIN SELECT RAISE(ABORT, 'synthetic series save failure'); END""".trimIndent())
+                triggerCreated = true
+            }
+
+            val beforeFailureFiles = encryptedFileSnapshot()
+            onStage("command-series-rollback-attempt")
+            val rejected = try {
+                execute(service, database, command, commandContext(context))
+                false
+            } catch (_: java.io.IOException) {
+                true
+            }
+            val after = database.loadBook() ?: error("SQLCipher book is missing after the series rollback proof.")
+            val afterFailureFiles = encryptedFileSnapshot()
+            val encryptedFilesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+            check(rejected
+                && encryptedFilesUnchanged
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("movements").length()).none {
+                    after.getJSONArray("movements").getJSONObject(it).optString("id") == "ct174-series-rollback-movement"
+                }
+                && (0 until after.getJSONArray("recurrenceRules").length()).none {
+                    after.getJSONArray("recurrenceRules").getJSONObject(it).optString("id") == "ct174-series-rollback-rule"
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == "ct174-series-rollback-request"
+                }) {
+                "Series write failure changed SQLCipher bytes, book state, revision, movement, rule or request."
+            }
+        } finally {
+            if (triggerCreated) {
+                openRawDatabase().use { rawDatabase ->
+                    rawDatabase.execSQL("DROP TRIGGER IF EXISTS abort_ct174_series_rule")
+                }
+            }
+            rawKey.fill(0)
+        }
+    }
+
+    private fun verifyInvalidSeriesEndMonths(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        file: File,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        val source = (0 until steps.length()).asSequence()
+            .map { steps.getJSONObject(it) }
+            .firstOrNull { it.getJSONObject("command").optString("kind") == "save-movement-series" }
+            ?: error("Missing save-movement-series fixture.")
+        val template = movement(source.getJSONObject("command").getJSONObject("movement"))
+        val anchorMonth = (template.occurredOn ?: template.expectedOn)
+            ?.substring(0, 4) ?: error("Movement series fixture is missing its anchor month.")
+        val context = commandContext(source.getJSONObject("context"))
+        val invalidMonths = listOf("$anchorMonth-00", "$anchorMonth-13", "0000-12")
+        val before = database.loadBook() ?: error("SQLCipher seed book is missing before invalid series month checks.")
+        val beforeRevision = database.currentRevision()
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file,
+            File("${file.path}-journal"),
+            File("${file.path}-wal"),
+            File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+
+        val beforeFiles = encryptedFileSnapshot()
+        invalidMonths.forEachIndexed { index, endMonth ->
+            val label = "${index + 1}-${endMonth.replace('-', '_')}"
+            onStage("command-series-invalid-end-month-$label")
+            val message = try {
+                service.saveMovementSeries(
+                    template.copy(id = "ct180-invalid-month-movement-$index"),
+                    endMonth,
+                    "ct180-invalid-month-rule-$index",
+                    context.copy(requestId = "ct180-invalid-month-request-$index"),
+                )
+                null
+            } catch (error: IllegalArgumentException) {
+                error.message
+            }
+            check(message == "Selecione o mês final da repetição.") {
+                "Kotlin did not reject invalid series end month $endMonth with the expected validation."
+            }
+            val after = database.loadBook()
+                ?: error("SQLCipher book disappeared after invalid series end month $endMonth.")
+            val difference = firstDifference(after, before, "invalid-series-end-month-$label")
+            check(difference == null && database.currentRevision() == beforeRevision) {
+                "Invalid series end month $endMonth changed SQLCipher state: $difference"
+            }
+        }
+        val afterFiles = encryptedFileSnapshot()
+        check(beforeFiles.keys == afterFiles.keys
+            && beforeFiles.all { (name, bytes) -> bytes.contentEquals(afterFiles[name]) }) {
+            "Invalid series end months changed SQLCipher database or sidecar bytes."
+        }
+    }
+
+    private fun verifyOperationWriteRollbacks(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        file: File,
+        sqlCipherKey: ByteArray,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        val sourceIndex = (0 until steps.length()).firstOrNull {
+            steps.getJSONObject(it).getJSONObject("command").optString("kind") == "create-operation"
+        } ?: error("Missing create-operation fixture.")
+        val source = steps.getJSONObject(sourceIndex)
+        val seed = database.loadBook() ?: error("SQLCipher seed book is missing before the installment rollback proof.")
+        for (index in 0 until sourceIndex) {
+            val preceding = steps.getJSONObject(index)
+            execute(service, database, preceding.getJSONObject("command"), commandContext(preceding.getJSONObject("context")))
+        }
+        val operationId = "ct176-installment-rollback-operation"
+        val installmentRequestId = "ct176-installment-rollback-request"
+        val command = JSONObject(source.getJSONObject("command").toString())
+        command.getJSONObject("operation").put("id", operationId)
+        val operationInput = command.getJSONObject("operation")
+        val installmentCount = operationInput.getInt("installmentCount")
+        check(installmentCount >= 2) {
+            "The create-operation rollback fixture must contain multiple installments."
+        }
+        check(operationInput.optLong("initialPaidMinor") > 0 && operationInput.optString("settledOn").isNotBlank()) {
+            "The create-operation rollback fixture must include an initial settlement."
+        }
+        val before = database.loadBook() ?: error("SQLCipher book is missing before the installment rollback attempt.")
+        val beforeRevision = database.currentRevision()
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in sqlCipherKey.indices) {
+                val value = sqlCipherKey[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRawDatabase(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path,
+            rawKey,
+            null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> },
+            null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file,
+            File("${file.path}-journal"),
+            File("${file.path}-wal"),
+            File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+
+        try {
+            onStage("command-operation-installment-rollback-setup")
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL("""CREATE TRIGGER abort_ct176_second_installment BEFORE INSERT ON obligations
+                    WHEN NEW.id = '$operationId:installment:2'
+                      AND EXISTS (SELECT 1 FROM obligations WHERE id = '$operationId:installment:1')
+                    BEGIN SELECT RAISE(ABORT, 'synthetic second installment failure'); END""".trimIndent())
+            }
+
+            val beforeFailureFiles = encryptedFileSnapshot()
+            onStage("command-operation-installment-rollback-attempt")
+            val installmentContext = JSONObject(source.getJSONObject("context").toString())
+                .put("requestId", installmentRequestId)
+            val failureMessage = try {
+                execute(service, database, command, commandContext(installmentContext))
+                null
+            } catch (error: java.io.IOException) {
+                error.message
+            }
+            val after = database.loadBook() ?: error("SQLCipher book is missing after the installment rollback proof.")
+            val afterFailureFiles = encryptedFileSnapshot()
+            val encryptedFilesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+            check(failureMessage == "Não foi possível salvar a operação; o livro anterior foi preservado."
+                && encryptedFilesUnchanged
+                && after.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("operations").length()).none {
+                    after.getJSONArray("operations").getJSONObject(it).optString("id") == operationId
+                }
+                && (0 until after.getJSONArray("obligations").length()).none {
+                    after.getJSONArray("obligations").getJSONObject(it).optString("operationId") == operationId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == installmentRequestId
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == installmentRequestId
+                }) {
+                "Second installment failure changed SQLCipher bytes, book state, revision, operation, obligations, audit or request."
+            }
+
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL("DROP TRIGGER IF EXISTS abort_ct176_second_installment")
+            }
+
+            val settlementRequestId = "ct177-initial-settlement-rollback-request"
+            val initialSettlementId = "$operationId:initial:1"
+            onStage("command-operation-initial-settlement-rollback-setup")
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL("""CREATE TRIGGER abort_ct177_initial_settlement BEFORE INSERT ON settlements
+                    WHEN NEW.id = '$initialSettlementId'
+                      AND EXISTS (SELECT 1 FROM operations WHERE id = '$operationId')
+                      AND (SELECT COUNT(*) FROM obligations WHERE operationId = '$operationId') = $installmentCount
+                    BEGIN SELECT RAISE(ABORT, 'synthetic initial settlement failure'); END""".trimIndent())
+            }
+            val beforeSettlementFailureFiles = encryptedFileSnapshot()
+            onStage("command-operation-initial-settlement-rollback-attempt")
+            val settlementContext = JSONObject(source.getJSONObject("context").toString())
+                .put("requestId", settlementRequestId)
+            val settlementFailureMessage = try {
+                execute(service, database, command, commandContext(settlementContext))
+                null
+            } catch (error: java.io.IOException) {
+                error.message
+            }
+            val afterSettlementFailure = database.loadBook()
+                ?: error("SQLCipher book is missing after the initial settlement rollback proof.")
+            val afterSettlementFailureFiles = encryptedFileSnapshot()
+            val settlementFailureFilesUnchanged = beforeSettlementFailureFiles.keys == afterSettlementFailureFiles.keys
+                && beforeSettlementFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterSettlementFailureFiles[name]) }
+            check(settlementFailureMessage == "Não foi possível salvar a operação; o livro anterior foi preservado."
+                && settlementFailureFilesUnchanged
+                && afterSettlementFailure.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until afterSettlementFailure.getJSONArray("operations").length()).none {
+                    afterSettlementFailure.getJSONArray("operations").getJSONObject(it).optString("id") == operationId
+                }
+                && (0 until afterSettlementFailure.getJSONArray("obligations").length()).none {
+                    afterSettlementFailure.getJSONArray("obligations").getJSONObject(it).optString("operationId") == operationId
+                }
+                && (0 until afterSettlementFailure.getJSONArray("settlements").length()).none {
+                    afterSettlementFailure.getJSONArray("settlements").getJSONObject(it).optString("obligationId")
+                        .startsWith("$operationId:installment:")
+                }
+                && (0 until afterSettlementFailure.getJSONArray("requests").length()).none {
+                    afterSettlementFailure.getJSONArray("requests").getJSONObject(it).optString("id") == settlementRequestId
+                }
+                && (0 until afterSettlementFailure.getJSONArray("audit").length()).none {
+                    afterSettlementFailure.getJSONArray("audit").getJSONObject(it).optString("requestId") == settlementRequestId
+                }) {
+                "Initial settlement failure changed SQLCipher bytes, book state, revision, operation, obligations, settlements, audit or request."
+            }
+        } finally {
+            try {
+                openRawDatabase().use { rawDatabase ->
+                    rawDatabase.execSQL("DROP TRIGGER IF EXISTS abort_ct176_second_installment")
+                    rawDatabase.execSQL("DROP TRIGGER IF EXISTS abort_ct177_initial_settlement")
+                }
+            } finally {
+                rawKey.fill(0)
+                database.restoreBook(seed, database.currentRevision())
+            }
+        }
+    }
+
+    private fun verifyPlanConversionWriteRollback(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        file: File,
+        sqlCipherKey: ByteArray,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        val sourceIndex = (0 until steps.length()).firstOrNull {
+            steps.getJSONObject(it).getJSONObject("command").optString("kind") == "convert-plan"
+        } ?: error("Missing convert-plan fixture.")
+        val source = steps.getJSONObject(sourceIndex)
+        val planId = source.getJSONObject("command").getString("planId")
+        val operationId = "ct178-plan-conversion-operation"
+        val requestId = "ct178-plan-conversion-request"
+        val seed = database.loadBook() ?: error("SQLCipher seed book is missing before the plan conversion proof.")
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in sqlCipherKey.indices) {
+                val value = sqlCipherKey[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRawDatabase(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path,
+            rawKey,
+            null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> },
+            null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file,
+            File("${file.path}-journal"),
+            File("${file.path}-wal"),
+            File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+
+        var triggerCreated = false
+        try {
+            for (index in 0 until sourceIndex) {
+                val preceding = steps.getJSONObject(index)
+                execute(service, database, preceding.getJSONObject("command"), commandContext(preceding.getJSONObject("context")))
+            }
+            val before = database.loadBook() ?: error("SQLCipher book is missing before the plan conversion attempt.")
+            val beforeRevision = database.currentRevision()
+            val planBefore = findById(before.getJSONArray("plans"), planId)
+                ?: error("Plan conversion fixture disappeared before the rollback proof.")
+            check(nullableString(planBefore, "convertedOperationId") == null) {
+                "Plan conversion fixture must still be unconverted before the rollback proof."
+            }
+            val command = JSONObject(source.getJSONObject("command").toString())
+            command.getJSONObject("operation").put("id", operationId)
+            val context = JSONObject(source.getJSONObject("context").toString()).put("requestId", requestId)
+
+            onStage("command-plan-conversion-rollback-setup")
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL("""CREATE TRIGGER abort_ct178_plan_conversion BEFORE INSERT ON plans
+                    WHEN NEW.id = '$planId'
+                      AND json_extract(NEW.payload, '$.convertedOperationId') = '$operationId'
+                      AND EXISTS (SELECT 1 FROM operations WHERE id = '$operationId')
+                      AND EXISTS (SELECT 1 FROM obligations WHERE operationId = '$operationId')
+                    BEGIN SELECT RAISE(ABORT, 'synthetic plan conversion failure'); END""".trimIndent())
+                triggerCreated = true
+            }
+
+            val beforeFailureFiles = encryptedFileSnapshot()
+            onStage("command-plan-conversion-rollback-attempt")
+            val failureMessage = try {
+                execute(service, database, command, commandContext(context))
+                null
+            } catch (error: java.io.IOException) {
+                error.message
+            }
+            val after = database.loadBook() ?: error("SQLCipher book is missing after the plan conversion rollback proof.")
+            val afterFailureFiles = encryptedFileSnapshot()
+            val encryptedFilesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+            val planAfter = findById(after.getJSONArray("plans"), planId)
+                ?: error("Plan disappeared after the conversion rollback proof.")
+            check(failureMessage == "Não foi possível salvar a operação; o livro anterior foi preservado."
+                && encryptedFilesUnchanged
+                && after.toString() == before.toString()
+                && planAfter.toString() == planBefore.toString()
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("operations").length()).none {
+                    after.getJSONArray("operations").getJSONObject(it).optString("id") == operationId
+                }
+                && (0 until after.getJSONArray("obligations").length()).none {
+                    after.getJSONArray("obligations").getJSONObject(it).optString("operationId") == operationId
+                }
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }) {
+                "Plan conversion failure changed SQLCipher bytes, book state, plan, revision, operation, obligations, audit or request."
+            }
+        } finally {
+            try {
+                if (triggerCreated) {
+                    openRawDatabase().use { rawDatabase ->
+                        rawDatabase.execSQL("DROP TRIGGER IF EXISTS abort_ct178_plan_conversion")
+                    }
+                }
+            } finally {
+                rawKey.fill(0)
+                database.restoreBook(seed, database.currentRevision())
+            }
+        }
+    }
+
+    private fun verifyOperationRevisionWriteRollback(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        file: File,
+        sqlCipherKey: ByteArray,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        val sourceIndex = (0 until steps.length()).firstOrNull {
+            steps.getJSONObject(it).getJSONObject("command").optString("kind") == "revise-operation"
+        } ?: error("Missing revise-operation fixture.")
+        val source = steps.getJSONObject(sourceIndex)
+        val operationId = source.getJSONObject("command").getString("operationId")
+        val requestId = "ct179-operation-revision-request"
+        val seed = database.loadBook() ?: error("SQLCipher seed book is missing before the operation revision proof.")
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in sqlCipherKey.indices) {
+                val value = sqlCipherKey[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRawDatabase(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path,
+            rawKey,
+            null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> },
+            null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file,
+            File("${file.path}-journal"),
+            File("${file.path}-wal"),
+            File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+
+        var triggerCreated = false
+        try {
+            for (index in 0 until sourceIndex) {
+                val preceding = steps.getJSONObject(index)
+                execute(service, database, preceding.getJSONObject("command"), commandContext(preceding.getJSONObject("context")))
+            }
+            val before = database.loadBook() ?: error("SQLCipher book is missing before operation revision.")
+            val beforeRevision = database.currentRevision()
+            val operationBefore = findById(before.getJSONArray("operations"), operationId)
+                ?: error("Operation revision fixture disappeared before the rollback proof.")
+            val obligationsBefore = (0 until before.getJSONArray("obligations").length())
+                .map { before.getJSONArray("obligations").getJSONObject(it) }
+                .filter { it.optString("operationId") == operationId }
+                .sortedBy { it.optInt("position") }
+            val revisedAmount = source.getJSONObject("command").getLong("amountMinor")
+            check(obligationsBefore.size >= 2 && revisedAmount % obligationsBefore.size == 0L) {
+                "Operation revision fixture must have multiple equally revised obligations."
+            }
+            val revisedInstallmentAmount = revisedAmount / obligationsBefore.size
+            val secondInstallmentId = "${operationId}:installment:2"
+            val command = JSONObject(source.getJSONObject("command").toString())
+            val context = JSONObject(source.getJSONObject("context").toString()).put("requestId", requestId)
+
+            onStage("command-operation-revision-rollback-setup")
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL("""CREATE TRIGGER abort_ct179_second_revised_installment BEFORE INSERT ON obligations
+                    WHEN NEW.id = '$secondInstallmentId'
+                      AND json_extract(NEW.payload, '$.amountMinor') = $revisedInstallmentAmount
+                      AND EXISTS (SELECT 1 FROM obligations WHERE id = '${operationId}:installment:1'
+                        AND json_extract(payload, '$.amountMinor') = $revisedInstallmentAmount)
+                    BEGIN SELECT RAISE(ABORT, 'synthetic operation revision failure'); END""".trimIndent())
+                triggerCreated = true
+            }
+
+            val beforeFailureFiles = encryptedFileSnapshot()
+            onStage("command-operation-revision-rollback-attempt")
+            val failureMessage = try {
+                execute(service, database, command, commandContext(context))
+                null
+            } catch (error: java.io.IOException) {
+                error.message
+            }
+            val after = database.loadBook() ?: error("SQLCipher book is missing after operation revision rollback.")
+            val afterFailureFiles = encryptedFileSnapshot()
+            val encryptedFilesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+            val operationAfter = findById(after.getJSONArray("operations"), operationId)
+                ?: error("Operation disappeared after the revision rollback proof.")
+            val obligationsAfter = (0 until after.getJSONArray("obligations").length())
+                .map { after.getJSONArray("obligations").getJSONObject(it) }
+                .filter { it.optString("operationId") == operationId }
+                .sortedBy { it.optInt("position") }
+            check(failureMessage == "Não foi possível salvar a ação de operação; o livro anterior foi preservado."
+                && encryptedFilesUnchanged
+                && after.toString() == before.toString()
+                && operationAfter.toString() == operationBefore.toString()
+                && obligationsAfter.map(JSONObject::toString) == obligationsBefore.map(JSONObject::toString)
+                && database.currentRevision() == beforeRevision
+                && (0 until after.getJSONArray("requests").length()).none {
+                    after.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                }
+                && (0 until after.getJSONArray("audit").length()).none {
+                    after.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }) {
+                "Operation revision failure changed SQLCipher bytes, operation, installments, payments, audit or request."
+            }
+        } finally {
+            try {
+                if (triggerCreated) {
+                    openRawDatabase().use { rawDatabase ->
+                        rawDatabase.execSQL("DROP TRIGGER IF EXISTS abort_ct179_second_revised_installment")
+                    }
+                }
+            } finally {
+                rawKey.fill(0)
+                database.restoreBook(seed, database.currentRevision())
+            }
+        }
+    }
+
+    private fun verifyChangedRequestPayloads(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        steps: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        fun rejectAlteredRequest(
+            label: String,
+            kind: String,
+            matches: (JSONObject) -> Boolean,
+            alter: (JSONObject) -> Unit,
+        ) {
+            val step = (0 until steps.length()).map { steps.getJSONObject(it) }.firstOrNull { candidate ->
+                val command = candidate.getJSONObject("command")
+                command.optString("kind") == kind && matches(command)
+            } ?: throw IllegalStateException("Missing idempotency fixture for $label.")
+            val changedCommand = JSONObject(step.getJSONObject("command").toString())
+            alter(changedCommand)
+            onStage("command-idempotency-$label")
+            val context = commandContext(step.getJSONObject("context"))
+            val before = database.loadBook() ?: throw IllegalStateException("SQLCipher book disappeared before $label.")
+            var rejectionMessage: String? = null
+            try {
+                execute(service, database, changedCommand, context)
+            } catch (error: IllegalArgumentException) {
+                rejectionMessage = error.message
+            }
+            check(rejectionMessage == "Solicitação repetida com conteúdo diferente.") {
+                "Kotlin did not reject changed content through the idempotency guard for $label: $rejectionMessage"
+            }
+            val after = database.loadBook() ?: throw IllegalStateException("SQLCipher book disappeared after $label.")
+            val difference = firstDifference(after, before, "book-after-changed-request-$label")
+            check(difference == null) { "Changed request mutated SQLCipher state for $label: $difference" }
+        }
+
+        fun nextDate(date: String): String = java.time.LocalDate.parse(date).plusDays(1).toString()
+
+        val nullableOperationStep = (0 until steps.length()).map { steps.getJSONObject(it) }.firstOrNull { candidate ->
+            val command = candidate.getJSONObject("command")
+            command.optString("kind") == "create-operation"
+                && command.getJSONObject("operation").optString("id") == "parity-operation"
+        } ?: throw IllegalStateException("Missing nullable-operation replay fixture.")
+        val importedRequestBook = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared before nullable-operation replay.")
+        val importedRequest = findById(
+            importedRequestBook.getJSONArray("requests"),
+            commandContext(nullableOperationStep.getJSONObject("context")).requestId,
+        ) ?: throw IllegalStateException("Nullable-operation request disappeared before replay.")
+        importedRequest.put("content", nullableOperationStep.getString("expectedRequestContent"))
+        val revision = database.currentRevision()
+            ?: throw IllegalStateException("SQLCipher revision disappeared before nullable-operation replay.")
+        database.restoreBook(importedRequestBook, revision)
+        onStage("command-idempotency-typescript-null-replay")
+        val beforeNullableReplay = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared before nullable-operation retry.")
+        val returnedNullableReplay = execute(
+            service,
+            database,
+            nullableOperationStep.getJSONObject("command"),
+            commandContext(nullableOperationStep.getJSONObject("context")),
+        )
+        val nullableReplayDifference = firstDifference(returnedNullableReplay, beforeNullableReplay, "typescript-null-request-replay")
+        check(nullableReplayDifference == null) {
+            "Kotlin did not accept the equivalent TypeScript request payload: $nullableReplayDifference"
+        }
+
+        rejectAlteredRequest("create-operation", "create-operation",
+            matches = { it.getJSONObject("operation").optString("id") == "parity-forecast" },
+            alter = { command ->
+                val operation = command.getJSONObject("operation")
+                operation.put("dueOn", nextDate(operation.getString("dueOn")))
+            })
+        rejectAlteredRequest("convert-plan", "convert-plan", matches = { true }, alter = { command ->
+            val operation = command.getJSONObject("operation")
+            operation.put("dueOn", nextDate(operation.getString("dueOn")))
+        })
+        rejectAlteredRequest("purchase-stock", "purchase-stock", matches = { true }, alter = { command ->
+            val operation = command.getJSONObject("operation")
+            operation.put("dueOn", nextDate(operation.getString("dueOn")))
+        })
+        rejectAlteredRequest("consume-stock", "consume-stock", matches = { true }, alter = { command ->
+            command.put("quantity", command.getLong("quantity") + 1)
+        })
+        rejectAlteredRequest("save-budget", "save-budget", matches = { true }, alter = { command ->
+            val budget = command.getJSONObject("budget")
+            budget.put("baselineMinor", budget.getLong("baselineMinor") + 1)
+        })
+        rejectAlteredRequest("cancel-recurrence", "cancel-recurrence", matches = { true }, alter = { command ->
+            command.put("from", nextDate(command.getString("from")))
+        })
+
+        val projectSeriesStep = (0 until steps.length()).map { steps.getJSONObject(it) }.firstOrNull { candidate ->
+            val command = candidate.getJSONObject("command")
+            command.optString("kind") == "save-movement-series"
+                && !command.getJSONObject("movement").isNull("projectId")
+        } ?: throw IllegalStateException("Missing project-linked series retry fixture.")
+        val seriesCommand = projectSeriesStep.getJSONObject("command")
+        val projectId = seriesCommand.getJSONObject("movement").getString("projectId")
+        val beforeClosedProjectRetry = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared before the closed-project series retry.")
+        val closedProject = findById(beforeClosedProjectRetry.getJSONArray("projects"), projectId)
+            ?: throw IllegalStateException("Project disappeared before the closed-project series retry.")
+        check(nullableString(closedProject, "closedOn") != null) {
+            "The delayed series retry fixture must run after its project has been closed."
+        }
+        onStage("command-idempotency-series-after-project-close")
+        val returnedClosedProjectRetry = execute(
+            service,
+            database,
+            seriesCommand,
+            commandContext(projectSeriesStep.getJSONObject("context")),
+        )
+        val returnedClosedProjectDifference = firstDifference(
+            returnedClosedProjectRetry,
+            beforeClosedProjectRetry,
+            "closed-project-series-retry-return",
+        )
+        check(returnedClosedProjectDifference == null) {
+            "Delayed idempotent series retry changed its returned book: $returnedClosedProjectDifference"
+        }
+        val afterClosedProjectRetry = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared after the closed-project series retry.")
+        val closedProjectRetryDifference = firstDifference(
+            afterClosedProjectRetry,
+            beforeClosedProjectRetry,
+            "closed-project-series-retry-persisted",
+        )
+        check(closedProjectRetryDifference == null) {
+            "Delayed idempotent series retry mutated SQLCipher state: $closedProjectRetryDifference"
+        }
+
+        val newClosedProjectSeries = JSONObject(seriesCommand.toString())
+            .put("ruleId", "parity-closed-project-new-series")
+        newClosedProjectSeries.getJSONObject("movement").put("id", "parity-closed-project-new-movement")
+        val beforeClosedRangeRejection = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared before closed-project range rejection.")
+        onStage("project-series-new-after-close-rejected")
+        var closedRangeRejection: String? = null
+        try {
+            execute(
+                service,
+                database,
+                newClosedProjectSeries,
+                CommandContext(
+                    requestId = "command-negative-closed-project-series",
+                    today = "2026-12-31",
+                    recordedAt = "2026-12-31T10:00:00.000Z",
+                    reason = null,
+                ),
+            )
+        } catch (error: IllegalArgumentException) {
+            closedRangeRejection = error.message
+        }
+        check(closedRangeRejection == "A data do evento está fora da vigência do projeto.") {
+            "New series outside closed project validity was not rejected by its range check: $closedRangeRejection"
+        }
+        val afterClosedRangeRejection = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared after closed-project range rejection.")
+        val closedRangeDifference = firstDifference(
+            afterClosedRangeRejection,
+            beforeClosedRangeRejection,
+            "book-after-closed-project-series-rejection",
+        )
+        check(closedRangeDifference == null) {
+            "Rejected out-of-range series changed SQLCipher state: $closedRangeDifference"
+        }
+
+    }
+
+    private fun verifyChangedRequestForStep(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        step: JSONObject,
+        index: Int,
+        onStage: (String) -> Unit,
+    ) {
+        val label = "${index + 1}-${step.getString("label")}"
+        onStage("command-idempotency-replay-$label")
+        val original = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared before changed retry $label.")
+
+        onStage("command-idempotency-exact-$label")
+        val exactRetryResult = execute(
+            service,
+            database,
+            step.getJSONObject("command"),
+            commandContext(step.getJSONObject("context")),
+        )
+        val exactRetryResultDifference = firstDifference(exactRetryResult, original, "book-after-exact-retry-$label")
+        check(exactRetryResultDifference == null) {
+            "Identical retry returned a different SQLCipher book for $label: $exactRetryResultDifference"
+        }
+        val exactRetryPersisted = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared after identical retry $label.")
+        val exactRetryPersistenceDifference = firstDifference(exactRetryPersisted, original, "persisted-after-exact-retry-$label")
+        check(exactRetryPersistenceDifference == null) {
+            "Identical retry mutated SQLCipher state for $label: $exactRetryPersistenceDifference"
+        }
+
+        val tampered = JSONObject(original.toString())
+        val expectedContent = JSONObject(step.getString("expectedRequestContent"))
+        check(mutateFirstCommandScalar(expectedContent.getJSONObject("command"))) {
+            "Could not mutate a command input for idempotency case $label."
+        }
+        val requestId = commandContext(step.getJSONObject("context")).requestId
+        val request = findById(tampered.getJSONArray("requests"), requestId)
+            ?: throw IllegalStateException("SQLCipher request disappeared before idempotency case $label.")
+        request.put("content", expectedContent.toString())
+        val revision = database.currentRevision()
+            ?: throw IllegalStateException("SQLCipher revision disappeared before changed retry $label.")
+        database.restoreBook(tampered, revision)
+
+        val before = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared before changed retry $label.")
+        var rejectionMessage: String? = null
+        try {
+            execute(service, database, step.getJSONObject("command"), commandContext(step.getJSONObject("context")))
+        } catch (error: IllegalArgumentException) {
+            rejectionMessage = error.message
+        }
+        check(rejectionMessage == "Solicitação repetida com conteúdo diferente.") {
+            "Changed retry was not rejected by the idempotency guard for $label: $rejectionMessage"
+        }
+        val after = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared after changed retry $label.")
+        val difference = firstDifference(after, before, "book-after-changed-retry-$label")
+        check(difference == null) { "Changed retry mutated SQLCipher state for $label: $difference" }
+
+        database.restoreBook(original, revision)
+        val restored = database.loadBook()
+            ?: throw IllegalStateException("SQLCipher book disappeared after restoring idempotency fixture $label.")
+        val restoreDifference = firstDifference(restored, original, "book-restored-after-changed-retry-$label")
+        check(restoreDifference == null) { "Idempotency fixture was not restored after $label: $restoreDifference" }
+    }
+
+    private fun mutateFirstCommandScalar(value: Any?): Boolean {
+        return when (value) {
+            is JSONObject -> {
+                val keys = value.keys().asSequence().filterNot { it == "kind" }.toList()
+                for (key in keys) {
+                    val child = value.get(key)
+                    if (child is JSONObject || child is JSONArray) {
+                        if (mutateFirstCommandScalar(child)) return true
+                    } else if (child != JSONObject.NULL) {
+                        val changed: Any = when (child) {
+                            is String -> "$child-changed"
+                            is Number -> java.math.BigDecimal(child.toString()).add(java.math.BigDecimal.ONE)
+                            is Boolean -> !child
+                            else -> continue
+                        }
+                        value.put(key, changed)
+                        return true
+                    }
+                }
+                false
+            }
+            is JSONArray -> {
+                for (index in 0 until value.length()) {
+                    if (mutateFirstCommandScalar(value.get(index))) return true
+                }
+                false
+            }
+            else -> false
+        }
+    }
 
     private fun movement(row: JSONObject) = Movement(
         id = row.getString("id"), title = row.getString("title"),
@@ -345,6 +1219,9 @@ internal object CommandParityProof {
     private fun investmentAsset(row: JSONObject) = InvestmentAssetInput(
         id = row.getString("id"), name = row.getString("name"),
         marketUnitPriceMinor = row.getLong("marketUnitPriceMinor"), valuedOn = row.getString("valuedOn"),
+        estimatedDividendPerUnitMinor = if (row.has("estimatedDividendPerUnitMinor") && !row.isNull("estimatedDividendPerUnitMinor")) row.getLong("estimatedDividendPerUnitMinor") else null,
+        dividendPeriodMonths = if (row.has("dividendPeriodMonths") && !row.isNull("dividendPeriodMonths")) row.getLong("dividendPeriodMonths") else null,
+        nextDividendOn = nullableString(row, "nextDividendOn"),
     )
 
     private fun investmentTrade(row: JSONObject) = InvestmentTradeInput(
@@ -353,6 +1230,11 @@ internal object CommandParityProof {
         quantity = row.getLong("quantity"), amountMinor = row.getLong("amountMinor"),
         costBasisMinor = row.getLong("costBasisMinor"), accountId = row.getString("accountId"),
         occurredOn = row.getString("occurredOn"),
+    )
+
+    private fun investmentDividend(row: JSONObject) = InvestmentDividendInput(
+        id = row.getString("id"), assetId = row.getString("assetId"), amountMinor = row.getLong("amountMinor"),
+        receivedOn = row.getString("receivedOn"), expectedOn = nullableString(row, "expectedOn"), accountId = row.getString("accountId"),
     )
 
     private fun recurrenceRule(row: JSONObject): RecurrenceRule {
@@ -392,7 +1274,7 @@ internal object CommandParityProof {
 
     private fun budget(row: JSONObject) = BudgetInput(
         id = row.getString("id"), categoryId = row.getString("categoryId"), month = row.getString("month"),
-        amountMinor = row.getLong("amountMinor"),
+        amountMinor = row.getLong("amountMinor"), baselineMinor = row.getLong("baselineMinor"),
     )
 
     private fun normalizeRequestContents(book: JSONObject): JSONObject = JSONObject(book.toString()).apply {
@@ -400,6 +1282,18 @@ internal object CommandParityProof {
         for (index in 0 until requests.length()) {
             requests.getJSONObject(index).put("content", NORMALIZED_REQUEST_CONTENT)
         }
+    }
+
+    private fun comparableRequestContent(content: String): JSONObject {
+        val normalized = JSONObject(content)
+        val command = normalized.optJSONObject("command") ?: return normalized
+        if (command.optString("kind") !in setOf("create-operation", "convert-plan", "purchase-stock")) return normalized
+        val operation = command.optJSONObject("operation") ?: return normalized
+        // Kotlin nullable inputs cannot distinguish an omitted optional field from explicit null.
+        listOf("occurredTime", "settledOn", "settledTime").forEach { field ->
+            if (operation.has(field) && operation.isNull(field)) operation.remove(field)
+        }
+        return normalized
     }
 
     private fun canonical(value: Any?): String = when (value) {

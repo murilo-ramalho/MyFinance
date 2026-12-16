@@ -28,7 +28,7 @@ export interface Movement {
   operationId?: string;
   recurrenceKey?: string;
   obligationId?: string;
-  flowKind?: 'external' | 'transfer' | 'investment' | 'refund';
+  flowKind?: 'external' | 'transfer' | 'investment' | 'refund' | 'investment-dividend';
   /** Date of the economic event; null while a future event has not happened. */
   occurredOn: CivilDate | null;
   /** Expected event date, kept separate from its expected cash date. */

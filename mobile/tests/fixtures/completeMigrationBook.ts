@@ -125,6 +125,7 @@ export function createCompleteMigrationBook(month: YearMonth, today: CivilDate):
   } });
   apply({ kind: 'save-asset', asset: {
     id: 'migration-asset', name: 'Ativo sintético', marketUnitPriceMinor: 1200, valuedOn: eventDate,
+    estimatedDividendPerUnitMinor: 45, dividendPeriodMonths: 3, nextDividendOn: '2027-03-10',
   } });
   apply({ kind: 'trade', trade: {
     id: 'migration-investment-trade', assetId: 'migration-asset', kind: 'buy', quantity: 2000000,
@@ -133,6 +134,10 @@ export function createCompleteMigrationBook(month: YearMonth, today: CivilDate):
   apply({ kind: 'trade', trade: {
     id: 'migration-investment-sale', assetId: 'migration-asset', kind: 'sell', quantity: 500000,
     amountMinor: 600, costBasisMinor: 250, accountId: 'digital', occurredOn: today,
+  } });
+  apply({ kind: 'save-investment-dividend', dividend: {
+    id: 'migration-dividend-received', assetId: 'migration-asset', amountMinor: 375,
+    receivedOn: today, expectedOn: eventDate, accountId: 'digital',
   } });
   apply({ kind: 'create-operation', operation: operation('migration-tool-purchase', 3000, {
     projectId: 'printer-3d',

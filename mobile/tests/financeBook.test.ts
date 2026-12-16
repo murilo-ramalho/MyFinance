@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { categoriesWithDefaults, emptyBook, type CommandContext, type FinanceBook, type FinanceCommand, type OperationInput } from '../src/domain/book.ts';
 import { applyFinanceCommand, validateBook } from '../src/domain/bookCommands.ts';
-import { accountBalance, acquisitionSimulationPreview, assetPosition, bookMovements, budgetSummary, dailyCashForecast, eligibleMovements, financialPosition, forecastHorizon, historicalMonthSummary, invoiceSummary, monthEnd, productionSummary, protectedMinor, remainingMinor, simulateAcquisition, stockPosition, toolCostPerUse } from '../src/domain/bookSelectors.ts';
+import { FinanceStore } from '../src/application/financeStore.ts';
+import { accountBalance, acquisitionSimulationPreview, assertBookAmounts, assetPosition, bookMovements, budgetSummary, dailyCashForecast, eligibleMovements, financialPosition, forecastHorizon, historicalMonthSummary, invoiceSummary, monthEnd, productionSummary, protectedMinor, remainingMinor, simulateAcquisition, stockPosition, toolCostPerUse } from '../src/domain/bookSelectors.ts';
 import { allocateMinor, formatQuantity, parseQuantity, roundRatio } from '../src/domain/exact.ts';
 import { expandRecurrence, type RecurrenceRule } from '../src/domain/recurrences.ts';
-import { currentCashByType, summarizeMonth } from '../src/domain/movements.ts';
+import { currentCashByType, summarizeMonth, type Movement } from '../src/domain/movements.ts';
 
 function initial(): FinanceBook {
   const book = emptyBook('2026-10');
@@ -144,6 +145,150 @@ test('an accountless ledger derives historical cash and future projections only 
   assert.equal(financialPosition(book, '2026-10-20').cashMinor, 7500);
   assert.equal(eligibleMovements(book, records).length, 3);
   assert.equal(records.find((entry) => entry.id === 'future')?.plannedSettlementOn, '2026-11-15');
+});
+
+test('monthly cash summaries preserve the safe integer boundary and reject overflow', () => {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const movement = (id: string, direction: 'income' | 'expense', amountMinor: number, date: '2026-10-01' | '2026-10-02') => ({
+    id, title: id, currency: 'BRL' as const, direction, moneyType: 'digital' as const, amountMinor,
+    nature: 'realized' as const, occurredOn: date, expectedOn: date, settledOn: date, plannedSettlementOn: null,
+    cardId: null, projectId: null, categoryId: null,
+  });
+
+  const exact = summarizeMonth([
+    movement('boundary-a', 'income', maximum - 1, '2026-10-01'),
+    movement('boundary-b', 'income', 1, '2026-10-01'),
+  ], '2026-10', 0);
+  assert.equal(exact.inflowMinor, maximum);
+  assert.equal(exact.closingBalanceMinor, maximum);
+
+  const balanced = summarizeMonth([
+    movement('boundary-in', 'income', maximum, '2026-10-01'),
+    movement('boundary-out', 'expense', maximum, '2026-10-01'),
+  ], '2026-10', 0);
+  assert.equal(balanced.inflowMinor, maximum);
+  assert.equal(balanced.outflowMinor, maximum);
+  assert.equal(balanced.closingBalanceMinor, 0);
+  assert.equal(balanced.lowestBalanceMinor, 0);
+
+  const negativeBoundary = summarizeMonth([
+    movement('negative-boundary', 'expense', maximum, '2026-10-01'),
+  ], '2026-10', 0);
+  assert.equal(negativeBoundary.outflowMinor, maximum);
+  assert.equal(negativeBoundary.closingBalanceMinor, -maximum);
+  assert.equal(negativeBoundary.lowestBalanceMinor, -maximum);
+
+  assert.throws(() => summarizeMonth([
+    movement('daily-overflow-a', 'income', maximum, '2026-10-01'),
+    movement('daily-overflow-b', 'income', 1, '2026-10-01'),
+  ], '2026-10', 0), RangeError);
+  assert.throws(() => summarizeMonth([
+    movement('monthly-overflow-a', 'income', maximum, '2026-10-01'),
+    movement('monthly-overflow-b', 'income', 1, '2026-10-02'),
+  ], '2026-10', 0), RangeError);
+  assert.throws(() => summarizeMonth([
+    movement('daily-negative-overflow-a', 'expense', maximum, '2026-10-01'),
+    movement('daily-negative-overflow-b', 'expense', 1, '2026-10-01'),
+  ], '2026-10', 0), RangeError);
+  assert.throws(() => summarizeMonth([
+    movement('monthly-negative-overflow-a', 'expense', maximum, '2026-10-01'),
+    movement('monthly-negative-overflow-b', 'expense', 1, '2026-10-02'),
+  ], '2026-10', 0), RangeError);
+  assert.throws(() => summarizeMonth([
+    movement('positive-closing-overflow', 'income', maximum, '2026-10-01'),
+  ], '2026-10', 1), RangeError);
+  assert.throws(() => summarizeMonth([
+    movement('negative-closing-overflow', 'expense', maximum, '2026-10-01'),
+  ], '2026-10', -1), RangeError);
+});
+
+test('cash account consolidation preserves exact positive and negative safe limits', () => {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const account = (id: string, openingMinor: number) => ({ id, name: id, currency: 'BRL' as const,
+    kind: 'cash' as const, moneyType: 'digital' as const, openingOn: '2026-10-01' as const, openingMinor, eligible: true });
+
+  const positive = emptyBook('2026-10');
+  positive.accounts = [account('positive-a', maximum - 1), account('positive-b', 1)];
+  assert.equal(financialPosition(positive, '2026-10-31').cashMinor, maximum);
+  assert.equal(historicalMonthSummary(positive, '2026-10')?.closingBalanceMinor, maximum);
+
+  const negative = emptyBook('2026-10');
+  negative.accounts = [account('negative-a', -(maximum - 1)), account('negative-b', -1)];
+  assert.equal(financialPosition(negative, '2026-10-31').cashMinor, -maximum);
+  assert.equal(historicalMonthSummary(negative, '2026-10')?.closingBalanceMinor, -maximum);
+
+  const positiveOverflow = { ...positive, accounts: [...positive.accounts, account('positive-overflow', 1)] };
+  assert.throws(() => financialPosition(positiveOverflow, '2026-10-31'), RangeError);
+  assert.throws(() => historicalMonthSummary(positiveOverflow, '2026-10'), RangeError);
+  const negativeOverflow = { ...negative, accounts: [...negative.accounts, account('negative-overflow', -1)] };
+  assert.throws(() => financialPosition(negativeOverflow, '2026-10-31'), RangeError);
+  assert.throws(() => historicalMonthSummary(negativeOverflow, '2026-10'), RangeError);
+});
+
+test('safe amount guard covers net position across cash, investments, and open obligations', () => {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const account = (id: string, kind: 'cash' | 'investment', openingMinor: number) => ({ id, name: id,
+    currency: 'BRL' as const, kind, moneyType: 'digital' as const, openingOn: '2026-10-01' as const,
+    openingMinor, eligible: kind === 'cash' });
+
+  const positive = emptyBook('2026-10');
+  positive.accounts = [account('cash', 'cash', maximum - 1), account('investment', 'investment', 1)];
+  validateBook(positive);
+  assertBookAmounts(positive, '2026-10-31');
+  assert.equal(financialPosition(positive, '2026-10-31').netMinor, maximum);
+  const positiveOverflow = emptyBook('2026-10');
+  positiveOverflow.accounts = [account('cash', 'cash', maximum), account('investment', 'investment', 1)];
+  validateBook(positiveOverflow);
+  assert.throws(() => assertBookAmounts(positiveOverflow, '2026-10-31'), RangeError);
+
+  const negative = emptyBook('2026-10');
+  negative.accounts = [account('cash', 'cash', -1)];
+  const exactDebt = apply(negative, { kind: 'create-operation', operation: operation('exact-debt', {
+    amountMinor: maximum - 1, accountId: 'cash', dueOn: '2026-11-10',
+  }) });
+  assertBookAmounts(exactDebt, '2026-10-31');
+  assert.equal(financialPosition(exactDebt, '2026-10-31').netMinor, -maximum);
+  const overflowDebt = apply(negative, { kind: 'create-operation', operation: operation('overflow-debt', {
+    amountMinor: maximum, accountId: 'cash', dueOn: '2026-11-10',
+  }) });
+  assert.throws(() => assertBookAmounts(overflowDebt, '2026-10-31'), RangeError);
+});
+
+test('bounded simple recurrence validates its full future cash path before commit', () => {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const store = new FinanceStore(emptyBook('2026-10'));
+  const commandContext = (requestId: string): CommandContext => ({ requestId, today: '2026-10-31',
+    recordedAt: `2026-10-31T12:00:00.000Z` });
+  store.execute({ kind: 'save-movement', movement: {
+    id: 'future-offset', title: 'Saída futura', currency: 'BRL', direction: 'expense', moneyType: 'digital',
+    amountMinor: maximum, nature: 'forecast', occurredOn: null, expectedOn: '2026-11-01', settledOn: null,
+    plannedSettlementOn: '2026-11-01', cardId: null, projectId: null, categoryId: null,
+  } }, commandContext('future-offset'));
+
+  const before = store.snapshot();
+  assert.throws(() => store.execute({ kind: 'save-movement-series', months: 36, ruleId: 'future-income-series', movement: {
+    id: 'future-income', title: 'Entrada recorrente', currency: 'BRL', direction: 'income', moneyType: 'digital',
+    amountMinor: maximum, nature: 'realized', occurredOn: '2026-10-01', expectedOn: null, settledOn: '2026-10-01',
+    plannedSettlementOn: null, cardId: null, projectId: null, categoryId: null,
+  } }, commandContext('future-income-series')), RangeError);
+  assert.deepEqual(store.snapshot(), before, 'rejecting an unsafe future series must leave the book unchanged');
+
+  let exactBoundary = applyFinanceCommand(emptyBook('2026-10'), { kind: 'save-movement-series', months: 36,
+    ruleId: 'balanced-income-series', movement: {
+      id: 'balanced-income', title: 'Entrada recorrente', currency: 'BRL', direction: 'income', moneyType: 'digital',
+      amountMinor: maximum, nature: 'realized', occurredOn: '2026-10-01', expectedOn: null, settledOn: '2026-10-01',
+      plannedSettlementOn: null, cardId: null, projectId: null, categoryId: null,
+    } }, commandContext('balanced-income-series'));
+  const rule = exactBoundary.recurrenceRules[0]!;
+  for (const occurrence of expandRecurrence(rule, exactBoundary.recurrenceExceptions, '2026-10-01', '2029-09-30').slice(1)) {
+    exactBoundary = applyFinanceCommand(exactBoundary, { kind: 'save-movement', movement: {
+      id: `balanced-offset-${occurrence.position}`, title: 'Saída que compensa', currency: 'BRL', direction: 'expense',
+      moneyType: 'digital', amountMinor: maximum, nature: 'forecast', occurredOn: null, expectedOn: occurrence.date,
+      settledOn: null, plannedSettlementOn: occurrence.date, cardId: null, projectId: null, categoryId: null,
+    } }, commandContext(`balanced-offset-${occurrence.position}`));
+  }
+  assert.doesNotThrow(() => assertBookAmounts(exactBoundary, '2026-10-31'),
+    'the exact safe boundary must remain accepted across the full 36-month series');
 });
 
 test('a general reserve protects unassigned cash and daily forecasts start from its recorded balance', () => {
@@ -670,6 +815,41 @@ test('confirming a forecast changes only its remainder and retains the original 
   assert.equal(bookMovements(book, '2026-11-30').filter((entry) => entry.nature === 'commitment')[0].amountMinor, 63600);
 });
 
+test('an asset dividend estimate projects by unit and periodicity, then only an actual receipt changes cash', () => {
+  let book = initial();
+  book.accounts.push({ id: 'broker', name: 'Conta de investimento', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+    openingOn: '2026-10-01', openingMinor: 0, eligible: false });
+  book = apply(book, { kind: 'save-asset', asset: { id: 'dividend-asset', name: 'FII sintético', marketUnitPriceMinor: 5000,
+    valuedOn: '2026-12-01', estimatedDividendPerUnitMinor: 125, dividendPeriodMonths: 1, nextDividendOn: '2026-12-10' } }, 'dividend-asset');
+  book = apply(book, { kind: 'trade', trade: { id: 'dividend-buy', assetId: 'dividend-asset', kind: 'buy', quantity: 2_000_000,
+    amountMinor: 10000, costBasisMinor: 0, accountId: 'bank', occurredOn: '2026-12-02' } }, 'dividend-buy');
+  const positionBeforeDividend = assetPosition(book, 'dividend-asset');
+  const afterBuyCash = financialPosition(book, '2026-12-05').cashMinor;
+  const estimates = bookMovements(book, '2027-02-28').filter((entry) => entry.flowKind === 'investment-dividend')
+    .sort((a, b) => a.expectedOn!.localeCompare(b.expectedOn!));
+  assert.deepEqual(estimates.map((entry) => [entry.expectedOn, entry.amountMinor, entry.nature]), [
+    ['2026-12-10', 250, 'forecast'], ['2027-01-10', 250, 'forecast'], ['2027-02-10', 250, 'forecast'],
+  ]);
+  assert.equal(financialPosition(book, '2026-12-09').cashMinor, afterBuyCash);
+
+  book = apply(book, { kind: 'save-investment-dividend', dividend: { id: 'dividend-received', assetId: 'dividend-asset',
+    amountMinor: 275, receivedOn: '2026-12-12', expectedOn: '2026-12-10', accountId: 'bank' } }, 'dividend-received');
+  const dividendFlows = bookMovements(book, '2027-02-28').filter((entry) => entry.flowKind === 'investment-dividend')
+    .sort((a, b) => a.expectedOn!.localeCompare(b.expectedOn!));
+  assert.deepEqual(dividendFlows.map((entry) => [entry.expectedOn, entry.settledOn, entry.amountMinor, entry.nature]), [
+    ['2026-12-10', '2026-12-12', 275, 'realized'], ['2027-01-10', null, 250, 'forecast'], ['2027-02-10', null, 250, 'forecast'],
+  ]);
+  assert.equal(financialPosition(book, '2026-12-11').cashMinor, afterBuyCash);
+  assert.equal(financialPosition(book, '2026-12-12').cashMinor, afterBuyCash + 275);
+  assert.deepEqual(assetPosition(book, 'dividend-asset'), positionBeforeDividend);
+  assert.throws(() => apply(book, { kind: 'save-investment-dividend', dividend: { id: 'duplicate-dividend', assetId: 'dividend-asset',
+    amountMinor: 100, receivedOn: '2026-12-13', expectedOn: '2026-12-10', accountId: 'bank' } }, 'duplicate-dividend'), /já existe um recebimento/i);
+  assert.throws(() => apply(book, { kind: 'save-investment-dividend', dividend: { id: 'investment-account-dividend', assetId: 'dividend-asset',
+    amountMinor: 100, receivedOn: '2026-12-13', expectedOn: null, accountId: 'broker' } }, 'investment-account-dividend'), /conta de caixa/);
+  assert.throws(() => apply(book, { kind: 'save-asset', asset: { id: 'invalid-estimate', name: 'Hipótese parcial', marketUnitPriceMinor: 100,
+    valuedOn: '2026-12-01', estimatedDividendPerUnitMinor: 50 } }, 'invalid-estimate'), /valor por unidade, periodicidade e próxima data/);
+});
+
 test('daily cash keeps a temporary negative balance even when a later confirmed receipt restores it', () => {
   let book = apply(initial(), { kind: 'create-operation', operation: operation('bill', { amountMinor: 600000, dueOn: '2026-10-26', occurredOn: null }) });
   book = apply(book, { kind: 'create-operation', operation: operation('receipt', { amountMinor: 200000, dueOn: '2026-10-28', direction: 'income', occurredOn: null }) });
@@ -685,6 +865,35 @@ test('an explicit 30-day horizon works without inventing a future salary', () =>
   assert.equal(forecastHorizon(book, [], '2026-10-25'), '2026-11-24');
   assert.equal(book.movements.length, 0);
   assert.throws(() => apply(book, { kind: 'set-preferences', timeZone: 'invalid-zone', horizon: '30-days' }));
+});
+
+test('next-income safe horizon ignores investment and ineligible-account receipts', () => {
+  const book = initial();
+  book.accounts.push(
+    { id: 'excluded-cash', name: 'Conta excluída', currency: 'BRL', kind: 'cash', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: false },
+    { id: 'investment', name: 'Investimento ilíquido', currency: 'BRL', kind: 'investment', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 1000000, eligible: false },
+  );
+  const receipt = (id: string, date: Movement['plannedSettlementOn'], accountId?: string, flowKind?: Movement['flowKind']): Movement => ({
+    id, title: id, currency: 'BRL', direction: 'income', moneyType: 'digital', amountMinor: 10000,
+    nature: 'forecast', cardId: null, projectId: null, accountId, flowKind,
+    occurredOn: null, expectedOn: date, plannedSettlementOn: date, settledOn: null,
+  });
+  const excluded = [
+    receipt('investment-income', '2026-10-26', undefined, 'investment'),
+    receipt('ineligible-account-income', '2026-10-27', 'excluded-cash', 'external'),
+  ];
+
+  book.assets = [{ id: 'horizon-dividend-asset', name: 'Ativo de teste', marketUnitPriceMinor: 1000,
+    valuedOn: '2026-10-20', estimatedDividendPerUnitMinor: 500, dividendPeriodMonths: 1, nextDividendOn: '2026-10-26' }];
+  book.trades = [{ id: 'horizon-dividend-buy', assetId: 'horizon-dividend-asset', kind: 'buy', quantity: 2_000_000,
+    amountMinor: 2000, costBasisMinor: 0, accountId: 'investment', occurredOn: '2026-10-20' }];
+  const dividendForecasts = bookMovements(book, '2026-12-31').filter((entry) => entry.flowKind === 'investment-dividend');
+
+  assert.equal(forecastHorizon(book, [...excluded, receipt('eligible-income', '2026-11-03', 'bank', 'external')], '2026-10-25'), '2026-11-03');
+  assert.equal(forecastHorizon(book, excluded, '2026-10-25'), null);
+  assert.equal(forecastHorizon(book, dividendForecasts, '2026-10-25'), null);
+  assert.equal(eligibleMovements(book, dividendForecasts).length, 0);
+  assert.equal(forecastHorizon(book, [receipt('accountless-income', '2026-11-01')], '2026-10-25'), '2026-11-01');
 });
 
 test('known historical months show settled cash and retroactive corrections propagate into them', () => {

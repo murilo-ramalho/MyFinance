@@ -20,12 +20,13 @@ function run(command, reason) {
   // Reload after every command, matching the persisted JSON/SQLCipher boundary and dropping
   // transient JavaScript `undefined` properties before the next audited mutation.
   book = JSON.parse(JSON.stringify(applyFinanceCommand(book, command, context)));
+  const expectedRequestContent = book.requests.find((request) => request.id === context.requestId)?.content;
+  if (typeof expectedRequestContent !== 'string') throw new Error(`Missing TypeScript request content for ${command.kind}.`);
   const expectedBook = JSON.parse(JSON.stringify(book));
-  // The public TypeScript union and the Kotlin service serialize a few command payloads differently.
-  // Compare the persisted request identities and all financial/audit state, while per-runtime retry
-  // proofs continue to verify that each implementation binds a request ID to its own full payload.
+  // Keep the expected request payload separately so Kotlin can compare its persisted command
+  // semantics, while the book snapshot comparison can still isolate financial/audit differences.
   expectedBook.requests.forEach((request) => { request.content = '<normalized-request-content>'; });
-  steps.push({ label: command.kind, command, context, expectedBook });
+  steps.push({ label: command.kind, command, context, expectedRequestContent, expectedBook });
 }
 
 const digitalAccount = {
@@ -154,6 +155,10 @@ run({ kind: 'save-asset', asset: {
 run({ kind: 'trade', trade: {
   id: 'parity-trade-buy', assetId: 'parity-asset', kind: 'buy', quantity: 2, amountMinor: 10000,
   costBasisMinor: 0, accountId: investmentAccount.id, occurredOn: '2026-12-02',
+} });
+run({ kind: 'save-investment-dividend', dividend: {
+  id: 'parity-dividend', assetId: 'parity-asset', amountMinor: 350, receivedOn: '2026-12-10',
+  expectedOn: '2026-12-09', accountId: digitalAccount.id,
 } });
 run({ kind: 'trade', trade: {
   id: 'parity-trade-sell', assetId: 'parity-asset', kind: 'sell', quantity: 1, amountMinor: 6000,
@@ -317,6 +322,8 @@ reject('save-production-cost-future-date', { kind: 'save-production-cost', cost:
 reject('save-asset-negative-price', { kind: 'save-asset', asset: { id: 'negative-asset', name: 'Ativo inválido', marketUnitPriceMinor: -1, valuedOn: '2026-12-01' } });
 reject('trade-over-current-position', { kind: 'trade', trade: { id: 'negative-over-sale', assetId: 'parity-asset', kind: 'sell', quantity: 2,
   amountMinor: 1000, costBasisMinor: 5000, accountId: investmentAccount.id, occurredOn: '2026-12-15' } });
+reject('investment-dividend-needs-cash-account', { kind: 'save-investment-dividend', dividend: { id: 'negative-dividend',
+  assetId: 'parity-asset', amountMinor: 100, receivedOn: '2026-12-15', expectedOn: null, accountId: investmentAccount.id } });
 reject('save-tool-missing-operation', { kind: 'save-tool', tool: { id: 'negative-tool', name: 'Ferramenta inválida', operationId: 'missing-operation',
   attributedMinor: 0, residualMinor: 0, uses: 0 } });
 reject('tool-use-zero-count', { kind: 'tool-use', toolId: 'parity-tool', count: 0 });
@@ -326,7 +333,7 @@ reject('set-preferences-invalid-time-zone', { kind: 'set-preferences', timeZone:
 
 const commandKinds = new Set(steps.map((step) => step.command.kind));
 const rejectedKinds = new Set(negativeCases.map((entry) => entry.command.kind));
-if (steps.length !== 53 || negativeCases.length !== 43 || commandKinds.size !== 43 || rejectedKinds.size !== 43
+if (steps.length !== 54 || negativeCases.length !== 44 || commandKinds.size !== 44 || rejectedKinds.size !== 44
   || [...commandKinds].some((kind) => !rejectedKinds.has(kind))) {
   throw new Error(`Expected one negative case per command kind; received ${negativeCases.length} cases for ${rejectedKinds.size} kinds.`);
 }

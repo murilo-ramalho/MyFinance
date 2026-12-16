@@ -82,7 +82,9 @@ export async function encryptBook(book: FinanceBook, recoveryPassword: string, c
 export async function decryptBook(serialized: string, recoveryPassword: string, crypto: CryptoProvider): Promise<FinanceBook> {
   const plaintext = await decryptEnvelope(serialized, 'backup', recoveryPassword, crypto);
   try {
-    const book = JSON.parse(plaintext) as FinanceBook;
+    const parsed = JSON.parse(plaintext) as FinanceBook;
+    // Backups created before schema v4 have no dividend collection; they contain no such events.
+    const book = { ...parsed, investmentDividends: parsed.investmentDividends ?? [] };
     validateBook(book);
     return book;
   } catch { throw new Error('O conteúdo do backup não passou na validação de dados e vínculos.'); }

@@ -6,7 +6,7 @@ Este complemento deve ser lido junto com `docs/06-seguranca.md` e `AGENTS.md`. S
 
 | Comportamento perigoso | Regra de defesa | Evidência exigida |
 |---|---|---|
-| Trocar SQLCipher por SQLite puro para resolver build | proibir fallback; falhar fechado | `PRAGMA cipher_version`, teste binário sem SQLCipher, leitura sem chave falha |
+| Trocar SQLCipher por SQLite puro para resolver build | proibir fallback; falhar fechado | CT-203 testa `cipher_version` vazio, APK debug sem `libsqlcipher.so` e recusa de banco plaintext sem alterar o arquivo; leitura sem chave também falha |
 | Guardar chave em AsyncStorage/variável global persistente | segredo só em mecanismo nativo apropriado; minimizar permanência em memória | revisão de código + teste de dumps/logs |
 | Biometria virar só booleano `authenticated` | liberar chave criptográfica protegida pelo SO, com senha como alternativa | teste dispositivo real: biometria inválida ⇒ banco não abre |
 | «Estorno» implementado como apagar original | eventos compensatórios com vínculos e audit trail | testes de saldo por data, reversão parcial e reembolso não recebido |

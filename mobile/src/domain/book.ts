@@ -97,10 +97,21 @@ export interface StockUse {
 }
 /** User-supplied economic cost. It is never an additional payment. */
 export interface ProductionCost { id: string; title: string; projectId: string; saleOperationId: string | null; amountMinor: number; occurredOn: CivilDate }
-export interface InvestmentAsset { id: string; name: string; marketUnitPriceMinor: number; valuedOn: CivilDate }
+export interface InvestmentAsset {
+  id: string; name: string; marketUnitPriceMinor: number; valuedOn: CivilDate;
+  /** Optional, explicitly entered estimate. Missing fields in older books mean no estimate. */
+  estimatedDividendPerUnitMinor?: number | null;
+  dividendPeriodMonths?: number | null;
+  nextDividendOn?: CivilDate | null;
+}
 export interface InvestmentTrade {
   id: string; assetId: string; kind: 'buy' | 'sell'; quantity: number; amountMinor: number;
   costBasisMinor: number; accountId: string; occurredOn: CivilDate;
+}
+/** Cash received for an asset-linked dividend; the expected date links it to a forecast. */
+export interface InvestmentDividend {
+  id: string; assetId: string; amountMinor: number; receivedOn: CivilDate;
+  expectedOn: CivilDate | null; accountId: string;
 }
 export interface Tool {
   id: string; name: string; operationId: string; attributedMinor: number; residualMinor: number; uses: number;
@@ -135,6 +146,7 @@ export interface FinanceBook {
   productionCosts: ProductionCost[];
   assets: InvestmentAsset[];
   trades: InvestmentTrade[];
+  investmentDividends: InvestmentDividend[];
   tools: Tool[];
   audit: BookAudit[];
   requests: { id: string; content: string }[];
@@ -191,6 +203,7 @@ export type FinanceCommand =
   | { kind: 'save-production-cost'; cost: ProductionCost }
   | { kind: 'save-asset'; asset: InvestmentAsset }
   | { kind: 'trade'; trade: InvestmentTrade }
+  | { kind: 'save-investment-dividend'; dividend: InvestmentDividend }
   | { kind: 'save-tool'; tool: Tool }
   | { kind: 'tool-use'; toolId: string; count: number }
   | { kind: 'set-cushion'; amountMinor: number }
@@ -205,6 +218,6 @@ export function emptyBook(openingMonth: YearMonth): FinanceBook {
     accounts: [], categories: [], projects: [], cards: [], preferences: [{ id: 'time-zone', value: 'device' }, { id: 'safe-horizon', value: 'next-income' }], operations: [], obligations: [],
     settlements: [], refunds: [], transfers: [], reserves: [], plans: [], budgets: [],
     recurrenceRules: [], recurrenceExceptions: [], stockItems: [], stockLots: [], stockUses: [],
-    productionCosts: [], assets: [], trades: [], tools: [], audit: [], requests: [],
+    productionCosts: [], assets: [], trades: [], investmentDividends: [], tools: [], audit: [], requests: [],
   };
 }

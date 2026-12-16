@@ -26,6 +26,8 @@ test('projects annual external income from receipts, commitments and forecasts t
     { ...movement('refund', 'income', 3000, '2026-11-05', '2026-11-05'), flowKind: 'refund' },
     { ...movement('transfer', 'income', 2000, '2026-11-05', '2026-11-05'), flowKind: 'transfer' },
     { ...movement('investment', 'income', 1500, '2026-11-05', '2026-11-05'), flowKind: 'investment' },
+    { ...movement('received-investment-dividend', 'income', 275, '2026-10-25', '2026-10-20'), flowKind: 'investment-dividend' },
+    { ...movement('estimated-investment-dividend', 'income', 125, '2026-12-20', '2026-12-20', 'forecast'), flowKind: 'investment-dividend' },
   ], 2026, '2026-11-06');
 
   assert.equal(annualIncome, 16500);

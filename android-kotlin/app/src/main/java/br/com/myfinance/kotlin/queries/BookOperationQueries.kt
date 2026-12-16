@@ -21,8 +21,59 @@ data class OpenObligationRow(
     val accountId: String,
 )
 
+data class OperationDetailRow(
+    val operation: JSONObject,
+    val obligations: List<JSONObject>,
+    val settlements: List<JSONObject>,
+    val refunds: List<JSONObject>,
+    val openObligations: List<OpenObligationRow>,
+    val openRemainingMinor: Long,
+    val paidMinor: Long,
+    val refundedMinor: Long,
+    val refundEligibleMinor: Long,
+    val mayRequestRefund: Boolean,
+)
+
 /** Read-only operation and settlement projection for the Compose organizer. */
 object BookOperationQueries {
+    fun operationDetails(book: JSONObject): Map<String, OperationDetailRow> {
+        val operations = rows(book, "operations")
+        val obligationsByOperation = rows(book, "obligations").groupBy { it.getString("operationId") }
+        val settlements = rows(book, "settlements")
+        val refundsByOperation = rows(book, "refunds").groupBy { it.getString("operationId") }
+        val openByOperation = openObligations(book).groupBy { it.operationId }
+
+        return operations.associate { operation ->
+            val operationId = operation.getString("id")
+            val operationObligations = obligationsByOperation[operationId].orEmpty()
+            val obligationIds = operationObligations.map { it.getString("id") }.toSet()
+            val operationSettlements = settlements.filter { it.optString("obligationId") in obligationIds }
+            val operationRefunds = refundsByOperation[operationId].orEmpty()
+            val openRows = openByOperation[operationId].orEmpty()
+            val paidMinor = safeSum(operationSettlements.map { it.getLong("amountMinor") })
+            val refundedMinor = safeSum(operationRefunds
+                .filter { it.optString("status") != "cancelled" }
+                .map { it.getLong("amountMinor") })
+            val refundEligibleMinor = if (nullableString(operation, "cardId") != null) {
+                operation.getLong("amountMinor")
+            } else {
+                paidMinor
+            }
+            operationId to OperationDetailRow(
+                operation = operation,
+                obligations = operationObligations,
+                settlements = operationSettlements,
+                refunds = operationRefunds,
+                openObligations = openRows,
+                openRemainingMinor = safeSum(openRows.map { it.remainingMinor }),
+                paidMinor = paidMinor,
+                refundedMinor = refundedMinor,
+                refundEligibleMinor = refundEligibleMinor,
+                mayRequestRefund = refundEligibleMinor > refundedMinor,
+            )
+        }
+    }
+
     fun openObligations(book: JSONObject): List<OpenObligationRow> {
         val operations = rows(book, "operations").associateBy { it.getString("id") }
         val obligations = rows(book, "obligations")
@@ -62,4 +113,11 @@ object BookOperationQueries {
         val values: JSONArray = book.getJSONArray(key)
         return (0 until values.length()).map { values.getJSONObject(it) }
     }
+
+    private fun safeSum(values: Iterable<Long>): Long = Exact.safe(
+        values.fold(BigInteger.ZERO) { total, value -> total + BigInteger.valueOf(value) },
+    )
+
+    private fun nullableString(row: JSONObject, key: String): String? = row.optString(key)
+        .takeUnless { it.isBlank() || it == "null" }
 }

@@ -25,6 +25,16 @@ data class FinancialPositionSummary(
 
 /** Read-only cash summaries over the same derived stream used by the movement list. */
 object BookFinancialQueries {
+    /** Annual external income projection over the persisted cash stream; investment flows stay separate. */
+    fun projectAnnualIncome(book: JSONObject, asOf: String): Long {
+        Movements.validateDate(asOf)
+        val yearText = asOf.substring(0, 4)
+        val year = yearText.toInt()
+        val through = "$yearText-12-31"
+        val records = BookMovementQueries.cashFlows(book, through).map { it.movement }
+        return Movements.projectAnnualIncome(records, year, asOf)
+    }
+
     fun historicalMonthSummary(book: JSONObject, month: String): MonthSummary? {
         val openingMonth = book.getString("openingMonth")
         Dates.monthAtOffset(openingMonth, 0)
@@ -54,6 +64,42 @@ object BookFinancialQueries {
             asOf,
             through,
         )
+    }
+
+    /** Mirrors the reference store guard before a book revision is committed. */
+    fun assertSafeAmounts(book: JSONObject, asOf: String) {
+        Movements.validateDate(asOf)
+        val openingMonth = book.getString("openingMonth")
+        Dates.monthAtOffset(openingMonth, 0)
+        val throughMonth = Dates.monthAtOffset(asOf.substring(0, 7), 1)
+        val through = YearMonth.parse(throughMonth).atEndOfMonth().toString()
+        val records = BookMovementQueries.cashFlows(book, through, includeAllSimpleForecasts = true).map { it.movement }
+        val opening = Movements.openingCashForMonth(
+            records,
+            BookMovementQueries.baselineMovements(book),
+            CashOpening(openingMonth, openingCash(book)),
+            openingMonth,
+        )
+        var balance = sum(opening.digital, opening.physical)
+        val daily = sortedMapOf<String, BigInteger>()
+        val monthly = mutableMapOf<Pair<String, Direction>, BigInteger>()
+        for (record in records) {
+            val date = Movements.cashDate(record) ?: continue
+            if (date.substring(0, 7) < openingMonth) continue
+            val signed = BigInteger.valueOf(record.amountMinor)
+                .multiply(if (record.direction == Direction.INCOME) BigInteger.ONE else BigInteger.valueOf(-1))
+            daily[date] = (daily[date] ?: BigInteger.ZERO).add(signed)
+            if (record.flowKind != FlowKind.TRANSFER) {
+                val key = date.substring(0, 7) to record.direction
+                val total = (monthly[key] ?: BigInteger.ZERO).add(BigInteger.valueOf(record.amountMinor))
+                Exact.safe(total)
+                monthly[key] = total
+            }
+        }
+        for (flow in daily.values) {
+            balance = Exact.safe(BigInteger.valueOf(balance).add(flow))
+        }
+        financialPosition(book, asOf)
     }
 
     /** Current realized balance for a cash account, including corrections before its opening date. */
@@ -92,6 +138,7 @@ object BookFinancialQueries {
         val assigned = safeSum(accounts.map { cashAccountBalance(book, it.getString("id"), asOf) })
         val unassigned = BookMovementQueries.cashFlows(book, asOf).map { it.movement }.filter { record ->
             record.accountId == null && record.flowKind != FlowKind.INVESTMENT
+                && record.flowKind != FlowKind.INVESTMENT_DIVIDEND
                 && record.flowKind != FlowKind.TRANSFER
                 && record.nature == Nature.REALIZED
                 && record.settledOn != null && record.settledOn <= asOf

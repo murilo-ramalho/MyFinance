@@ -12,7 +12,7 @@ import java.util.Locale
 
 /** Validates a complete persisted book against the current TypeScript rules before persistence or restore. */
 object BookStructureChecks {
-    private val tables = listOf("movements", "accounts", "categories", "projects", "cards", "preferences", "operations", "obligations", "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules", "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets", "trades", "tools")
+    private val tables = listOf("movements", "accounts", "categories", "projects", "cards", "preferences", "operations", "obligations", "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules", "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets", "trades", "investmentDividends", "tools")
     val tableNames: List<String> get() = tables
     private val timestampPattern = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$")
     private val timestampFormat = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
@@ -115,6 +115,8 @@ object BookStructureChecks {
     private fun nullableLong(obj: JSONObject, field: String): Long? = if (!obj.has(field) || obj.get(field) == JSONObject.NULL) null else safeInteger(obj, field)
 
     fun check(book: JSONObject) {
+        // Authenticated backups from before schema v4 have no dividend receipts.
+        if (!book.has("investmentDividends")) book.put("investmentDividends", JSONArray())
         require(safeInteger(book, "version") == 1L)
         Dates.monthAtOffset(string(book, "openingMonth"), 0)
         require(safeInteger(book, "cushionMinor") >= 0)
@@ -360,12 +362,30 @@ object BookStructureChecks {
         }
 
         val assets = rows.getValue("assets"); val trades = rows.getValue("trades")
-        for (asset in assets) { require(safeInteger(asset, "marketUnitPriceMinor") >= 0); date(string(asset, "valuedOn")) }
+        for (asset in assets) {
+            require(safeInteger(asset, "marketUnitPriceMinor") >= 0); date(string(asset, "valuedOn"))
+            val estimate = nullableLong(asset, "estimatedDividendPerUnitMinor")
+            val period = nullableLong(asset, "dividendPeriodMonths")
+            val next = nullableDate(asset, "nextDividendOn", true)
+            if (estimate != null || period != null || next != null) {
+                require(estimate != null && estimate > 0 && period != null && period in 1..1200 && next != null)
+            }
+        }
         for (trade in trades) {
             find(assets, string(trade, "assetId"), "Ativo"); find(accounts, string(trade, "accountId"), "Conta")
             require(string(trade, "kind") in listOf("buy", "sell"))
             safeInteger(trade, "quantity", true); safeInteger(trade, "amountMinor", true); require(safeInteger(trade, "costBasisMinor") >= 0)
             date(string(trade, "occurredOn"))
+        }
+        val dividendExpectedDates = mutableSetOf<String>()
+        for (dividend in rows.getValue("investmentDividends")) {
+            find(assets, string(dividend, "assetId"), "Ativo do provento")
+            val account = find(accounts, string(dividend, "accountId"), "Conta do provento")
+            require(string(account, "kind") == "cash")
+            safeInteger(dividend, "amountMinor", true)
+            date(string(dividend, "receivedOn"))
+            val expectedOn = nullableDate(dividend, "expectedOn", true)
+            if (expectedOn != null) require(dividendExpectedDates.add("${string(dividend, "assetId")}:$expectedOn"))
         }
         for (asset in assets) {
             val assetTrades = trades.filter { string(it, "assetId") == string(asset, "id") }.sortedWith(

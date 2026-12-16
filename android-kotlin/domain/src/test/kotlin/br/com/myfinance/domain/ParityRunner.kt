@@ -10,7 +10,9 @@ private fun planningScenario(name: String): String {
     val forecast = Movement("next", "Previsão", Direction.INCOME, MoneyType.DIGITAL, 1000, Nature.FORECAST, plannedSettlementOn = "2026-10-20")
     val later = Movement("later", "Obrigação", Direction.EXPENSE, MoneyType.DIGITAL, 600, Nature.COMMITMENT, plannedSettlementOn = "2026-10-25")
     val transfer = income.copy(id = "transfer", amountMinor = 300, flowKind = FlowKind.TRANSFER)
-    val records = listOf(income, expense, overdue, forecast, later, transfer)
+    val receivedDividend = income.copy(id = "received-dividend", amountMinor = 275, flowKind = FlowKind.INVESTMENT_DIVIDEND)
+    val forecastDividend = forecast.copy(id = "forecast-dividend", amountMinor = 125, flowKind = FlowKind.INVESTMENT_DIVIDEND)
+    val records = listOf(income, expense, overdue, forecast, later, transfer, receivedDividend, forecastDividend)
     return when (name) {
         "cash" -> Movements.currentCashByType(records, "2026-10", "2026-10-15", OpeningCash(100, 200)).let { "${it.digital},${it.physical}" }
         "cash-wrong-month" -> Movements.currentCashByType(records, "2026-09", "2026-10-15", OpeningCash(100, 200)).toString()

@@ -1,6 +1,7 @@
 package br.com.myfinance.kotlin.queries
 
 import br.com.myfinance.domain.Direction
+import br.com.myfinance.domain.Exact
 import br.com.myfinance.domain.FlowKind
 import br.com.myfinance.domain.Movement
 import br.com.myfinance.domain.Movements
@@ -35,25 +36,31 @@ object BookMovementQueries {
     /** Stored simple records only; excludes derived obligations, settlements, and virtual recurrence rows. */
     fun storedMovements(book: JSONObject): List<Movement> = rows(book, "movements").map(::parseMovement)
 
-    /** Earliest expected cash inflow, including overdue forecasts and the next unmaterialized cycle. */
-    fun nextIncomeDate(book: JSONObject, asOf: String): String? {
+    /** Earliest expected eligible-cash inflow, including overdue forecasts and the next unmaterialized cycle. */
+    fun nextEligibleIncomeDate(book: JSONObject, asOf: String, eligibleAccountIds: Set<String>): String? {
         Movements.validateDate(asOf)
+        fun eligible(movement: Movement): Boolean = if (movement.accountId != null) {
+            movement.accountId in eligibleAccountIds
+        } else movement.flowKind !in setOf(FlowKind.INVESTMENT, FlowKind.INVESTMENT_DIVIDEND)
+
         val candidates = mutableListOf<String>()
         val overdue = cashFlows(book, asOf).map { it.movement }.filter {
             it.direction == Direction.INCOME && it.nature != Nature.REALIZED && it.plannedSettlementOn != null
-                && it.plannedSettlementOn <= asOf
+                && it.plannedSettlementOn <= asOf && eligible(it)
         }
         if (overdue.isNotEmpty()) candidates += asOf
 
         for (movement in rows(book, "movements").map(::parseMovement)) {
             val date = movement.plannedSettlementOn
-            if (movement.direction == Direction.INCOME && movement.nature != Nature.REALIZED && date != null && date >= asOf) candidates += date
+            if (movement.direction == Direction.INCOME && movement.nature != Nature.REALIZED && date != null
+                && date >= asOf && eligible(movement)) candidates += date
         }
 
         val obligations = rows(book, "obligations")
         val settlements = rows(book, "settlements")
         for (operation in rows(book, "operations")) {
-            if (text(operation, "direction") != "income" || text(operation, "nature") == "realized") continue
+            if (text(operation, "direction") != "income" || text(operation, "nature") == "realized"
+                || text(operation, "accountId") !in eligibleAccountIds) continue
             val operationId = text(operation, "id")
             for (obligation in obligations.filter { text(it, "operationId") == operationId && text(it, "status") == "open" }) {
                 val obligationId = text(obligation, "id")
@@ -66,6 +73,8 @@ object BookMovementQueries {
 
         val operations = rows(book, "operations").associateBy { text(it, "id") }
         for (refund in rows(book, "refunds").filter { text(it, "destination") == "account" && text(it, "status") == "pending" }) {
+            val refundAccountId = nullableText(refund, "accountId")
+            if (refundAccountId == null || refundAccountId !in eligibleAccountIds) continue
             val original = operations[text(refund, "operationId")] ?: continue
             if (text(original, "direction") == "expense") candidates += maxOf(asOf, text(refund, "plannedOn"))
         }
@@ -75,8 +84,11 @@ object BookMovementQueries {
         for (row in rows(book, "recurrenceRules")) {
             val rule = parseRecurrenceRule(row)
             if (rule.direction != Direction.INCOME) continue
-            val occurrence = Recurrences.nextOccurrence(rule, exceptions, asOf, materialized) ?: continue
             val template = rule.simpleTemplate
+            if (template != null) {
+                if (!eligible(template)) continue
+            } else if (rule.accountId == null || rule.accountId !in eligibleAccountIds) continue
+            val occurrence = Recurrences.nextOccurrence(rule, exceptions, asOf, materialized) ?: continue
             val date = if (template == null) occurrence.date else {
                 val cashAnchor = template.settledOn ?: template.plannedSettlementOn ?: continue
                 if (cashAnchor == rule.anchorOn) occurrence.date
@@ -87,7 +99,7 @@ object BookMovementQueries {
         return candidates.minOrNull()
     }
 
-    fun cashFlows(book: JSONObject, through: String): List<BookMovementRecord> {
+    fun cashFlows(book: JSONObject, through: String, includeAllSimpleForecasts: Boolean = false): List<BookMovementRecord> {
         Movements.validateDate(through)
         if (through < "${text(book, "openingMonth")}-01") return emptyList()
         val records = mutableListOf<BookMovementRecord>()
@@ -260,6 +272,67 @@ object BookMovementQueries {
             )
         }
 
+        val dividendRows = if (book.has("investmentDividends")) rows(book, "investmentDividends") else emptyList()
+        for (dividend in dividendRows) {
+            val account = accounts[text(dividend, "accountId")] ?: throw IllegalArgumentException("Conta do provento inexistente.")
+            if (text(account, "kind") != "cash") continue
+            val asset = assets[text(dividend, "assetId")] ?: throw IllegalArgumentException("Ativo do provento inexistente.")
+            val receivedOn = text(dividend, "receivedOn")
+            val expectedOn = nullableText(dividend, "expectedOn")
+            val movement = fromCashAccount(
+                account = account,
+                id = "investment-dividend:${text(dividend, "id")}",
+                title = "Provento recebido · ${text(asset, "name")}",
+                direction = Direction.INCOME,
+                amountMinor = number(dividend, "amountMinor"),
+                nature = Nature.REALIZED,
+                occurredOn = receivedOn,
+                expectedOn = expectedOn,
+                cashDate = receivedOn,
+                flowKind = FlowKind.INVESTMENT_DIVIDEND,
+            ).movement
+            records += BookMovementRecord(movement, receivedOn, editable = false)
+        }
+
+        val receivedDates = dividendRows.mapNotNull { row -> nullableText(row, "expectedOn")?.let { "${text(row, "assetId")}:$it" } }.toSet()
+        val tradeRows = rows(book, "trades")
+        for (asset in assets.values) {
+            val estimate = nullableNumber(asset, "estimatedDividendPerUnitMinor") ?: continue
+            val period = nullableNumber(asset, "dividendPeriodMonths") ?: continue
+            val first = nullableText(asset, "nextDividendOn") ?: continue
+            var offset = 0L
+            while (true) {
+                val expectedOn = Recurrences.addMonths(first, offset, ShortMonthPolicy.LAST_DAY) ?: break
+                if (expectedOn > through) break
+                if ("${text(asset, "id")}:$expectedOn" !in receivedDates) {
+                    val quantity = safeSum(tradeRows.filter {
+                        text(it, "assetId") == text(asset, "id") && text(it, "occurredOn") <= expectedOn
+                    }.map { row -> if (text(row, "kind") == "buy") number(row, "quantity") else -number(row, "quantity") })
+                    if (quantity > 0) {
+                        val amount = Exact.roundRatio(BigInteger.valueOf(estimate) * BigInteger.valueOf(quantity), BigInteger.valueOf(Exact.QUANTITY_SCALE))
+                        if (amount > 0) {
+                            val movement = Movement(
+                                id = "investment-dividend-estimate:${text(asset, "id")}:$expectedOn",
+                                title = "Provento estimado · ${text(asset, "name")}",
+                                direction = Direction.INCOME,
+                                moneyType = MoneyType.DIGITAL,
+                                amountMinor = amount,
+                                nature = Nature.FORECAST,
+                                occurredOn = null,
+                                expectedOn = expectedOn,
+                                plannedSettlementOn = expectedOn,
+                                settledOn = null,
+                                flowKind = FlowKind.INVESTMENT_DIVIDEND,
+                            )
+                            Movements.validate(movement)
+                            records += BookMovementRecord(movement, expectedOn, editable = false)
+                        }
+                    }
+                }
+                offset += period
+            }
+        }
+
         val movementRows = rows(book, "movements")
         val materializedKeys = (movementRows + rows(book, "operations")).mapNotNull { nullableText(it, "recurrenceKey") }.toSet()
         val exceptions = rows(book, "recurrenceExceptions").map(::parseRecurrenceException)
@@ -268,7 +341,8 @@ object BookMovementQueries {
             val ruleExceptions = exceptions.filter { it.ruleId == rule.id }
             val template = rule.simpleTemplate
             if (template != null) {
-                for (movement in Recurrences.simpleForecasts(rule, ruleExceptions, materializedKeys, through)) {
+                val seriesThrough = if (includeAllSimpleForecasts) "9999-12-31" else through
+                for (movement in Recurrences.simpleForecasts(rule, ruleExceptions, materializedKeys, seriesThrough)) {
                     records += BookMovementRecord(movement, displayDate(movement), editable = false)
                 }
                 continue

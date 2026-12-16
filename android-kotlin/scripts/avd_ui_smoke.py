@@ -394,9 +394,13 @@ class UiSmoke:
                     self.tap(node)
                     return
                 if top < viewport_top:
-                    self.scroll_control_into_view(viewport_top, viewport_bottom, toward_bottom=True)
+                    self.scroll_control_into_view(
+                        viewport_top, viewport_bottom, toward_bottom=True, overflow=viewport_top - top,
+                    )
                 else:
-                    self.scroll_control_into_view(viewport_top, viewport_bottom, toward_bottom=False)
+                    self.scroll_control_into_view(
+                        viewport_top, viewport_bottom, toward_bottom=False, overflow=bottom - viewport_bottom,
+                    )
             elif attempt < 10:
                 self.scroll_form()
             else:
@@ -582,16 +586,33 @@ class UiSmoke:
             raise SmokeFailure(f"Scrollable form viewport is too small during {self.step}.")
         return top, bottom
 
-    def scroll_control_into_view(self, viewport_top: int, viewport_bottom: int, toward_bottom: bool) -> None:
+    def scroll_control_into_view(
+        self,
+        viewport_top: int,
+        viewport_bottom: int,
+        *,
+        toward_bottom: bool,
+        overflow: int,
+    ) -> None:
         margin = min(80, max(24, (viewport_bottom - viewport_top) // 8))
         safe_top = max(viewport_top + margin, self.fixed_navigation_bottom() + 24)
+        safe_bottom = viewport_bottom - margin
+        available = safe_bottom - safe_top
+        if available < 80:
+            if toward_bottom:
+                self.scroll_form_down()
+            else:
+                self.scroll_form()
+            return
+        gesture = min(200, max(80, overflow + margin))
+        gesture = min(gesture, available)
         if toward_bottom:
             start_y = safe_top
-            end_y = viewport_bottom - margin
+            end_y = min(safe_bottom, start_y + gesture)
         else:
-            start_y = viewport_bottom - margin
-            end_y = safe_top
-        if abs(end_y - start_y) < 100:
+            start_y = safe_bottom
+            end_y = max(safe_top, start_y - gesture)
+        if abs(end_y - start_y) < 60:
             if toward_bottom:
                 self.scroll_form_down()
             else:
@@ -847,6 +868,22 @@ class UiSmoke:
         self.select_day(value, picker_month)
 
 
+def create_simple_movement(smoke: UiSmoke, title: str, direction: str, amount: str) -> None:
+    smoke.tap_text("Nova movimentação", contains=True)
+    smoke.wait_for("Nova movimentação")
+    if direction != "Saída":
+        smoke.tap_text(direction)
+    for _ in range(8):
+        smoke.scroll_form()
+    smoke.wait_for("Salvar movimentação")
+    smoke.scroll_to_top()
+    smoke.type_field("Descrição", title)
+    smoke.type_field("Valor em reais", amount)
+    smoke.hide_keyboard()
+    smoke.tap_text("Salvar movimentação")
+    smoke.wait_for(title)
+
+
 def locate_adb() -> str:
     configured = os.environ.get("ADB")
     if configured:
@@ -869,6 +906,7 @@ def main() -> int:
     parser.add_argument("--screen-size", help="Temporary logical AVD size, for example 720x1600; reset on exit")
     parser.add_argument("--keyboard-only", action="store_true", help="Stop after testing safe areas, accessibility, and the floating editor")
     parser.add_argument("--retroactive-only", action="store_true", help="Stop after editing a simple movement and checking persistence")
+    parser.add_argument("--annual-only", action="store_true", help="Check the annual income projection in the native home screen")
     args = parser.parse_args()
 
     if not args.serial.startswith("emulator-"):
@@ -982,6 +1020,21 @@ def main() -> int:
         smoke.tap_text("Criar perfil protegido")
         smoke.step = "opening home after profile creation"
         smoke.wait_for("Início", timeout=120)
+
+        if args.annual_only:
+            smoke.step = "creating external cash entries for annual projection"
+            smoke.tap_text("Mov.")
+            create_simple_movement(smoke, "ui-smoke-annual-income", "Entrada", "50,00")
+            create_simple_movement(smoke, "ui-smoke-annual-offset", "Saída", "50,00")
+            smoke.step = "checking annual income projection in home"
+            smoke.tap_text("Início")
+            smoke.wait_for_scrolled("Receita projetada no ano")
+            smoke.wait_for_scrolled(
+                "Receita projetada no ano. Recebida + compromissos + previsões. R$ 50,00",
+                contains=True,
+            )
+            print("AVD_UI_ANNUAL_INCOME_PASSED", flush=True)
+            return 0
 
         smoke.step = "movement date and recurrence UI"
         smoke.tap_text("Mov.")

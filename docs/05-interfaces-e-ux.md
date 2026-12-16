@@ -160,6 +160,8 @@ Na lista de movimentações, situação, tipo de movimento, busca por descriçã
 
 Folhas de formulário e detalhes exibem um botão `×` no topo, com rótulo acessível e fechamento sem salvar; o botão inferior de voltar/fechar permanece disponível. Janelas de restauração e importação também oferecem o fechamento no topo.
 
+Campos editáveis devem expor um rótulo que identifique o conteúdo, papel de edição e foco acessível; ações devem expor nome e papel de botão. O smoke de TalkBack no AVD verifica essa árvore sem substituir a revisão auditiva manual.
+
 ## Protótipo
 
 `prototipo/index.html` é apenas um **mock demonstrativo**, offline, com dados fictícios e navegação entre telas; não é aplicativo funcional nem implementa login, banco, criptografia ou cálculos de produção.

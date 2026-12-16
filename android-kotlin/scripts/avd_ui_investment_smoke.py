@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise investment asset/trade UI and persistence on an isolated AVD."""
+"""Exercise investment asset, trade and dividend UI persistence on an isolated AVD."""
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import secrets
 import shutil
 import string
@@ -11,7 +12,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from avd_ui_smoke import ACTIVITY, DEFAULT_APK, PACKAGE, SmokeFailure, UiSmoke, locate_adb
+from avd_ui_smoke import ACTIVITY, DEFAULT_APK, PACKAGE, SmokeFailure, UiSmoke, locate_adb, month_distance
+
+
+def choose_date(smoke: UiSmoke, value: dt.date, initial: dt.date) -> None:
+    smoke.wait_for("OK")
+    month_change = month_distance(initial, value)
+    if month_change > 0:
+        smoke.advance_month_picker(month_change)
+    elif month_change < 0:
+        for _ in range(-month_change):
+            smoke.tap_text("Previous month")
+    smoke.select_day(value, value.replace(day=1))
 
 
 def main() -> int:
@@ -39,6 +51,8 @@ def main() -> int:
         smoke.command("install", "-r", str(args.apk))
         smoke.shell("pm", "clear", PACKAGE)
         password = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(28))
+        today = dt.date.fromisoformat(smoke.shell("date", "+%F"))
+        expected_dividend_on = today - dt.timedelta(days=1)
 
         smoke.step = "synthetic local profile"
         smoke.command("shell", "am", "start", "-n", ACTIVITY)
@@ -70,6 +84,14 @@ def main() -> int:
         smoke.ensure_visible("Valor de mercado por unidade (R$)")
         smoke.replace_field("Valor de mercado por unidade (R$)", "60,00")
         smoke.hide_keyboard()
+        smoke.type_field("Provento estimado por unidade (R$)", "1,25")
+        smoke.hide_keyboard()
+        smoke.type_field("Periodicidade estimada em meses", "1")
+        smoke.hide_keyboard()
+        smoke.tap_text("Próximo pagamento estimado", contains=True)
+        choose_date(smoke, expected_dividend_on, today)
+        expected_dividend_label = expected_dividend_on.strftime("%d/%m/%Y")
+        smoke.wait_for(f"Próximo pagamento estimado · {expected_dividend_label}")
         smoke.tap_text("Salvar ativo")
         smoke.wait_for_scrolled("Ativo e avaliação salvos.", contains=True)
 
@@ -101,6 +123,23 @@ def main() -> int:
         smoke.tap_text("Registrar resgate")
         smoke.wait_for_scrolled("Resgate registrado.", contains=True)
 
+        smoke.step = "checking dividend estimate without posting cash"
+        smoke.scroll_to_top()
+        smoke.wait_for_scrolled("Caixa R$ 935,00", contains=True)
+        smoke.scroll_to_top()
+        smoke.wait_for_scrolled("Hipótese:", contains=True)
+        smoke.wait_for_scrolled("R$ 1,25 por unidade", contains=True)
+
+        smoke.step = "registering an actual linked dividend receipt"
+        smoke.scroll_to_top()
+        smoke.tap_text("Registrar provento recebido")
+        smoke.wait_for("Registrar provento recebido · ui-smoke-asset")
+        smoke.type_field("Valor efetivamente recebido (R$)", "2,75")
+        smoke.hide_keyboard()
+        smoke.wait_for(f"Data esperada · {expected_dividend_label}")
+        smoke.tap_text("Salvar recebimento")
+        smoke.wait_for_scrolled("Provento recebido e registrado no caixa.", contains=True)
+
         smoke.step = "restart before persistence verification"
         smoke.command("shell", "am", "force-stop", PACKAGE)
         smoke.command("shell", "am", "start", "-n", ACTIVITY)
@@ -116,7 +155,7 @@ def main() -> int:
         checks = (
             "ui-smoke-investment-cash",
             "ui-smoke-asset",
-            "Caixa R$ 935,00",
+            "Caixa R$ 937,75",
             "1,5 unidades",
             "custo R$ 75,00",
             "Mercado R$ 90,00",

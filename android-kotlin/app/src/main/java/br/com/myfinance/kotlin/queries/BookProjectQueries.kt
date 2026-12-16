@@ -26,7 +26,9 @@ object BookProjectQueries {
         val totals = mutableMapOf<Pair<Nature, Direction>, BigInteger>()
         for (record in BookMovementQueries.cashFlows(book, through)) {
             val movement = record.movement
-            if (movement.projectId != projectId || movement.flowKind in setOf(FlowKind.TRANSFER, FlowKind.INVESTMENT)) continue
+            if (movement.projectId != projectId || movement.flowKind in setOf(
+                    FlowKind.TRANSFER, FlowKind.INVESTMENT, FlowKind.INVESTMENT_DIVIDEND,
+                )) continue
             val key = movement.nature to movement.direction
             totals[key] = (totals[key] ?: BigInteger.ZERO) + BigInteger.valueOf(movement.amountMinor)
         }

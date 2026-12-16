@@ -9,14 +9,14 @@ data class UnvalidatedLegacySnapshot(val schemaVersion: Int, val content: JSONOb
 
 /** Read-only inspection for migration proofs. This class never creates, upgrades or writes a book. */
 object LegacySnapshotReader {
-    private val tables = listOf("movements", "accounts", "categories", "projects", "cards", "preferences", "operations", "obligations", "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules", "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets", "trades", "tools")
+    private val tables = listOf("movements", "accounts", "categories", "projects", "cards", "preferences", "operations", "obligations", "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules", "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets", "trades", "investmentDividends", "tools")
 
     fun read(db: SQLiteDatabase): UnvalidatedLegacySnapshot {
         fun scalar(query: String): String = db.rawQuery(query, emptyArray()).use { c -> check(c.moveToFirst()); c.getString(0) }
         check(scalar("PRAGMA cipher_version").isNotBlank())
         check(scalar("PRAGMA integrity_check") == "ok")
         val schema = scalar("PRAGMA user_version").toInt()
-        require(schema in 1..3) { "Versão de banco desconhecida." }
+        require(schema in 1..4) { "Versão de banco desconhecida." }
         db.rawQuery("PRAGMA foreign_key_check", emptyArray()).use { check(!it.moveToFirst()) }
         val book = JSONObject()
         val revision: Int
@@ -29,11 +29,13 @@ object LegacySnapshotReader {
         for (table in tables) {
             val rows = JSONArray()
             // The identifiers are static program constants, not imported data.
-            db.rawQuery("SELECT id, payload FROM $table ORDER BY rowid", emptyArray()).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val row = JSONObject(cursor.getString(1))
-                    check(cursor.getString(0) == row.getString("id"))
-                    rows.put(row)
+            if (table != "investmentDividends" || schema >= 4) {
+                db.rawQuery("SELECT id, payload FROM $table ORDER BY rowid", emptyArray()).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val row = JSONObject(cursor.getString(1))
+                        check(cursor.getString(0) == row.getString("id"))
+                        rows.put(row)
+                    }
                 }
             }
             book.put(table, rows)

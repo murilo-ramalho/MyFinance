@@ -15,6 +15,7 @@ from pathlib import Path
 
 from avd_ui_backup_smoke import REPOSITORY, open_backup_picker, random_secret
 from avd_ui_smoke import ACTIVITY, DEFAULT_APK, MONTH_NAMES_PT_BR, PACKAGE, SmokeFailure, UiSmoke, locate_adb
+from avd_ui_upgrade_smoke import apk_package_version, installed_version_code
 
 
 SYNTHETIC_COMPLETE_ENCRYPTOR = r"""
@@ -134,6 +135,7 @@ def main() -> int:
     parser.add_argument("--serial", required=True, help="ADB serial for a disposable Android emulator")
     parser.add_argument("--destination-serial", help="Optional second disposable emulator for cross-device restore")
     parser.add_argument("--apk", type=Path, default=DEFAULT_APK)
+    parser.add_argument("--upgrade-apk", type=Path, help="Optional newer Kotlin APK to install after restoring the full synthetic book")
     parser.add_argument("--adb", type=Path, help="Path to adb; defaults to the configured Android SDK")
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
@@ -145,6 +147,8 @@ def main() -> int:
         parser.error("Source and destination must be separate emulator instances.")
     if not args.apk.is_file():
         parser.error("Build the debug APK first or pass --apk.")
+    if args.upgrade_apk is not None and not args.upgrade_apk.is_file():
+        parser.error("The upgrade APK must exist.")
 
     safe_to_clear = False
     destination_safe_to_clear = False
@@ -168,6 +172,15 @@ def main() -> int:
         adb = str(args.adb) if args.adb is not None else locate_adb()
         if args.adb is not None and not args.adb.is_file():
             raise SmokeFailure("The supplied adb executable does not exist.")
+        original_version_code: int | None = None
+        upgrade_version_code: int | None = None
+        if args.upgrade_apk is not None:
+            original_package, original_version_code = apk_package_version(args.apk, adb)
+            updated_package, upgrade_version_code = apk_package_version(args.upgrade_apk, adb)
+            if original_package != PACKAGE or updated_package != PACKAGE:
+                raise SmokeFailure(f"Both APKs must use the isolated package {PACKAGE}.")
+            if upgrade_version_code <= original_version_code:
+                raise SmokeFailure("The upgrade APK must have a higher versionCode than the restored-book APK.")
         smoke = UiSmoke(adb, args.serial, args.timeout)
         smoke.step = "emulator verification"
         if smoke.shell("getprop", "ro.kernel.qemu") != "1":
@@ -202,8 +215,15 @@ def main() -> int:
             raise SmokeFailure("Synthetic credentials were not independent.")
 
         smoke.step = "isolated package setup"
+        if upgrade_version_code is not None:
+            installed_packages = smoke.shell("pm", "list", "packages", PACKAGE).splitlines()
+            if f"package:{PACKAGE}" in installed_packages:
+                smoke.command("shell", "am", "force-stop", PACKAGE)
+                smoke.command("uninstall", PACKAGE)
         smoke.command("install", "-r", str(args.apk))
         safe_to_clear = True
+        if original_version_code is not None and installed_version_code(smoke) != original_version_code:
+            raise SmokeFailure("The installed original APK does not match its manifest versionCode.")
         smoke.shell("pm", "clear", PACKAGE)
         with tempfile.NamedTemporaryFile(prefix="myfinance-roundtrip-input-", suffix=".cofrebackup.json", delete=False) as temporary:
             temporary.write(make_complete_synthetic_backup(source_recovery_password, month, device_today))
@@ -230,6 +250,21 @@ def main() -> int:
         smoke.hide_keyboard()
         smoke.tap_text("Criar perfil com este backup")
         smoke.wait_for("Início", timeout=180)
+
+        if upgrade_version_code is not None:
+            smoke.step = "installing the newer APK over the full synthetic book"
+            smoke.command("shell", "am", "force-stop", PACKAGE)
+            smoke.command("install", "-r", str(args.upgrade_apk))
+            if installed_version_code(smoke) != upgrade_version_code:
+                raise SmokeFailure("Android package manager did not install the expected upgrade version.")
+
+            smoke.step = "reopening the full synthetic book after APK update"
+            smoke.command("shell", "am", "start", "-S", "-n", ACTIVITY)
+            smoke.wait_for("Desbloquear cofre", timeout=120)
+            smoke.type_field("Senha local", local_password, password=True)
+            smoke.hide_keyboard()
+            smoke.tap_text("Desbloquear com senha")
+            smoke.wait_for("Início", timeout=180)
 
         smoke.step = "opening backup export settings"
         smoke.tap_text("Perfil")
@@ -264,7 +299,13 @@ def main() -> int:
         restore_file = output_file
         if destination_smoke is not None:
             destination_smoke.step = "installing the isolated app on the destination emulator"
-            destination_smoke.command("install", "-r", str(args.apk))
+            destination_apk = args.upgrade_apk or args.apk
+            if args.upgrade_apk is not None:
+                installed_packages = destination_smoke.shell("pm", "list", "packages", PACKAGE).splitlines()
+                if f"package:{PACKAGE}" in installed_packages:
+                    destination_smoke.command("shell", "am", "force-stop", PACKAGE)
+                    destination_smoke.command("uninstall", PACKAGE)
+            destination_smoke.command("install", "-r", str(destination_apk))
             destination_safe_to_clear = True
             destination_smoke.shell("pm", "clear", PACKAGE)
             destination_file = f"/sdcard/Download/{output_file}"

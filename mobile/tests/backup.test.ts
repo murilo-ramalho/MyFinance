@@ -5,6 +5,7 @@ import { encryptBook, decryptBook, decryptEnvelope, encryptEnvelope, SCRYPT_PROF
 import { createDemoBook } from '../src/demo/demoData.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
 import { BOOK_TABLES, validateBook } from '../src/domain/bookCommands.ts';
+import type { FinanceBook } from '../src/domain/book.ts';
 import { createCompleteMigrationBook } from './fixtures/completeMigrationBook.ts';
 
 const crypto: CryptoProvider = {
@@ -46,6 +47,21 @@ test('complete migration fixture survives authenticated backup with every persis
   const restored = await decryptBook(serialized, recovery, crypto);
   assert.deepEqual(restored, book);
   assert.deepEqual(new FinanceStore(restored).snapshot(), book);
+});
+
+test('authenticated pre-v4 backup imports with an empty dividend collection and preserves legacy rows', async () => {
+  const current = createDemoBook('2026-12', '2026-12-12');
+  current.assets.push({ id: 'legacy-asset', name: 'Ativo legado', marketUnitPriceMinor: 1200, valuedOn: '2026-12-01' });
+  const legacy = JSON.parse(JSON.stringify(current)) as Omit<FinanceBook, 'investmentDividends'> & { investmentDividends?: FinanceBook['investmentDividends'] };
+  delete (legacy as Partial<FinanceBook>).investmentDividends;
+  const serialized = await encryptEnvelope(JSON.stringify(legacy), 'backup', recovery, crypto);
+  const restored = await decryptBook(serialized, recovery, crypto);
+  assert.deepEqual(restored.investmentDividends, []);
+  assert.deepEqual(restored.movements, current.movements);
+  assert.deepEqual(restored.assets, legacy.assets);
+  assert.deepEqual(restored.trades, current.trades);
+  assert.deepEqual(restored.audit, legacy.audit);
+  assert.deepEqual(restored.requests, legacy.requests);
 });
 
 test('wrong passwords and tampered ciphertext, tag or authenticated header are rejected before restore', async () => {

@@ -6,7 +6,7 @@ import { isMovementPaymentMethod, monthAtOffset, monthOf, validateCivilDate, val
 
 export const BOOK_TABLES = ['movements', 'accounts', 'categories', 'projects', 'cards', 'preferences', 'operations', 'obligations',
   'settlements', 'refunds', 'transfers', 'reserves', 'plans', 'budgets', 'recurrenceRules',
-  'recurrenceExceptions', 'stockItems', 'stockLots', 'stockUses', 'productionCosts', 'assets', 'trades', 'tools'] as const;
+  'recurrenceExceptions', 'stockItems', 'stockLots', 'stockUses', 'productionCosts', 'assets', 'trades', 'investmentDividends', 'tools'] as const;
 
 function required(value: string, label: string): void {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError(`Informe ${label}.`);
@@ -383,11 +383,40 @@ export function validateBook(book: FinanceBook): void {
       if (sale.direction !== 'income' || sale.projectId !== cost.projectId) throw new TypeError('Vincule uma venda desse projeto.');
     }
   }
-  for (const asset of book.assets) { nonnegative(asset.marketUnitPriceMinor, 'Valor de mercado'); validateCivilDate(asset.valuedOn, 'Avaliação'); }
+  for (const asset of book.assets) {
+    nonnegative(asset.marketUnitPriceMinor, 'Valor de mercado'); validateCivilDate(asset.valuedOn, 'Avaliação');
+    const estimate = asset.estimatedDividendPerUnitMinor;
+    const period = asset.dividendPeriodMonths;
+    const next = asset.nextDividendOn;
+    const hasEstimate = estimate !== undefined && estimate !== null;
+    const hasPeriod = period !== undefined && period !== null;
+    const hasNext = next !== undefined && next !== null;
+    if (hasEstimate || hasPeriod || hasNext) {
+      if (!hasEstimate || !hasPeriod || !hasNext) throw new TypeError('Informe valor por unidade, periodicidade e próxima data do provento.');
+      integer(estimate, 'Provento estimado por unidade', true);
+      integer(period, 'Periodicidade do provento', true);
+      if (period > 1200) throw new RangeError('A periodicidade do provento não pode exceder 1200 meses.');
+      validateCivilDate(next, 'Próximo provento');
+    }
+  }
   for (const trade of book.trades) {
     reference(book.assets, trade.assetId, 'Ativo'); reference(book.accounts, trade.accountId, 'Conta');
     if (!['buy', 'sell'].includes(trade.kind)) throw new TypeError('Movimento de investimento inválido.');
     integer(trade.quantity, 'Quantidade', true); integer(trade.amountMinor, 'Valor', true); nonnegative(trade.costBasisMinor, 'Custo baixado'); validateCivilDate(trade.occurredOn, 'Investimento');
+  }
+  const dividendExpectedDates = new Set<string>();
+  for (const dividend of book.investmentDividends) {
+    reference(book.assets, dividend.assetId, 'Ativo do provento');
+    const account = reference(book.accounts, dividend.accountId, 'Conta do provento');
+    if (account.kind !== 'cash') throw new TypeError('O recebimento do provento precisa de uma conta de caixa.');
+    integer(dividend.amountMinor, 'Provento recebido', true);
+    validateCivilDate(dividend.receivedOn, 'Data do recebimento');
+    if (dividend.expectedOn !== null) {
+      validateCivilDate(dividend.expectedOn, 'Data esperada do provento');
+      const key = `${dividend.assetId}:${dividend.expectedOn}`;
+      if (dividendExpectedDates.has(key)) throw new TypeError('Já existe um recebimento para essa previsão do ativo.');
+      dividendExpectedDates.add(key);
+    }
   }
   for (const asset of book.assets) {
     let quantity = 0; let cost = 0;
@@ -761,6 +790,21 @@ export function applyFinanceCommand(book: FinanceBook, command: FinanceCommand, 
         || (command.trade.quantity === position.quantity && command.trade.costBasisMinor !== position.costMinor))) throw new RangeError('Resgate excede posição ou baixa de custo informada.');
       if (command.trade.kind === 'buy' && command.trade.costBasisMinor !== 0) throw new TypeError('Aporte não baixa custo anterior.');
       fresh(next.trades, command.trade); break;
+    }
+    case 'save-investment-dividend': {
+      const dividend = command.dividend;
+      actualDate(dividend.receivedOn, context);
+      const account = reference(next.accounts, dividend.accountId, 'Conta do provento');
+      if (account.kind !== 'cash') throw new TypeError('Escolha uma conta de caixa para receber o provento.');
+      reference(next.assets, dividend.assetId, 'Ativo do provento');
+      integer(dividend.amountMinor, 'Provento recebido', true);
+      if (dividend.expectedOn !== null) validateCivilDate(dividend.expectedOn, 'Data esperada do provento');
+      if (next.investmentDividends.some((entry) => entry.id !== dividend.id && entry.assetId === dividend.assetId
+        && entry.expectedOn !== null && entry.expectedOn === dividend.expectedOn && dividend.expectedOn !== null)) {
+        throw new TypeError('Já existe um recebimento para essa previsão do ativo.');
+      }
+      put(next.investmentDividends, dividend);
+      break;
     }
     case 'save-tool': put(next.tools, command.tool); break;
     case 'tool-use': {

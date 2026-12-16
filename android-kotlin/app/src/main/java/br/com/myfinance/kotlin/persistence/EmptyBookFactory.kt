@@ -9,7 +9,7 @@ object EmptyBookFactory {
         "movements", "accounts", "projects", "cards", "operations", "obligations",
         "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules",
         "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets",
-        "trades", "tools", "audit", "requests",
+        "trades", "investmentDividends", "tools", "audit", "requests",
     )
 
     fun create(openingMonth: String): JSONObject {

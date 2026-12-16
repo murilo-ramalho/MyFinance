@@ -543,6 +543,33 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         }
     }
 
+    fun saveInvestmentDividend(input: InvestmentDividendInput, context: CommandContext): JSONObject {
+        val command = JSONObject().put("kind", "save-investment-dividend").put("dividend", investmentDividendJson(input))
+        return executeAuditedMutation("save-investment-dividend", "provento de investimento", command, context) { next ->
+            actualDate(input.receivedOn, context.today)
+            require(input.id.isNotBlank()) { "Identificador do provento inválido." }
+            Exact.requireSafe(input.amountMinor, positive = true)
+            if (input.expectedOn != null) Movements.validateDate(input.expectedOn)
+            findById(next.getJSONArray("assets"), input.assetId)
+                ?: throw IllegalArgumentException("Ativo do provento inexistente.")
+            val account = findById(next.getJSONArray("accounts"), input.accountId)
+                ?: throw IllegalArgumentException("Conta do provento inexistente.")
+            require(account.optString("kind") == "cash") { "Escolha uma conta de caixa para receber o provento." }
+            val dividends = next.getJSONArray("investmentDividends")
+            val duplicateDate = input.expectedOn?.let { expected ->
+                (0 until dividends.length()).any { index ->
+                    val row = dividends.getJSONObject(index)
+                    row.optString("id") != input.id && row.optString("assetId") == input.assetId
+                        && nullableString(row, "expectedOn") == expected
+                }
+            } ?: false
+            require(!duplicateDate) { "Já existe um recebimento para essa previsão do ativo." }
+            val row = investmentDividendJson(input)
+            val existingIndex = (0 until dividends.length()).firstOrNull { dividends.getJSONObject(it).optString("id") == input.id }
+            if (existingIndex == null) dividends.put(row) else dividends.put(existingIndex, row)
+        }
+    }
+
     fun saveStockItem(input: StockItemInput, context: CommandContext): JSONObject {
         val command = JSONObject().put("kind", "save-stock-item").put("item", stockItemJson(input))
         return executeAuditedMutation("save-stock-item", "item de estoque", command, context) { next ->
@@ -566,7 +593,13 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         executeOperation(operation, context, lot)
 
     fun consumeStock(input: StockUseInput, context: CommandContext): JSONObject {
-        val command = JSONObject().put("kind", "consume-stock").put("use", stockUseJson(input))
+        val command = JSONObject().put("kind", "consume-stock")
+            .put("id", input.id)
+            .put("itemId", input.itemId)
+            .put("quantity", input.quantity)
+            .put("occurredOn", input.occurredOn)
+            .put("projectId", input.projectId ?: JSONObject.NULL)
+            .put("loss", input.kind == "loss")
         return executeAuditedMutation("consume-stock", "consumo de estoque", command, context) { next ->
             actualDate(input.occurredOn, context.today)
             Exact.requireSafe(input.quantity, positive = true)
@@ -980,13 +1013,13 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         ruleId: String,
         scope: RecurrenceScope,
         position: Long,
-        occurrenceOn: String?,
+        from: String?,
         legalReleaseConfirmed: Boolean,
         context: CommandContext,
     ): JSONObject {
         val command = JSONObject().put("kind", "cancel-recurrence").put("ruleId", ruleId)
             .put("scope", scope.value).put("position", position)
-            .put("occurrenceOn", occurrenceOn ?: JSONObject.NULL)
+            .put("from", from ?: JSONObject.NULL)
             .put("legalReleaseConfirmed", legalReleaseConfirmed)
         return executeAuditedMutation("cancel-recurrence", "série", command, context) { next ->
             val ruleRow = findById(next.getJSONArray("recurrenceRules"), ruleId)
@@ -999,7 +1032,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
                 Exact.requireSafe(position)
                 require(position >= 0) { "Posição da ocorrência inválida." }
                 if (simple) validateSimpleOccurrence(ruleRow, position)
-                val through = occurrenceOn?.also(Movements::validateDate)
+                val through = from?.also(Movements::validateDate)
                     ?: recurrenceScheduledDate(rule, position)
                 Recurrences.expand(rule, exceptions, rule.anchorOn, maxOf(rule.anchorOn, through))
                     .firstOrNull { it.position == position }
@@ -1158,13 +1191,6 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         val endIndex = endMonth.substring(0, 4).toInt() * 12 + endMonth.substring(5, 7).toInt()
         val count = endIndex - startIndex + 1
         require(count in 2..36) { "Escolha um término entre 2 e 36 meses, incluindo o primeiro." }
-        if (movement.projectId != null) {
-            val lastMonth = YearMonth.parse(endMonth)
-            val lastOccurrence = lastMonth.atDay(minOf(LocalDate.parse(anchor).dayOfMonth, lastMonth.lengthOfMonth())).toString()
-            val book = database.loadBook() ?: throw IOException("O livro local ainda não foi inicializado.")
-            validateProjectAssignment(book, movement.projectId, anchor)
-            validateProjectAssignment(book, movement.projectId, lastOccurrence)
-        }
         return execute(movement, context, Series(count, ruleId))
     }
 
@@ -1183,8 +1209,17 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         for (index in 0 until requests.length()) {
             val previous = requests.getJSONObject(index)
             if (previous.getString("id") != context.requestId) continue
-            if (previous.getString("content") != content) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
+            if (!sameRequestContent(previous.getString("content"), content)) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
             return current
+        }
+
+        if (series != null && movement.projectId != null) {
+            val anchorDate = movement.occurredOn ?: movement.expectedOn
+                ?: throw IllegalArgumentException("Informe a data do fato para repetir.")
+            val anchor = LocalDate.parse(anchorDate)
+            val lastMonth = YearMonth.from(anchor).plusMonths((series.count - 1).toLong())
+            val lastOccurrence = lastMonth.atDay(minOf(anchor.dayOfMonth, lastMonth.lengthOfMonth())).toString()
+            validateProjectAssignment(current, movement.projectId, lastOccurrence)
         }
 
         val next = JSONObject(current.toString())
@@ -1258,6 +1293,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         appendAudit(current, next, context, if (series == null) "save-movement" else "save-movement-series", content)
         try {
             BookStructureChecks.check(next)
+            BookFinancialQueries.assertSafeAmounts(next, context.today)
         } catch (_: Exception) {
             throw IllegalArgumentException("A movimentação não passou pela validação financeira do livro.")
         }
@@ -1281,8 +1317,8 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         val expectedRevision = current.getJSONArray("audit").length()
         require(stockLot == null || acquisitionPlanId == null) { "A compra não pode converter uma aquisição e um lote na mesma ação." }
         val command = when {
-            stockLot != null -> JSONObject().put("kind", "purchase-stock").put("operation", operationJson(input)).put("lot", stockLotJson(stockLot))
-            acquisitionPlanId != null -> JSONObject().put("kind", "convert-plan").put("planId", acquisitionPlanId).put("operation", operationJson(input))
+            stockLot != null -> JSONObject().put("kind", "purchase-stock").put("operation", operationInputJson(input)).put("lot", stockLotJson(stockLot))
+            acquisitionPlanId != null -> JSONObject().put("kind", "convert-plan").put("planId", acquisitionPlanId).put("operation", operationInputJson(input))
             else -> operationCommandJson(input)
         }
         val content = canonical(JSONObject().put("command", command).put("context", contextJson(context)))
@@ -1290,7 +1326,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         for (index in 0 until requests.length()) {
             val previous = requests.getJSONObject(index)
             if (previous.getString("id") != context.requestId) continue
-            if (previous.getString("content") != content) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
+            if (!sameRequestContent(previous.getString("content"), content)) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
             return current
         }
         stockLot?.let { validateStockLot(input, it, context, current) }
@@ -1318,6 +1354,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         appendAudit(current, next, context, auditKind, content)
         try {
             BookStructureChecks.check(next)
+            BookFinancialQueries.assertSafeAmounts(next, context.today)
         } catch (_: Exception) {
             throw IllegalArgumentException(if (stockLot == null) "A operação não passou pela validação financeira do livro." else "A compra de estoque não passou pela validação financeira do livro.")
         }
@@ -1455,26 +1492,29 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
 
     private fun operationCommandJson(input: OperationInput): JSONObject = JSONObject()
         .put("kind", "create-operation")
-        .put("operation", JSONObject()
-            .put("id", input.id)
-            .put("title", input.title)
-            .put("direction", input.direction.name.lowercase(Locale.ROOT))
-            .put("amountMinor", input.amountMinor)
-            .put("nature", input.nature.name.lowercase(Locale.ROOT))
-            .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
-            .put("expectedOn", input.expectedOn ?: JSONObject.NULL)
-            .put("accountId", input.accountId)
-            .put("categoryId", input.categoryId ?: JSONObject.NULL)
-            .put("projectId", input.projectId ?: JSONObject.NULL)
-            .put("cardId", input.cardId ?: JSONObject.NULL)
-            .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
-            .put("dueOn", input.dueOn)
-            .put("installmentCount", input.installmentCount)
-            .put("shortMonthPolicy", input.shortMonthPolicy.name.lowercase(Locale.ROOT).replace('_', '-'))
-            .apply { input.initialPaidMinor?.let { put("initialPaidMinor", it) } }
-            .put("settledOn", input.settledOn ?: JSONObject.NULL)
-            .put("occurredTime", input.occurredTime ?: JSONObject.NULL)
-            .put("settledTime", input.settledTime ?: JSONObject.NULL))
+        .put("operation", operationInputJson(input))
+
+    /** Full command input for the idempotency record; operationJson is only the persisted row. */
+    private fun operationInputJson(input: OperationInput): JSONObject = JSONObject()
+        .put("id", input.id)
+        .put("title", input.title)
+        .put("direction", input.direction.name.lowercase(Locale.ROOT))
+        .put("amountMinor", input.amountMinor)
+        .put("nature", input.nature.name.lowercase(Locale.ROOT))
+        .put("occurredOn", input.occurredOn ?: JSONObject.NULL)
+        .put("expectedOn", input.expectedOn ?: JSONObject.NULL)
+        .put("accountId", input.accountId)
+        .put("categoryId", input.categoryId ?: JSONObject.NULL)
+        .put("projectId", input.projectId ?: JSONObject.NULL)
+        .put("cardId", input.cardId ?: JSONObject.NULL)
+        .apply { input.paymentMethod?.let { put("paymentMethod", paymentMethodJson(it)) } }
+        .put("dueOn", input.dueOn)
+        .put("installmentCount", input.installmentCount)
+        .put("shortMonthPolicy", input.shortMonthPolicy.name.lowercase(Locale.ROOT).replace('_', '-'))
+        .apply { input.initialPaidMinor?.let { put("initialPaidMinor", it) } }
+        .apply { input.occurredTime?.let { put("occurredTime", it) } }
+        .apply { input.settledOn?.let { put("settledOn", it) } }
+        .apply { input.settledTime?.let { put("settledTime", it) } }
 
     private fun operationJson(input: OperationInput, planId: String? = null): JSONObject = JSONObject()
         .put("id", input.id)
@@ -1507,7 +1547,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         for (index in 0 until requests.length()) {
             val previous = requests.getJSONObject(index)
             if (previous.getString("id") != context.requestId) continue
-            if (previous.getString("content") != content) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
+            if (!sameRequestContent(previous.getString("content"), content)) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
             return current
         }
 
@@ -1536,6 +1576,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         appendAudit(current, next, context, if (correction) "correct-settlement" else "settle", content)
         try {
             BookStructureChecks.check(next)
+            BookFinancialQueries.assertSafeAmounts(next, context.today)
         } catch (_: Exception) {
             throw IllegalArgumentException("O pagamento não passou pela validação financeira do livro.")
         }
@@ -1725,7 +1766,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         for (index in 0 until requests.length()) {
             val previous = requests.getJSONObject(index)
             if (previous.getString("id") != context.requestId) continue
-            if (previous.getString("content") != content) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
+            if (!sameRequestContent(previous.getString("content"), content)) throw IllegalArgumentException("Solicitação repetida com conteúdo diferente.")
             return current
         }
 
@@ -1734,6 +1775,7 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         appendAudit(current, next, context, command.optString("kind", kind), content)
         try {
             BookStructureChecks.check(next)
+            BookFinancialQueries.assertSafeAmounts(next, context.today)
         } catch (_: Exception) {
             throw IllegalArgumentException("A ação de $subject não passou pela validação financeira do livro.")
         }
@@ -1873,7 +1915,11 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
 
     private fun investmentAssetJson(input: InvestmentAssetInput): JSONObject = JSONObject()
         .put("id", input.id).put("name", input.name).put("marketUnitPriceMinor", input.marketUnitPriceMinor)
-        .put("valuedOn", input.valuedOn)
+        .put("valuedOn", input.valuedOn).apply {
+            input.estimatedDividendPerUnitMinor?.let { put("estimatedDividendPerUnitMinor", it) }
+            input.dividendPeriodMonths?.let { put("dividendPeriodMonths", it) }
+            input.nextDividendOn?.let { put("nextDividendOn", it) }
+        }
 
     private fun investmentTradeJson(input: InvestmentTradeInput): JSONObject = JSONObject()
         .put("id", input.id).put("assetId", input.assetId).put("kind", input.kind.value)
@@ -1881,9 +1927,14 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         .put("costBasisMinor", input.costBasisMinor).put("accountId", input.accountId)
         .put("occurredOn", input.occurredOn)
 
+    private fun investmentDividendJson(input: InvestmentDividendInput): JSONObject = JSONObject()
+        .put("id", input.id).put("assetId", input.assetId).put("amountMinor", input.amountMinor)
+        .put("receivedOn", input.receivedOn).put("expectedOn", input.expectedOn ?: JSONObject.NULL)
+        .put("accountId", input.accountId)
+
     private fun budgetJson(input: BudgetInput): JSONObject = JSONObject()
         .put("id", input.id).put("categoryId", input.categoryId).put("month", input.month)
-        .put("amountMinor", input.amountMinor)
+        .put("amountMinor", input.amountMinor).put("baselineMinor", input.baselineMinor)
 
     private fun stockItemJson(input: StockItemInput): JSONObject = JSONObject()
         .put("id", input.id).put("name", input.name).put("unit", input.unit)
@@ -2029,6 +2080,21 @@ class BookCommandService(private val database: SqlCipherBookDatabase) {
         else -> throw IllegalArgumentException("Conteúdo de solicitação inválido.")
     }
 
+    private fun sameRequestContent(previous: String, current: String): Boolean = runCatching {
+        fun comparable(content: String): String {
+            val normalized = JSONObject(content)
+            val command = normalized.optJSONObject("command") ?: return canonical(normalized)
+            if (command.optString("kind") in setOf("create-operation", "convert-plan", "purchase-stock")) {
+                val operation = command.optJSONObject("operation")
+                if (operation != null) listOf("occurredTime", "settledOn", "settledTime").forEach { field ->
+                    if (operation.has(field) && operation.isNull(field)) operation.remove(field)
+                }
+            }
+            return canonical(normalized)
+        }
+        comparable(previous) == comparable(current)
+    }.getOrDefault(false)
+
     private data class Series(val count: Int, val ruleId: String)
 
     companion object {
@@ -2077,8 +2143,16 @@ data class ToolInput(
     val residualMinor: Long,
     val uses: Long,
 )
-data class BudgetInput(val id: String, val categoryId: String, val month: String, val amountMinor: Long)
-data class InvestmentAssetInput(val id: String, val name: String, val marketUnitPriceMinor: Long, val valuedOn: String)
+data class BudgetInput(val id: String, val categoryId: String, val month: String, val amountMinor: Long, val baselineMinor: Long)
+data class InvestmentAssetInput(
+    val id: String,
+    val name: String,
+    val marketUnitPriceMinor: Long,
+    val valuedOn: String,
+    val estimatedDividendPerUnitMinor: Long? = null,
+    val dividendPeriodMonths: Long? = null,
+    val nextDividendOn: String? = null,
+)
 data class InvestmentTradeInput(
     val id: String,
     val assetId: String,
@@ -2088,6 +2162,14 @@ data class InvestmentTradeInput(
     val costBasisMinor: Long,
     val accountId: String,
     val occurredOn: String,
+)
+data class InvestmentDividendInput(
+    val id: String,
+    val assetId: String,
+    val amountMinor: Long,
+    val receivedOn: String,
+    val expectedOn: String?,
+    val accountId: String,
 )
 enum class InvestmentTradeKind(val value: String) { BUY("buy"), SELL("sell") }
 data class StockItemInput(val id: String, val name: String, val unit: String)

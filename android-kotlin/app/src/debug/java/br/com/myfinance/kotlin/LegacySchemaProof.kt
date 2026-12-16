@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 /** Replays only the bundled, synthetic fixture generated from the reference repository. */
 object LegacySchemaProof {
-    private val tables = listOf("movements", "accounts", "categories", "projects", "cards", "preferences", "operations", "obligations", "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules", "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets", "trades", "tools")
+    private val tables = listOf("movements", "accounts", "categories", "projects", "cards", "preferences", "operations", "obligations", "settlements", "refunds", "transfers", "reserves", "plans", "budgets", "recurrenceRules", "recurrenceExceptions", "stockItems", "stockLots", "stockUses", "productionCosts", "assets", "trades", "investmentDividends", "tools")
 
     private fun sameJson(left: Any?, right: Any?): Boolean = when {
         left is JSONObject && right is JSONObject -> {
@@ -42,8 +42,8 @@ object LegacySchemaProof {
             check(accepted == case.getBoolean("accepted"))
         }
         val snapshot = LegacySnapshotReader.read(db)
-        check(snapshot.schemaVersion == 3 && sameJson(snapshot.content, expected))
-        db.rawQuery("PRAGMA user_version", emptyArray()).use { check(it.moveToFirst() && it.getInt(0) == 3) }
+        check(snapshot.schemaVersion == 4 && sameJson(snapshot.content, expected))
+        db.rawQuery("PRAGMA user_version", emptyArray()).use { check(it.moveToFirst() && it.getInt(0) == 4) }
         db.rawQuery("PRAGMA foreign_key_check", emptyArray()).use { check(!it.moveToFirst()) }
         db.rawQuery("SELECT version, opening_month, cushion_minor, baseline_json, revision FROM book_meta WHERE id = 1", emptyArray()).use { c ->
             check(c.moveToFirst() && c.getInt(0) == expected.getInt("version") && c.getString(1) == expected.getString("openingMonth") && c.getLong(2) == expected.getLong("cushionMinor"))
@@ -90,7 +90,7 @@ object LegacySchemaProof {
         onStage("migrated-snapshot-read")
         val snapshot = LegacySnapshotReader.read(db)
         onStage("migrated-version-check")
-        check(snapshot.schemaVersion == 3)
+        check(snapshot.schemaVersion == 4)
         onStage("migrated-data-compare")
         check(sameJson(snapshot.content, expected))
         onStage("migrated-financial-validation")
@@ -99,7 +99,7 @@ object LegacySchemaProof {
 
     fun verifyRestored(db: SQLiteDatabase, expected: JSONObject) {
         val snapshot = LegacySnapshotReader.read(db)
-        check(snapshot.schemaVersion == 3 && sameJson(snapshot.content, expected))
+        check(snapshot.schemaVersion == 4 && sameJson(snapshot.content, expected))
         BookStructureChecks.check(snapshot.content)
     }
 

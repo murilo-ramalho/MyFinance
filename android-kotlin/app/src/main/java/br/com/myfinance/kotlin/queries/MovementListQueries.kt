@@ -153,7 +153,7 @@ object MovementListQueries {
 
     private fun eventClassOf(kind: FlowKind?): MovementListClass = when (kind) {
         FlowKind.TRANSFER -> MovementListClass.TRANSFER
-        FlowKind.INVESTMENT -> MovementListClass.INVESTMENT
+        FlowKind.INVESTMENT, FlowKind.INVESTMENT_DIVIDEND -> MovementListClass.INVESTMENT
         FlowKind.REFUND -> MovementListClass.REFUND
         FlowKind.EXTERNAL, null -> MovementListClass.EXTERNAL
     }
@@ -164,6 +164,7 @@ object MovementListQueries {
         id.startsWith("refund:") -> MovementListSource.REFUND
         id.startsWith("transfer:") -> MovementListSource.TRANSFER
         id.startsWith("trade:") -> MovementListSource.INVESTMENT
+        id.startsWith("investment-dividend:") -> MovementListSource.INVESTMENT
         id.startsWith("recurrence:") || recurrenceKey != null -> MovementListSource.RECURRENCE
         else -> MovementListSource.MOVEMENT
     }

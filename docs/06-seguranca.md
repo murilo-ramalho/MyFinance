@@ -83,6 +83,8 @@ Agentes falham de modos recorrentes: escolhem atalhos de segurança para contorn
 8. Import malicioso não gera SQL injection, fórmula CSV executável ou volume ilimitado de registros.
 9. Bibliotecas, lockfile, scripts, permissions e CI aprovados manualmente em revisão da release.
 
+CT-203 acrescentou prova no build nativo: a guarda recusa uma resposta vazia de `PRAGMA cipher_version`; um APK debug temporário sem `libsqlcipher.so` também recusou abrir um banco plaintext sintético e preservou seus bytes e conteúdo. O teste usou o certificado debug existente, instalou somente sobre o pacote Kotlin isolado e restaurou o APK normal ao final. Isso comprova o fail-closed nesses cenários reproduzidos; não substitui revisão humana nem validação em telefone físico.
+
 ## Referências
 
 - OWASP MASVS: https://mas.owasp.org/MASVS/

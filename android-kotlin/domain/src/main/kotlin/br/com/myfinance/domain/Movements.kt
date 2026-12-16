@@ -9,7 +9,7 @@ import java.util.Locale
 enum class Direction { INCOME, EXPENSE }
 enum class Nature { REALIZED, COMMITMENT, FORECAST }
 enum class MoneyType { DIGITAL, PHYSICAL }
-enum class FlowKind { EXTERNAL, TRANSFER, INVESTMENT, REFUND }
+enum class FlowKind { EXTERNAL, TRANSFER, INVESTMENT, REFUND, INVESTMENT_DIVIDEND }
 enum class PaymentMethod { DEBIT, PIX, TRANSFER, PHYSICAL_CASH, CREDIT_CARD, DIGITAL_OTHER }
 
 data class Movement(

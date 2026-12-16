@@ -37,7 +37,10 @@ def main() -> int:
         safe_to_clear = True
 
         smoke.step = "isolated debug package setup"
-        smoke.shell("am", "force-stop", PACKAGE)
+        installed_packages = smoke.shell("pm", "list", "packages", PACKAGE).splitlines()
+        if f"package:{PACKAGE}" in installed_packages:
+            smoke.shell("am", "force-stop", PACKAGE)
+            smoke.command("uninstall", PACKAGE)
         smoke.command("install", "-r", str(args.apk))
         smoke.shell("pm", "clear", PACKAGE)
         smoke.step = "SQLCipher and migration proof"
