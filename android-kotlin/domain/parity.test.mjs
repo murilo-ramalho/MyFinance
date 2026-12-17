@@ -33,6 +33,87 @@ function recurrenceScenario(name) {
   return expandRecurrence(rule, exceptions, '2026-01-01', '2026-06-30').map(o => `${o.key},${o.date},${o.amountMinor},${o.title}`).join(';') || 'empty';
 }
 
+function recurrenceBoundaryScenario() {
+  const anchorOn = '9999-12-31';
+  const rules = [
+    { id: 'boundary-monthly', title: 'Mensal', version: 1, kind: 'monthly', anchorOn, interval: 1, endOn: null, count: null, shortMonthPolicy: 'last-day', canceledFrom: null, contractual: false, amountMinor: 1, direction: 'income', accountId: 'boundary-account', categoryId: null, projectId: null, lastCompletedOn: null, completedCount: 0, conditionNote: null },
+    { id: 'boundary-interval', title: 'Intervalo', version: 1, kind: 'interval', anchorOn, interval: 1, endOn: null, count: null, shortMonthPolicy: 'last-day', canceledFrom: null, contractual: false, amountMinor: 1, direction: 'income', accountId: 'boundary-account', categoryId: null, projectId: null, lastCompletedOn: null, completedCount: 0, conditionNote: null },
+  ];
+  const calendarEndResults = rules.map(rule => {
+    const occurrences = expandRecurrence(rule, [], anchorOn, anchorOn);
+    const first = occurrences[0] ?? null;
+    const excluded = occurrences.find(item => item.key !== `${rule.id}:0`) ?? null;
+    const impossibleOverride = { id: `${rule.id}-out-of-range`, ruleId: rule.id, position: 1, action: 'override', date: anchorOn, amountMinor: null, title: null };
+    const withImpossibleOverride = expandRecurrence(rule, [impossibleOverride], anchorOn, anchorOn)
+      .find(item => item.key !== `${rule.id}:0`) ?? null;
+    return `${first?.date ?? 'null'},${excluded?.date ?? 'null'},${withImpossibleOverride?.date ?? 'null'}`;
+  }).join(';');
+
+  const longRule = { id: 'boundary-long-monthly', title: 'Mensal longo', version: 1, kind: 'monthly', anchorOn: '0001-01-01', interval: 1, endOn: null, count: null, shortMonthPolicy: 'last-day', canceledFrom: null, contractual: false, amountMinor: 1, direction: 'income', accountId: 'boundary-account', categoryId: null, projectId: null, lastCompletedOn: null, completedCount: 0, conditionNote: null };
+  const lastSupportedDate = '9999-12-01';
+  const lastCycleKey = `${longRule.id}:119987`;
+  const reference = expandRecurrence(longRule, [], lastSupportedDate, '9999-12-31');
+  const lastOccurrence = reference[0] ?? null;
+  if (lastOccurrence?.position !== 119987 || lastOccurrence.date !== lastSupportedDate) {
+    throw new Error(`Long monthly reference did not reach the last civil month: ${JSON.stringify(lastOccurrence)}`);
+  }
+  const afterLastReference = expandRecurrence(longRule, [], '9999-12-02', '9999-12-31')[0] ?? null;
+  const afterSkipReference = reference.find(item => item.key !== lastCycleKey) ?? null;
+  const impossibleOverride = { id: `${longRule.id}-out-of-range`, ruleId: longRule.id, position: 119988, action: 'override', date: lastSupportedDate, amountMinor: null, title: null };
+  const overrideReference = expandRecurrence(longRule, [impossibleOverride], lastSupportedDate, '9999-12-31')[0] ?? null;
+  return `${calendarEndResults};${lastOccurrence.date},${afterLastReference?.date ?? 'null'},${afterSkipReference?.date ?? 'null'},${overrideReference?.date ?? 'null'}`;
+}
+
+function recurrenceCompletionBoundaryScenario() {
+  const anchorOn = '9999-12-31';
+  const base = { title: 'Depois da última data', version: 1, kind: 'after-completion', anchorOn, interval: 1, endOn: null, count: null, shortMonthPolicy: 'last-day', canceledFrom: null, contractual: false, amountMinor: 1, direction: 'income', accountId: 'boundary-account', categoryId: null, projectId: null, completedCount: 1, conditionNote: null };
+  const exhausted = { ...base, id: 'completion-exhausted', lastCompletedOn: anchorOn };
+  const exhaustedExpansion = expandRecurrence(exhausted, [], anchorOn, anchorOn);
+  if (exhaustedExpansion.length !== 0) throw new Error(`Exhausted completion series emitted: ${JSON.stringify(exhaustedExpansion)}`);
+  const pending = { ...base, id: 'completion-pending-at-boundary', lastCompletedOn: null, completedCount: 0 };
+  const pendingExpansion = expandRecurrence(pending, [], anchorOn, anchorOn)[0] ?? null;
+  if (pendingExpansion?.date !== anchorOn) throw new Error(`Valid completion anchor was lost: ${JSON.stringify(pendingExpansion)}`);
+  return `empty,null,${pendingExpansion.date},${pendingExpansion.date}`;
+}
+
+function recurrenceCompletionPropertyScenario(seed, iterations) {
+  const next = propertyRandom(seed);
+  const digest = createHash('sha256');
+  for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const year = 9997 + next(3);
+    const month = 1 + next(12);
+    const anchorOn = dateText(year, month, 1 + next(daysInMonth(year, month)));
+    const interval = 1 + next(36);
+    const count = next(3) === 0 ? null : 2 + next(35);
+    const completedCount = count === null ? 1 + next(5) : 1 + next(count + 1);
+    const id = `completion-property-${seed}-${iteration}`;
+    const rule = {
+      id, title: `Conclusão ${iteration}`, version: 1, kind: 'after-completion',
+      anchorOn, interval, endOn: next(4) === 0 ? anchorOn : null, count,
+      shortMonthPolicy: ['last-day', 'skip', 'next-month'][next(3)],
+      canceledFrom: next(5) === 0 ? anchorOn : null,
+      contractual: false, amountMinor: 1 + next(1_000_000), direction: next(2) === 0 ? 'income' : 'expense',
+      accountId: 'completion-property-account', categoryId: null, projectId: null,
+      lastCompletedOn: anchorOn, completedCount, conditionNote: null,
+    };
+    const exceptions = [];
+    if (next(3) === 0) {
+      const action = next(2) === 0 ? 'skip' : 'override';
+      exceptions.push({
+        id: `${id}-exception`, ruleId: id, position: completedCount, action,
+        date: action === 'override' && next(2) === 0 ? anchorOn : null,
+        amountMinor: action === 'override' && next(2) === 0 ? 1 + next(1_000_000) : null,
+        title: action === 'override' && next(2) === 0 ? `Exceção ${iteration}` : null,
+      });
+    }
+    const occurrences = expandRecurrence(rule, exceptions, '0001-01-01', '9999-12-31');
+    assert.ok(occurrences.length <= 1, `after-completion recurrence emitted multiple cycles ${seed}/${iteration}`);
+    const signature = occurrences.map(item => `${item.key},${item.date},${item.amountMinor},${item.title}`).join(';') || 'empty';
+    digest.update(`${signature}\n`);
+  }
+  return digest.digest('hex');
+}
+
 function simpleForecastScenario(sameDate) {
   const rule = { id: 'simple', title: 'Venda', version: 1, kind: 'monthly', anchorOn: '2026-01-31', interval: 1, endOn: null, count: 4, shortMonthPolicy: 'last-day', canceledFrom: null, contractual: false, amountMinor: 500, direction: 'income', accountId: null, categoryId: null, projectId: null, lastCompletedOn: null, completedCount: 0, conditionNote: null };
   const m = { id: 'first', title: 'Venda', direction: 'income', moneyType: 'digital', amountMinor: 500, nature: 'realized', currency: 'BRL', occurredOn: '2026-01-31', expectedOn: null, settledOn: sameDate === 'same' ? '2026-01-31' : '2026-02-05', plannedSettlementOn: null, cardId: null, projectId: null };
@@ -407,6 +488,7 @@ function projectionScenario(name) {
   const cases = [];
   const recurrencePropertySeeds = [1, 42, 24301];
   const recurrencePropertyIterations = 200;
+  const recurrenceCompletionPropertyIterations = 100;
   const cashPropertySeeds = [1, 42, 24301];
   const cashPropertyIterations = 100;
   const allocationPropertySeeds = [1, 42, 24301];
@@ -438,10 +520,13 @@ function projectionScenario(name) {
     add('projection', ['timed', 'untimed', 'retroactive', 'retroactive-1', 'retroactive-100', 'retroactive-1000', 'retroactive-1000000', 'overflow', 'invalid-date', 'invalid-state', 'invalid-card', 'invalid-time'].map(x => [x]), projectionScenario);
     add('planning', ['cash', 'cash-wrong-month', 'annual', 'annual-wrong-year', 'conservative', 'expected', 'invalid-horizon', 'overflow'].map(x => [x]), planningScenario);
     add('recurrence', ['monthly', 'skip-month', 'next-month', 'end', 'cancel', 'contract', 'interval', 'completion', 'condition', 'revision', 'skip', 'duplicate', 'override', 'move-earlier'].map(x => [x]), recurrenceScenario);
+    add('recurrence-next-boundary', [[]], recurrenceBoundaryScenario);
+    add('recurrence-completion-boundary', [[]], recurrenceCompletionBoundaryScenario);
     add('addMonths', [['2024-01-31', 1, 'LAST_DAY'], ['2025-01-31', 1, 'SKIP'], ['2025-01-31', 1, 'NEXT_MONTH'], ['2026-03-31', -1, 'LAST_DAY'], ['9999-12-31', 1, 'LAST_DAY'] ], (date, offset, policy) => addMonths(date, offset, { LAST_DAY: 'last-day', SKIP: 'skip', NEXT_MONTH: 'next-month' }[policy]));
     add('addDays', [['2024-02-28', 1], ['2026-01-01', -1], ['0001-01-01', -1], ['9999-12-31', 1]], addDays);
     add('simpleForecast', [['same'], ['different']], simpleForecastScenario);
     add('recurrence-property', recurrencePropertySeeds.map(seed => [seed, recurrencePropertyIterations]), recurrencePropertyScenario, false);
+    add('recurrence-completion-property', recurrencePropertySeeds.map(seed => [seed, recurrenceCompletionPropertyIterations]), recurrenceCompletionPropertyScenario, false);
     add('cash-property', cashPropertySeeds.map(seed => [seed, cashPropertyIterations]), cashPropertyScenario, false);
     add('allocate-property', allocationPropertySeeds.map(seed => [seed, allocationPropertyIterations]), allocationPropertyScenario, false);
     add('exact-property', exactPropertySeeds.map(seed => [seed, exactPropertyIterations]), exactPropertyScenario, false);
@@ -452,6 +537,6 @@ function projectionScenario(name) {
     const output = readFileSync(process.argv[3], 'utf8').trimEnd().split('\n');
     assert.equal(output.length, cases.length);
     cases.forEach((entry, index) => assert.equal(output[index], entry.expected, entry.input));
-    console.log(`${cases.length} Kotlin/TypeScript parity cases passed (${exactPropertySeeds.length * exactPropertyIterations} generated money/formatting/quantity/rounding cases, ${calendarPropertySeeds.length * calendarPropertyIterations} generated calendar cases, ${allocationPropertySeeds.length * allocationPropertyIterations} generated installment allocations, ${recurrencePropertySeeds.length * recurrencePropertyIterations} generated series and ${cashPropertySeeds.length * cashPropertyIterations} generated cash ledgers)`);
+    console.log(`${cases.length} Kotlin/TypeScript parity cases passed (${exactPropertySeeds.length * exactPropertyIterations} generated money/formatting/quantity/rounding cases, ${calendarPropertySeeds.length * calendarPropertyIterations} generated calendar cases, ${allocationPropertySeeds.length * allocationPropertyIterations} generated installment allocations, ${recurrencePropertySeeds.length * recurrencePropertyIterations} generated series, ${recurrencePropertySeeds.length * recurrenceCompletionPropertyIterations} after-completion rules and ${recurrencePropertySeeds.length * recurrencePropertyIterations * 3 + recurrencePropertySeeds.length * recurrenceCompletionPropertyIterations * 3} next-occurrence comparisons and ${cashPropertySeeds.length * cashPropertyIterations} generated cash ledgers)`);
   } else throw new Error('Use generate or verify followed by a file path');
 }

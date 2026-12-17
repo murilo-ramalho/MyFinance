@@ -102,7 +102,9 @@ object Recurrences {
                 val n = position + if (completion && rule.lastCompletedOn != null) 1 else 0
                 val offset = Exact.safe(java.math.BigInteger.valueOf(n) * java.math.BigInteger.valueOf(rule.interval))
                 if (rule.kind == RecurrenceKind.INTERVAL) addDays(anchor, offset) else addMonths(anchor, offset, rule.shortMonthPolicy)
-            } catch (error: IllegalArgumentException) { if (position > 0) break else throw error }
+            } catch (error: IllegalArgumentException) {
+                if (position > 0 || (completion && rule.lastCompletedOn != null)) break else throw error
+            }
             val identity = if (completion) rule.completedCount + position else position
             val exception = overrides[identity]
             position++
@@ -166,7 +168,13 @@ object Recurrences {
 
         fun occurrenceAt(position: Long): RecurrenceOccurrence? {
             if (position < 0 || position >= maximum) return null
-            val base = scheduledDate(position) ?: return null
+            val base = try {
+                scheduledDate(position)
+            } catch (error: IllegalArgumentException) {
+                // Like expand(), a cycle beyond the supported civil calendar does not exist.
+                if (position == 0L && !(completion && rule.lastCompletedOn != null)) throw error
+                return null
+            } ?: return null
             if ((rule.endOn != null && base > rule.endOn) || (rule.canceledFrom != null && base >= rule.canceledFrom)) return null
             val identity = if (completion) rule.completedCount + position else position
             val exception = overrides[identity]
@@ -180,10 +188,18 @@ object Recurrences {
         val candidates = mutableListOf<RecurrenceOccurrence>()
         var position = seed
         while (position < maximum) {
-            val base = scheduledDate(position)
+            val base = try {
+                scheduledDate(position)
+            } catch (error: IllegalArgumentException) {
+                if (position == 0L && !(completion && rule.lastCompletedOn != null)) throw error
+                break
+            }
             if (base != null && ((rule.endOn != null && base > rule.endOn) || (rule.canceledFrom != null && base >= rule.canceledFrom))) break
             val occurrence = occurrenceAt(position)
-            if (occurrence != null && occurrence.date >= onOrAfter && occurrence.key !in excludedKeys) {
+            val exception = overrides[if (completion) rule.completedCount + position else position]
+            // Moved exceptions can reorder cycles; the exception pass below sorts them with regular dates.
+            val dateWasMoved = exception?.date != null && exception.date != base
+            if (occurrence != null && !dateWasMoved && occurrence.date >= onOrAfter && occurrence.key !in excludedKeys) {
                 candidates += occurrence
                 break
             }

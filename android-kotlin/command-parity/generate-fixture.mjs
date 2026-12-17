@@ -13,7 +13,7 @@ function run(command, reason) {
   const index = steps.length + 1;
   const context = {
     requestId: `command-parity-${String(index).padStart(2, '0')}`,
-    recordedAt: `2026-12-13T10:00:${String(index).padStart(2, '0')}.000Z`,
+    recordedAt: new Date(Date.UTC(2026, 11, 13, 10, 0, index)).toISOString(),
     today: '2026-12-31',
     ...(reason ? { reason } : {}),
   };
@@ -49,6 +49,14 @@ const project = {
 run({ kind: 'save-account', account: digitalAccount });
 run({ kind: 'save-account', account: physicalAccount });
 run({ kind: 'save-account', account: investmentAccount });
+run({ kind: 'set-preferences', timeZone: 'America/Sao_Paulo', horizon: '30-days' });
+run({ kind: 'save-reserve', reserve: {
+  id: 'parity-general-reserve', name: 'Reserva geral de paridade', amountMinor: 10000,
+} });
+run({ kind: 'transfer', transfer: {
+  id: 'parity-reserve-transfer', fromAccountId: digitalAccount.id, toAccountId: physicalAccount.id,
+  amountMinor: 20000, occurredOn: '2026-10-21',
+} });
 run({ kind: 'save-category', category: { id: 'parity-food', name: 'Alimentação de paridade', type: 'recurring' } });
 run({ kind: 'save-project', project });
 run({ kind: 'save-card', card: { id: 'parity-card', name: 'Cartão de paridade' } });
@@ -139,6 +147,63 @@ const cancelledRefund = {
 run({ kind: 'request-refund', refund: cancelledRefund });
 run({ kind: 'cancel-refund', refundId: cancelledRefund.id });
 
+const refundCorrectionOperation = {
+  id: 'parity-refund-correction-operation', title: 'Compra para correção de reembolso', direction: 'expense', amountMinor: 10000,
+  nature: 'commitment', occurredOn: '2026-10-20', expectedOn: null, accountId: digitalAccount.id,
+  categoryId: 'parity-food', projectId: null, cardId: null, paymentMethod: 'pix',
+  dueOn: '2026-11-10', installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+};
+run({ kind: 'create-operation', operation: refundCorrectionOperation });
+const refundCorrectionPayment = {
+  id: 'parity-refund-correction-payment', obligationId: `${refundCorrectionOperation.id}:installment:1`,
+  amountMinor: 10000, settledOn: '2026-10-28', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
+  paymentMethod: 'pix', settledTime: null,
+};
+run({ kind: 'settle', settlement: refundCorrectionPayment });
+const receivedRefundBeforeCorrection = {
+  id: 'parity-refund-correction-received', operationId: refundCorrectionOperation.id, amountMinor: 4000,
+  status: 'pending', plannedOn: '2026-10-31', receivedOn: null, destination: 'account',
+  accountId: digitalAccount.id, cardId: null, reason: 'Devolução parcial sintética',
+};
+run({ kind: 'request-refund', refund: receivedRefundBeforeCorrection });
+run({ kind: 'receive-refund', refundId: receivedRefundBeforeCorrection.id, receivedOn: '2026-10-31' });
+const pendingRefundBeforeCorrection = {
+  ...receivedRefundBeforeCorrection, id: 'parity-refund-correction-pending', amountMinor: 5000,
+};
+run({ kind: 'request-refund', refund: pendingRefundBeforeCorrection });
+run({ kind: 'cancel-refund', refundId: pendingRefundBeforeCorrection.id });
+run({ kind: 'correct-settlement', settlement: { ...refundCorrectionPayment, amountMinor: 8000 } },
+  'Correção sintética do pagamento após cancelar previsão de reembolso');
+const replacementRefundAfterCorrection = {
+  ...receivedRefundBeforeCorrection, id: 'parity-refund-correction-replacement', amountMinor: 4000,
+};
+run({ kind: 'request-refund', refund: replacementRefundAfterCorrection });
+run({ kind: 'receive-refund', refundId: replacementRefundAfterCorrection.id, receivedOn: '2026-11-10' });
+
+const receivedAndPendingRefundOperation = {
+  id: 'parity-active-pending-refund-operation', title: 'Compra com reembolso pendente de paridade', direction: 'expense', amountMinor: 10000,
+  nature: 'commitment', occurredOn: '2026-10-20', expectedOn: null, accountId: digitalAccount.id,
+  categoryId: 'parity-food', projectId: null, cardId: null, paymentMethod: 'pix',
+  dueOn: '2026-11-10', installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+};
+run({ kind: 'create-operation', operation: receivedAndPendingRefundOperation });
+const receivedAndPendingPayment = {
+  id: 'parity-active-pending-refund-payment', obligationId: `${receivedAndPendingRefundOperation.id}:installment:1`,
+  amountMinor: 10000, settledOn: '2026-10-28', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
+  paymentMethod: 'pix', settledTime: null,
+};
+run({ kind: 'settle', settlement: receivedAndPendingPayment });
+const alreadyReceivedBeforePending = {
+  id: 'parity-refund-active-received', operationId: receivedAndPendingRefundOperation.id, amountMinor: 4000,
+  status: 'pending', plannedOn: '2026-10-31', receivedOn: null, destination: 'account',
+  accountId: digitalAccount.id, cardId: null, reason: 'Devolução parcial sintética',
+};
+run({ kind: 'request-refund', refund: alreadyReceivedBeforePending });
+run({ kind: 'receive-refund', refundId: alreadyReceivedBeforePending.id, receivedOn: '2026-10-31' });
+run({ kind: 'request-refund', refund: {
+  ...alreadyReceivedBeforePending, id: 'parity-refund-active-pending', amountMinor: 5000,
+} });
+
 const cardOperation = {
   id: 'parity-card-operation', title: 'Compra no cartão de paridade', direction: 'expense', amountMinor: 1200,
   nature: 'commitment', occurredOn: '2026-12-10', expectedOn: null, accountId: digitalAccount.id,
@@ -223,6 +288,11 @@ run({ kind: 'purchase-stock', operation: {
   id: 'parity-stock-lot', itemId: 'parity-filament', operationId: 'parity-stock-operation',
   quantity: 1000, costMinor: 2000, acquiredOn: '2026-11-20',
 } });
+run({ kind: 'settle', settlement: {
+  id: 'parity-stock-settlement', obligationId: 'parity-stock-operation:installment:1', amountMinor: 2000,
+  settledOn: '2026-11-20', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
+  paymentMethod: 'pix', settledTime: null,
+} });
 run({ kind: 'consume-stock', id: 'parity-stock-use', itemId: 'parity-filament', quantity: 250,
   occurredOn: '2026-12-01', projectId: project.id, loss: false });
 run({ kind: 'save-production-cost', cost: {
@@ -246,6 +316,35 @@ run({ kind: 'settle', settlement: {
   id: 'parity-paid-occurrence-settlement', obligationId: paidObligation.id, amountMinor: paidObligation.amountMinor,
   settledOn: '2026-12-31', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
   settledTime: null,
+} });
+
+// Keep a late, rescheduled remainder distinct from an earlier partial payment and refund.
+const rescheduledRefundOperation = {
+  id: 'parity-rescheduled-refund-operation', title: 'Pagamento parcial reagendado', direction: 'expense', amountMinor: 10000,
+  nature: 'commitment', occurredOn: '2026-10-10', expectedOn: null, accountId: digitalAccount.id,
+  categoryId: 'parity-food', projectId: null, cardId: null, paymentMethod: 'pix',
+  dueOn: '2026-11-10', installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+};
+run({ kind: 'create-operation', operation: rescheduledRefundOperation });
+const rescheduledRefundObligation = book.obligations.find((entry) => entry.operationId === rescheduledRefundOperation.id);
+if (!rescheduledRefundObligation) throw new Error('Expected an obligation for the rescheduled refund fixture.');
+run({ kind: 'settle', settlement: {
+  id: 'parity-rescheduled-refund-partial-payment', obligationId: rescheduledRefundObligation.id, amountMinor: 4000,
+  settledOn: '2026-10-28', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
+  paymentMethod: 'pix', settledTime: null,
+} });
+run({ kind: 'reschedule', obligationId: rescheduledRefundObligation.id, plannedOn: '2026-12-02' });
+const rescheduledPartialRefund = {
+  id: 'parity-rescheduled-partial-refund', operationId: rescheduledRefundOperation.id, amountMinor: 1500,
+  status: 'pending', plannedOn: '2026-11-15', receivedOn: null, destination: 'account',
+  accountId: digitalAccount.id, cardId: null, reason: 'Devolução parcial sintética',
+};
+run({ kind: 'request-refund', refund: rescheduledPartialRefund });
+run({ kind: 'receive-refund', refundId: rescheduledPartialRefund.id, receivedOn: '2026-11-20' });
+run({ kind: 'settle', settlement: {
+  id: 'parity-rescheduled-refund-late-remainder', obligationId: rescheduledRefundObligation.id, amountMinor: 6000,
+  settledOn: '2026-12-02', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
+  paymentMethod: 'pix', settledTime: null,
 } });
 
 function operationInput(id, overrides = {}) {
@@ -287,14 +386,16 @@ reject('edit-operation-missing', { kind: 'edit-operation', operationId: 'missing
 reject('revise-operation-below-paid', { kind: 'revise-operation', operationId: 'parity-operation', title: 'Total inválido', amountMinor: 1,
   occurredOn: '2026-10-24', expectedOn: null, accountId: digitalAccount.id, categoryId: 'parity-food', projectId: project.id });
 reject('confirm-operation-zero-amount', { kind: 'confirm-operation', operationId: 'parity-forecast', amountMinor: 0, occurredOn: '2026-12-12' });
-reject('correct-settlement-reason-required', { kind: 'correct-settlement', settlement: { ...book.settlements.find((entry) => entry.id === 'parity-partial-settlement') } });
+reject('correct-settlement-over-received-and-pending-refunds', { kind: 'correct-settlement', settlement: {
+  ...book.settlements.find((entry) => entry.id === receivedAndPendingPayment.id), amountMinor: 8000,
+} }, 'Correção abaixo do total de reembolsos recebidos e pendentes');
 reject('promote-movement-operation-source', { kind: 'promote-movement', movementId: 'parity-operation' });
 reject('settle-exceeds-safe-remaining', { kind: 'settle', settlement: { id: 'negative-excess-payment', obligationId: 'parity-stock-operation:installment:1',
   amountMinor: Number.MAX_SAFE_INTEGER, settledOn: '2026-12-31', accountId: digitalAccount.id, method: 'cash', creditRefundId: null } });
 reject('pay-invoice-exceeds-payable', { kind: 'pay-invoice', cardId: 'parity-card', month: '2026-12', amountMinor: 1,
   accountId: digitalAccount.id, settledOn: '2026-12-31', paymentMethod: 'debit' });
 reject('reschedule-invalid-civil-date', { kind: 'reschedule', obligationId: 'parity-stock-operation:installment:1', plannedOn: '2026-02-30' });
-reject('waive-without-legal-release', { kind: 'waive', obligationIds: ['parity-stock-operation:installment:1'], legalReleaseConfirmed: false });
+reject('waive-without-legal-release', { kind: 'waive', obligationIds: ['parity-plan-operation:installment:1'], legalReleaseConfirmed: false });
 reject('request-refund-over-paid-eligible', { kind: 'request-refund', refund: { id: 'negative-excess-refund', operationId: 'parity-operation', amountMinor: 7500,
   status: 'pending', plannedOn: '2026-12-31', receivedOn: null, destination: 'account', accountId: digitalAccount.id, cardId: null, reason: 'Excesso sintético' } });
 reject('receive-refund-already-received', { kind: 'receive-refund', refundId: 'parity-refund', receivedOn: '2026-12-31' });
@@ -333,7 +434,7 @@ reject('set-preferences-invalid-time-zone', { kind: 'set-preferences', timeZone:
 
 const commandKinds = new Set(steps.map((step) => step.command.kind));
 const rejectedKinds = new Set(negativeCases.map((entry) => entry.command.kind));
-if (steps.length !== 54 || negativeCases.length !== 44 || commandKinds.size !== 44 || rejectedKinds.size !== 44
+if (steps.length !== 78 || negativeCases.length !== 44 || commandKinds.size !== 44 || rejectedKinds.size !== 44
   || [...commandKinds].some((kind) => !rejectedKinds.has(kind))) {
   throw new Error(`Expected one negative case per command kind; received ${negativeCases.length} cases for ${rejectedKinds.size} kinds.`);
 }

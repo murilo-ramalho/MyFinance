@@ -110,6 +110,10 @@ def main() -> int:
         smoke.hide_keyboard()
         smoke.type_field("Motivo", "ui-smoke-refund")
         smoke.hide_keyboard()
+        smoke.tap_text("Destino · ui-smoke-digital")
+        smoke.wait_for("Conta que receberá a devolução")
+        smoke.tap_list_item("ui-smoke-physical")
+        smoke.wait_for("Destino · ui-smoke-physical")
         smoke.tap_text("Salvar reembolso pendente")
         smoke.wait_for_scrolled("Reembolso previsto.", contains=True)
 

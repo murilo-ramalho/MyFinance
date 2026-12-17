@@ -3237,6 +3237,14 @@ class CipherProofActivity : Activity() {
                 proveMaterializedRecurrenceOverrideRollback(operationDb, file, key)
             }
             proveInvestmentDividendAtomicRollback()
+            proveCustomerSaleReturn()
+            proveUnreceivedSaleCancellation()
+            provePartiallyReceivedSaleCancellation()
+            provePendingRefundCancellationRollback()
+            proveRefundEligibilityAfterPaymentCorrection()
+            proveNextEligibleIncomeWithMovedOverride()
+            proveNextEligibleIncomeAtCalendarBoundary()
+            provePersistedLongRecurrenceBoundary()
 
             proveVaultRejectsUnsafeAggregateImport()
             proofStage = "vault-profile-create"
@@ -4443,6 +4451,14 @@ class CipherProofActivity : Activity() {
         baseContext: CommandContext,
     ) {
         proofStage = "corrected-early-payment-refund-setup"
+        fun realizedAccountFlow(book: JSONObject, accountId: String, through: String): Long =
+            BookMovementQueries.cashFlows(book, through).asSequence().map { it.movement }
+                .filter { it.accountId == accountId && it.nature == Nature.REALIZED
+                    && it.settledOn != null && it.settledOn <= through }
+                .fold(0L) { total, movement ->
+                    val signed = if (movement.direction == Direction.INCOME) movement.amountMinor else -movement.amountMinor
+                    Math.addExact(total, signed)
+                }
         val operation = OperationInput(
             id = "operation-ct050-refund-proof", title = "Compra sintética CT-050",
             direction = Direction.EXPENSE, amountMinor = 25000, nature = Nature.COMMITMENT,
@@ -4499,14 +4515,22 @@ class CipherProofActivity : Activity() {
         val refund = RefundInput(
             id = "refund-ct050-partial", operationId = operation.id, amountMinor = 10000,
             status = RefundStatus.PENDING, plannedOn = "2026-11-15", receivedOn = null,
-            destination = RefundDestination.ACCOUNT, accountId = "digital", cardId = null,
+            destination = RefundDestination.ACCOUNT, accountId = "physical", cardId = null,
             reason = "Devolução parcial sintética CT-050",
         )
         val pending = commands.requestRefund(refund, baseContext.copy(
             requestId = "request-ct050-refund-pending", recordedAt = "2026-12-05T16:18:33.000Z",
         ))
+        val pendingRefundFlow = BookMovementQueries.cashFlows(pending, "2026-11-30")
+            .single { it.movement.id == "refund:${refund.id}" }.movement
         check(BookFinancialQueries.cashPosition(pending, "2026-11-19")
-            == BookFinancialQueries.cashPosition(created, "2026-11-19") - 25000L)
+            == BookFinancialQueries.cashPosition(created, "2026-11-19") - 25000L
+            && pendingRefundFlow.accountId == "physical"
+            && pendingRefundFlow.nature == Nature.COMMITMENT
+            && realizedAccountFlow(pending, "digital", "2026-11-30")
+            == realizedAccountFlow(created, "digital", "2026-11-30") - 25000L
+            && realizedAccountFlow(pending, "physical", "2026-11-30")
+            == realizedAccountFlow(created, "physical", "2026-11-30"))
 
         proofStage = "corrected-early-payment-refund-receipt"
         val receivedContext = baseContext.copy(
@@ -4524,21 +4548,1182 @@ class CipherProofActivity : Activity() {
             .map { persisted.getJSONArray("refunds").getJSONObject(it) }.single { it.optString("id") == refund.id }
         val refundFlow = BookMovementQueries.cashFlows(persisted, "2026-11-30")
             .single { it.movement.id == "refund:${refund.id}" }
-        check(received.toString() == persisted.toString()
-            && savedOperation.optString("occurredOn") == "2026-11-03" && savedOperation.getLong("amountMinor") == 25000L
+        check(received.toString() == persisted.toString()) { "CT-050 receipt result differs from the SQLCipher book." }
+        check(savedOperation.optString("occurredOn") == "2026-11-03" && savedOperation.getLong("amountMinor") == 25000L
             && savedObligation.optString("dueOn") == "2026-11-30"
-            && savedPayment.optString("settledOn") == "2026-11-10" && savedPayment.getLong("amountMinor") == 25000L
-            && savedRefund.optString("status") == "received" && savedRefund.optString("receivedOn") == "2026-11-20"
-            && refundFlow.movement.nature == Nature.REALIZED && refundFlow.movement.settledOn == "2026-11-20"
-            && BookFinancialQueries.cashPosition(persisted, "2026-11-19")
-            == BookFinancialQueries.cashPosition(created, "2026-11-19") - 25000L
-            && BookFinancialQueries.cashPosition(persisted, "2026-11-20")
-            == BookFinancialQueries.cashPosition(created, "2026-11-20") - 15000L
-            && BookFinancialQueries.cashPosition(persisted, "2026-11-30")
-            == BookFinancialQueries.cashPosition(created, "2026-11-30") - 15000L)
+            && savedPayment.optString("settledOn") == "2026-11-10" && savedPayment.getLong("amountMinor") == 25000L) {
+            "CT-050 receipt changed the source operation, due date or original payment."
+        }
+        check(savedRefund.optString("status") == "received" && savedRefund.optString("receivedOn") == "2026-11-20"
+            && savedRefund.optString("accountId") == "physical"
+            && refundFlow.movement.accountId == "physical"
+            && refundFlow.movement.nature == Nature.REALIZED && refundFlow.movement.settledOn == "2026-11-20") {
+            "CT-050 receipt did not persist the selected destination account and effective date."
+        }
+        val digitalBalanceBeforeReceipt = realizedAccountFlow(pending, "digital", "2026-11-20")
+        val digitalBalanceAfterReceipt = realizedAccountFlow(persisted, "digital", "2026-11-20")
+        val physicalBalanceBeforeReceipt = realizedAccountFlow(pending, "physical", "2026-11-20")
+        val physicalBalanceAfterReceipt = realizedAccountFlow(persisted, "physical", "2026-11-20")
+        check(digitalBalanceAfterReceipt == digitalBalanceBeforeReceipt
+            && realizedAccountFlow(persisted, "physical", "2026-11-19")
+            == realizedAccountFlow(pending, "physical", "2026-11-19")
+            && physicalBalanceAfterReceipt == physicalBalanceBeforeReceipt + 10000L) {
+            "CT-050 account routing mismatch: digital $digitalBalanceBeforeReceipt->$digitalBalanceAfterReceipt; " +
+                "physical $physicalBalanceBeforeReceipt->$physicalBalanceAfterReceipt."
+        }
+        val cashBeforeReceive = BookFinancialQueries.cashPosition(created, "2026-11-20")
+        val cashBeforeReceiptDay = BookFinancialQueries.cashPosition(created, "2026-11-19")
+        val cashAfterReceiptDay = BookFinancialQueries.cashPosition(persisted, "2026-11-20")
+        val cashAtDueDate = BookFinancialQueries.cashPosition(persisted, "2026-11-30")
+        check(BookFinancialQueries.cashPosition(persisted, "2026-11-19") == cashBeforeReceiptDay - 25000L
+            && cashAfterReceiptDay == cashBeforeReceive - 15000L
+            && cashAtDueDate == BookFinancialQueries.cashPosition(created, "2026-11-30") - 15000L) {
+            "CT-050 consolidated cash dates mismatch: before=$cashBeforeReceive; received=$cashAfterReceiptDay; due=$cashAtDueDate."
+        }
         val revisionAfterReceipt = checkNotNull(database.currentRevision()) { "CT-050 revision disappeared after receiving refund" }
         val retried = commands.receiveRefund(refund.id, "2026-11-20", receivedContext)
         check(retried.toString() == persisted.toString() && database.currentRevision() == revisionAfterReceipt)
+    }
+
+    private fun proveCustomerSaleReturn() {
+        proofStage = "customer-sale-return-setup"
+        val file = File.createTempFile("customer-return-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético da devolução." }
+        val sqlCipherKey = ByteArray(32).also(SecureRandom()::nextBytes)
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in sqlCipherKey.indices) {
+                val value = sqlCipherKey[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> }, null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file, File("${file.path}-journal"), File("${file.path}-wal"), File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-12-01", "2026-12-01T10:00:$second.000Z",
+        )
+        var committedSnapshot = ""
+        var triggerCreated = false
+        try {
+            SqlCipherBookDatabase.open(file, sqlCipherKey).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-11"), null)
+                val commands = BookCommandService(database)
+                val saleAccount = AccountInput(
+                    id = "ct223-sale-account", name = "Conta da venda CT-223", kind = "cash",
+                    moneyType = "digital", openingOn = "2026-11-01", openingMinor = 10000, eligible = true,
+                )
+                val returnAccount = AccountInput(
+                    id = "ct223-return-account", name = "Conta da devolução CT-223", kind = "cash",
+                    moneyType = "physical", openingOn = "2026-11-01", openingMinor = 40000, eligible = true,
+                )
+                commands.saveAccount(saleAccount, context("ct223-save-sale-account", "00"))
+                commands.saveAccount(returnAccount, context("ct223-save-return-account", "01"))
+                val sale = OperationInput(
+                    id = "ct223-customer-sale", title = "Venda sintética CT-223",
+                    direction = Direction.INCOME, amountMinor = 20000, nature = Nature.COMMITMENT,
+                    occurredOn = "2026-11-10", expectedOn = "2026-11-10", accountId = saleAccount.id,
+                    categoryId = null, projectId = null, cardId = null, dueOn = "2026-11-10",
+                    installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    paymentMethod = PaymentMethod.PIX, initialPaidMinor = 20000, settledOn = "2026-11-10",
+                )
+                val created = commands.createOperation(sale, context("ct223-create-sale", "02"))
+                check(BookFinancialQueries.cashAccountBalance(created, saleAccount.id, "2026-11-10") == 30000L
+                    && BookFinancialQueries.cashAccountBalance(created, returnAccount.id, "2026-11-10") == 40000L)
+
+                val refund = RefundInput(
+                    id = "ct223-customer-return", operationId = sale.id, amountMinor = 5000,
+                    status = RefundStatus.PENDING, plannedOn = "2026-11-15", receivedOn = null,
+                    destination = RefundDestination.ACCOUNT, accountId = returnAccount.id, cardId = null,
+                    reason = "Devolução sintética CT-223",
+                )
+                val pending = commands.requestRefund(refund, context("ct223-request-return", "03"))
+                val pendingFlow = BookMovementQueries.cashFlows(pending, "2026-11-30")
+                    .single { it.movement.id == "refund:${refund.id}" }.movement
+                check(pendingFlow.direction == Direction.EXPENSE && pendingFlow.nature == Nature.COMMITMENT
+                    && pendingFlow.accountId == returnAccount.id
+                    && BookFinancialQueries.cashAccountBalance(pending, saleAccount.id, "2026-11-19") == 30000L
+                    && BookFinancialQueries.cashAccountBalance(pending, returnAccount.id, "2026-11-19") == 40000L
+                    && BookFinancialQueries.cashPosition(pending, "2026-11-19") == 70000L) {
+                    "CT-223 pending return changed settled cash or used the sale account."
+                }
+
+                proofStage = "customer-sale-return-audit-rollback-setup"
+                val receiptContext = context("ct224-receive-return-audit-failure", "04")
+                val pendingSnapshot = checkNotNull(database.loadBook()) { "CT-224 pending return book disappeared." }
+                val pendingRevision = database.currentRevision()
+                openRaw().use { raw ->
+                    raw.execSQL(
+                        """CREATE TRIGGER abort_ct224_return_audit BEFORE INSERT ON book_audit
+                            WHEN NEW.request_id = '${receiptContext.requestId}'
+                            BEGIN SELECT RAISE(ABORT, 'synthetic sale return audit failure'); END""".trimIndent(),
+                    )
+                }
+                triggerCreated = true
+                val beforeFailureFiles = encryptedFileSnapshot()
+                proofStage = "customer-sale-return-audit-rollback-attempt"
+                val rejected = try {
+                    commands.receiveRefund(refund.id, "2026-11-20", receiptContext)
+                    false
+                } catch (_: IOException) {
+                    true
+                }
+                val afterFailure = checkNotNull(database.loadBook()) { "CT-224 SQLCipher book disappeared after audit failure." }
+                val afterFailureFiles = encryptedFileSnapshot()
+                val bytesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                    && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+                check(rejected && bytesUnchanged && afterFailure.toString() == pendingSnapshot.toString()
+                    && database.currentRevision() == pendingRevision
+                    && afterFailure.getJSONArray("refunds").getJSONObject(0).optString("status") == "pending"
+                    && BookFinancialQueries.cashAccountBalance(afterFailure, saleAccount.id, "2026-11-20") == 30000L
+                    && BookFinancialQueries.cashAccountBalance(afterFailure, returnAccount.id, "2026-11-20") == 40000L
+                    && (0 until afterFailure.getJSONArray("audit").length()).none {
+                        afterFailure.getJSONArray("audit").getJSONObject(it).optString("requestId") == receiptContext.requestId
+                    }
+                    && (0 until afterFailure.getJSONArray("requests").length()).none {
+                        afterFailure.getJSONArray("requests").getJSONObject(it).optString("id") == receiptContext.requestId
+                    }) {
+                    "CT-224 failed audit changed the sale return, account balances, SQLCipher bytes, audit or revision."
+                }
+                openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct224_return_audit") }
+                triggerCreated = false
+
+                proofStage = "customer-sale-return-audit-rollback-retry"
+                val received = commands.receiveRefund(refund.id, "2026-11-20", receiptContext)
+                val persisted = checkNotNull(database.loadBook()) { "CT-223 book disappeared after receiving sale return." }
+                val savedSale = (0 until persisted.getJSONArray("operations").length())
+                    .map { persisted.getJSONArray("operations").getJSONObject(it) }
+                    .single { it.optString("id") == sale.id }
+                val savedRefund = (0 until persisted.getJSONArray("refunds").length())
+                    .map { persisted.getJSONArray("refunds").getJSONObject(it) }
+                    .single { it.optString("id") == refund.id }
+                val receivedFlow = BookMovementQueries.cashFlows(persisted, "2026-11-30")
+                    .single { it.movement.id == "refund:${refund.id}" }.movement
+                check(received.toString() == persisted.toString()
+                    && savedSale.optString("direction") == "income"
+                    && persisted.getJSONArray("settlements").length() == 1
+                    && savedRefund.optString("status") == "received"
+                    && savedRefund.optString("receivedOn") == "2026-11-20"
+                    && savedRefund.optString("accountId") == returnAccount.id
+                    && receivedFlow.direction == Direction.EXPENSE && receivedFlow.nature == Nature.REALIZED
+                    && receivedFlow.settledOn == "2026-11-20" && receivedFlow.accountId == returnAccount.id
+                    && BookFinancialQueries.cashAccountBalance(persisted, saleAccount.id, "2026-11-20") == 30000L
+                    && BookFinancialQueries.cashAccountBalance(persisted, returnAccount.id, "2026-11-19") == 40000L
+                    && BookFinancialQueries.cashAccountBalance(persisted, returnAccount.id, "2026-11-20") == 35000L
+                    && BookFinancialQueries.cashPosition(persisted, "2026-11-20") == 65000L) {
+                    "CT-223 sale return did not persist as an expense in the selected account and effective date."
+                }
+                val revisionAfterReceipt = requireNotNull(database.currentRevision())
+                val retried = commands.receiveRefund(refund.id, "2026-11-20", receiptContext)
+                check(retried.toString() == persisted.toString()
+                    && database.currentRevision() == revisionAfterReceipt) {
+                    "CT-223 identical receipt retry duplicated the return."
+                }
+                committedSnapshot = persisted.toString()
+            }
+
+            proofStage = "customer-sale-return-reopen"
+            SqlCipherBookDatabase.open(file, sqlCipherKey).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-223 SQLCipher book disappeared after reopen." }
+                check(restored.toString() == committedSnapshot
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct223-sale-account", "2026-11-30") == 30000L
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct223-return-account", "2026-11-30") == 35000L) {
+                    "CT-223 sale return or account balances changed after SQLCipher reopen."
+                }
+            }
+        } finally {
+            if (triggerCreated) runCatching { openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct224_return_audit") } }
+            rawKey.fill(0)
+            sqlCipherKey.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun proveUnreceivedSaleCancellation() {
+        proofStage = "unreceived-sale-cancellation-setup"
+        val file = File.createTempFile("unreceived-sale-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético da venda pendente." }
+        val sqlCipherKey = ByteArray(32).also(SecureRandom()::nextBytes)
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-12-01", "2026-12-01T11:00:$second.000Z",
+        )
+        var committedSnapshot = ""
+        try {
+            SqlCipherBookDatabase.open(file, sqlCipherKey).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-11"), null)
+                val commands = BookCommandService(database)
+                val account = AccountInput(
+                    id = "ct225-cash", name = "Conta CT-225", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-11-01", openingMinor = 30000, eligible = true,
+                )
+                commands.saveAccount(account, context("ct225-save-account", "00"))
+                val sale = OperationInput(
+                    id = "ct225-unreceived-sale", title = "Venda sintética ainda não recebida CT-225",
+                    direction = Direction.INCOME, amountMinor = 20000, nature = Nature.COMMITMENT,
+                    occurredOn = "2026-11-10", expectedOn = "2026-11-25", accountId = account.id,
+                    categoryId = null, projectId = null, cardId = null, dueOn = "2026-11-25",
+                    installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                )
+                val created = commands.createOperation(sale, context("ct225-create-sale", "01"))
+                val obligation = BookOperationQueries.openObligations(created).single { it.operationId == sale.id }
+                val pendingFlow = BookMovementQueries.cashFlows(created, "2026-11-30")
+                    .single { it.obligationId == obligation.obligationId }.movement
+                val cashBefore = BookFinancialQueries.cashPosition(created, "2026-11-30")
+                check(pendingFlow.direction == Direction.INCOME && pendingFlow.nature == Nature.COMMITMENT
+                    && pendingFlow.plannedSettlementOn == "2026-11-25"
+                    && cashBefore == 30000L
+                    && BookFinancialQueries.cashAccountBalance(created, account.id, "2026-11-30") == 30000L)
+
+                val rejectedContext = context("ct225-cancel-unconfirmed", "02")
+                val auditBefore = created.getJSONArray("audit").length()
+                val unconfirmedRejected = try {
+                    commands.cancelOperation(sale.id, false, rejectedContext)
+                    false
+                } catch (_: Exception) {
+                    true
+                }
+                val afterRejected = checkNotNull(database.loadBook()) { "CT-225 book disappeared after unconfirmed cancellation." }
+                check(unconfirmedRejected && afterRejected.toString() == created.toString()
+                    && database.currentRevision() == created.getJSONArray("audit").length()
+                    && afterRejected.getJSONArray("audit").length() == auditBefore) {
+                    "CT-225 cancellation without confirmation changed the SQLCipher book."
+                }
+
+                val cancelContext = context("ct225-cancel-sale", "03")
+                val cancelled = commands.cancelOperation(sale.id, true, cancelContext)
+                val persisted = checkNotNull(database.loadBook()) { "CT-225 cancelled receivable was not saved." }
+                val savedSale = (0 until persisted.getJSONArray("operations").length())
+                    .map { persisted.getJSONArray("operations").getJSONObject(it) }.single { it.optString("id") == sale.id }
+                val savedObligation = (0 until persisted.getJSONArray("obligations").length())
+                    .map { persisted.getJSONArray("obligations").getJSONObject(it) }
+                    .single { it.optString("id") == obligation.obligationId }
+                val remainingFlows = BookMovementQueries.cashFlows(persisted, "2026-11-30")
+                    .filter { it.obligationId == obligation.obligationId }
+                val revisionAfterCancel = database.currentRevision()
+                val retried = commands.cancelOperation(sale.id, true, cancelContext)
+                check(cancelled.toString() == persisted.toString()
+                    && savedSale.optString("direction") == "income" && savedSale.optString("occurredOn") == "2026-11-10"
+                    && savedObligation.optString("status") == "waived" && remainingFlows.isEmpty()
+                    && persisted.getJSONArray("settlements").length() == 0
+                    && persisted.getJSONArray("refunds").length() == 0
+                    && BookFinancialQueries.cashPosition(persisted, "2026-11-30") == cashBefore
+                    && BookFinancialQueries.cashAccountBalance(persisted, account.id, "2026-11-30") == 30000L
+                    && retried.toString() == persisted.toString()
+                    && database.currentRevision() == revisionAfterCancel) {
+                    "CT-225 cancelled an unreceived sale with an invented cash outflow or duplicate audit."
+                }
+                committedSnapshot = persisted.toString()
+            }
+
+            proofStage = "unreceived-sale-cancellation-reopen"
+            SqlCipherBookDatabase.open(file, sqlCipherKey).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-225 SQLCipher book disappeared after reopen." }
+                check(restored.toString() == committedSnapshot
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct225-cash", "2026-11-30") == 30000L
+                    && BookMovementQueries.cashFlows(restored, "2026-11-30").none {
+                        it.obligationId == "ct225-unreceived-sale:installment:1"
+                    }) { "CT-225 cancellation or cash position changed after SQLCipher reopen." }
+            }
+        } finally {
+            sqlCipherKey.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun provePartiallyReceivedSaleCancellation() {
+        proofStage = "partial-sale-cancellation-setup"
+        val file = File.createTempFile("partial-sale-cancel-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético da venda parcial." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in key.indices) {
+                val value = key[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> }, null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file, File("${file.path}-journal"), File("${file.path}-wal"), File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+        var committedSnapshot = ""
+        var triggerCreated = false
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-11"), null)
+                val commands = BookCommandService(database)
+                val context = { requestId: String, second: String ->
+                    CommandContext(requestId, "2026-12-01", "2026-12-01T12:00:$second.000Z")
+                }
+                val account = AccountInput(
+                    id = "ct227-cash", name = "Conta CT-227", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-11-01", openingMinor = 30000, eligible = true,
+                )
+                commands.saveAccount(account, context("ct227-save-account", "00"))
+                val sale = OperationInput(
+                    id = "ct227-partially-received-sale", title = "Venda parcialmente recebida CT-227",
+                    direction = Direction.INCOME, amountMinor = 20000, nature = Nature.COMMITMENT,
+                    occurredOn = "2026-11-10", expectedOn = "2026-11-25", accountId = account.id,
+                    categoryId = null, projectId = null, cardId = null, dueOn = "2026-11-25",
+                    installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    initialPaidMinor = 8000, settledOn = "2026-11-20",
+                )
+                val created = commands.createOperation(sale, context("ct227-create-sale", "01"))
+                val obligation = BookOperationQueries.openObligations(created).single { it.operationId == sale.id }
+                val originalSettlements = created.getJSONArray("settlements").let { rows ->
+                    (0 until rows.length()).map { rows.getJSONObject(it).toString() }.filter {
+                        JSONObject(it).optString("obligationId") == obligation.obligationId
+                    }
+                }
+                check(obligation.remainingMinor == 12000L && originalSettlements.size == 1
+                    && JSONObject(originalSettlements.single()).optLong("amountMinor") == 8000L
+                    && BookFinancialQueries.cashAccountBalance(created, account.id, "2026-11-19") == 30000L
+                    && BookFinancialQueries.cashAccountBalance(created, account.id, "2026-11-25") == 38000L) {
+                    "CT-227 setup did not create a partially paid receivable with the expected cash history."
+                }
+                val rejectedContext = context("ct227-cancel-unconfirmed", "02")
+                val unconfirmedRejected = try {
+                    commands.cancelOperation(sale.id, false, rejectedContext); false
+                } catch (_: Exception) { true }
+                val afterRejected = checkNotNull(database.loadBook()) { "CT-227 book disappeared after rejected cancellation." }
+                check(unconfirmedRejected && afterRejected.toString() == created.toString()) {
+                    "CT-227 cancellation without confirmation changed the partially paid sale."
+                }
+
+                val cancelContext = context("ct227-cancel-remainder", "03")
+                val revisionBeforeCancel = checkNotNull(database.currentRevision())
+                openRaw().use { raw ->
+                    raw.execSQL(
+                        """CREATE TRIGGER abort_ct228_partial_sale_cancel_audit BEFORE INSERT ON book_audit
+                            WHEN NEW.request_id = '${cancelContext.requestId}'
+                            BEGIN SELECT RAISE(ABORT, 'synthetic partial sale cancellation audit failure'); END""".trimIndent(),
+                    )
+                }
+                triggerCreated = true
+                val beforeFailureFiles = encryptedFileSnapshot()
+                proofStage = "partial-sale-cancellation-audit-rollback"
+                val cancellationRejected = try {
+                    commands.cancelOperation(sale.id, true, cancelContext)
+                    false
+                } catch (_: IOException) {
+                    true
+                }
+                val afterFailure = checkNotNull(database.loadBook()) { "CT-228 SQLCipher book disappeared after audit failure." }
+                val afterFailureFiles = encryptedFileSnapshot()
+                val bytesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                    && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+                check(cancellationRejected && bytesUnchanged && afterFailure.toString() == created.toString()
+                    && database.currentRevision() == revisionBeforeCancel
+                    && (0 until afterFailure.getJSONArray("audit").length()).none {
+                        afterFailure.getJSONArray("audit").getJSONObject(it).optString("requestId") == cancelContext.requestId
+                    }
+                    && (0 until afterFailure.getJSONArray("requests").length()).none {
+                        afterFailure.getJSONArray("requests").getJSONObject(it).optString("id") == cancelContext.requestId
+                    }) {
+                    "CT-228 failed audit changed the partial sale, cash, SQLCipher bytes, audit, requests or revision."
+                }
+                openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct228_partial_sale_cancel_audit") }
+                triggerCreated = false
+
+                proofStage = "partial-sale-cancellation-audit-retry"
+                val cancelled = commands.cancelOperation(sale.id, true, cancelContext)
+                val persisted = checkNotNull(database.loadBook()) { "CT-227 cancelled remainder was not saved." }
+                val savedObligation = (0 until persisted.getJSONArray("obligations").length())
+                    .map { persisted.getJSONArray("obligations").getJSONObject(it) }
+                    .single { it.optString("id") == obligation.obligationId }
+                val remainingFlows = BookMovementQueries.cashFlows(persisted, "2026-11-30")
+                    .filter { it.obligationId == obligation.obligationId }
+                val revisionAfterCancel = database.currentRevision()
+                val retried = commands.cancelOperation(sale.id, true, cancelContext)
+                check(cancelled.toString() == persisted.toString()
+                    && savedObligation.optString("status") == "waived"
+                    && persisted.getJSONArray("settlements").length() == 1
+                    && persisted.getJSONArray("settlements").getJSONObject(0).optLong("amountMinor") == 8000L
+                    && persisted.getJSONArray("refunds").length() == 0
+                    && remainingFlows.size == 1 && remainingFlows.single().movement.nature == Nature.REALIZED
+                    && remainingFlows.single().movement.amountMinor == 8000L
+                    && remainingFlows.single().movement.settledOn == "2026-11-20"
+                    && BookFinancialQueries.cashAccountBalance(persisted, account.id, "2026-11-25") == 38000L
+                    && retried.toString() == persisted.toString()
+                    && database.currentRevision() == revisionAfterCancel) {
+                    "CT-227 cancellation removed an actual receipt or retained the unpaid projection."
+                }
+                committedSnapshot = persisted.toString()
+            }
+            proofStage = "partial-sale-cancellation-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-227 SQLCipher book disappeared after reopen." }
+                val rows = BookMovementQueries.cashFlows(restored, "2026-11-30")
+                    .filter { it.obligationId == "ct227-partially-received-sale:installment:1" }
+                check(restored.toString() == committedSnapshot
+                    && rows.size == 1 && rows.single().movement.amountMinor == 8000L
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct227-cash", "2026-11-25") == 38000L) {
+                    "CT-227 partial receipt or cancelled remainder changed after SQLCipher reopen."
+                }
+            }
+
+            proofStage = "partial-sale-return-after-cancellation"
+            val returnInput = RefundInput(
+                id = "ct229-customer-return", operationId = "ct227-partially-received-sale", amountMinor = 8000,
+                status = RefundStatus.PENDING, plannedOn = "2026-11-26", receivedOn = null,
+                destination = RefundDestination.ACCOUNT, accountId = "ct227-cash", cardId = null,
+                reason = "Devolução após cancelamento parcial",
+            )
+            val returnContext = CommandContext("ct229-request-return", "2026-12-01", "2026-12-01T13:00:00.000Z")
+            val receiveContext = CommandContext("ct229-receive-return", "2026-12-01", "2026-12-01T13:00:01.000Z")
+            var returnedSnapshot = ""
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                val commands = BookCommandService(database)
+                val beforeExcess = checkNotNull(database.loadBook()) { "CT-229 cancelled sale disappeared before limit check." }
+                val revisionBeforeExcess = database.currentRevision()
+                val bytesBeforeExcess = encryptedFileSnapshot()
+                val excessContext = CommandContext("ct229-over-request", "2026-12-01", "2026-12-01T13:00:00.500Z")
+                val excessiveRefundRejected = try {
+                    commands.requestRefund(returnInput.copy(id = "ct229-over-refund", amountMinor = 8001), excessContext)
+                    false
+                } catch (_: IllegalArgumentException) {
+                    true
+                }
+                val afterExcess = checkNotNull(database.loadBook()) { "CT-229 sale disappeared after the rejected over-refund." }
+                val bytesAfterExcess = encryptedFileSnapshot()
+                val excessBytesUnchanged = bytesBeforeExcess.keys == bytesAfterExcess.keys
+                    && bytesBeforeExcess.all { (name, bytes) -> bytes.contentEquals(bytesAfterExcess[name]) }
+                check(excessiveRefundRejected && excessBytesUnchanged && afterExcess.toString() == beforeExcess.toString()
+                    && database.currentRevision() == revisionBeforeExcess
+                    && (0 until afterExcess.getJSONArray("audit").length()).none {
+                        afterExcess.getJSONArray("audit").getJSONObject(it).optString("requestId") == excessContext.requestId
+                    }
+                    && (0 until afterExcess.getJSONArray("requests").length()).none {
+                        afterExcess.getJSONArray("requests").getJSONObject(it).optString("id") == excessContext.requestId
+                    }) {
+                    "CT-229 over-refund of one cent changed the cancelled sale, audit, request, revision or SQLCipher bytes."
+                }
+
+                val requested = commands.requestRefund(returnInput, returnContext)
+                val pendingFlow = BookMovementQueries.cashFlows(requested, "2026-11-30")
+                    .single { it.movement.id == "refund:${returnInput.id}" }.movement
+                check(pendingFlow.direction == Direction.EXPENSE && pendingFlow.nature == Nature.COMMITMENT
+                    && pendingFlow.amountMinor == 8000L
+                    && BookFinancialQueries.cashAccountBalance(requested, "ct227-cash", "2026-11-27") == 38000L) {
+                    "CT-229 pending sale return changed settled cash or lost eligibility after cancellation."
+                }
+                val received = commands.receiveRefund(returnInput.id, "2026-11-28", receiveContext)
+                val persisted = checkNotNull(database.loadBook()) { "CT-229 return after cancellation was not saved." }
+                val receivedFlow = BookMovementQueries.cashFlows(persisted, "2026-11-30")
+                    .single { it.movement.id == "refund:${returnInput.id}" }.movement
+                val obligation = persisted.getJSONArray("obligations").getJSONObject(0)
+                val revisionAfterReceipt = database.currentRevision()
+                val retried = commands.receiveRefund(returnInput.id, "2026-11-28", receiveContext)
+                check(received.toString() == persisted.toString()
+                    && receivedFlow.direction == Direction.EXPENSE && receivedFlow.nature == Nature.REALIZED
+                    && receivedFlow.settledOn == "2026-11-28" && receivedFlow.amountMinor == 8000L
+                    && obligation.optString("status") == "waived"
+                    && persisted.getJSONArray("settlements").length() == 1
+                    && persisted.getJSONArray("refunds").getJSONObject(0).optString("status") == "received"
+                    && BookFinancialQueries.cashAccountBalance(persisted, "ct227-cash", "2026-11-27") == 38000L
+                    && BookFinancialQueries.cashAccountBalance(persisted, "ct227-cash", "2026-11-28") == 30000L
+                    && retried.toString() == persisted.toString()
+                    && database.currentRevision() == revisionAfterReceipt) {
+                    "CT-229 explicit return after cancelling the unpaid remainder changed history or cash twice."
+                }
+                returnedSnapshot = persisted.toString()
+            }
+            proofStage = "partial-sale-return-after-cancellation-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-229 returned sale disappeared after reopen." }
+                check(restored.toString() == returnedSnapshot
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct227-cash", "2026-11-28") == 30000L
+                    && restored.getJSONArray("settlements").length() == 1
+                    && restored.getJSONArray("refunds").getJSONObject(0).optString("status") == "received") {
+                    "CT-229 explicit sale return or cancelled remainder changed after SQLCipher reopen."
+                }
+            }
+        } finally {
+            if (triggerCreated) runCatching { openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct228_partial_sale_cancel_audit") } }
+            rawKey.fill(0)
+            key.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun provePendingRefundCancellationRollback() {
+        proofStage = "pending-refund-cancellation-setup"
+        val file = File.createTempFile("pending-refund-cancel-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético do reembolso pendente." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in key.indices) {
+                val value = key[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> }, null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file, File("${file.path}-journal"), File("${file.path}-wal"), File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-12-01", "2026-12-01T14:00:$second.000Z",
+        )
+        var triggerCreated = false
+        var committedSnapshot = ""
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-11"), null)
+                val commands = BookCommandService(database)
+                val account = AccountInput(
+                    id = "ct231-refund-cash", name = "Conta CT-231", kind = "cash",
+                    moneyType = "digital", openingOn = "2026-11-01", openingMinor = 30000, eligible = true,
+                )
+                commands.saveAccount(account, context("ct231-save-account", "00"))
+                val purchase = OperationInput(
+                    id = "ct231-paid-purchase", title = "Compra paga CT-231", direction = Direction.EXPENSE,
+                    amountMinor = 5000, nature = Nature.COMMITMENT, occurredOn = "2026-11-10", expectedOn = null,
+                    accountId = account.id, categoryId = null, projectId = null, cardId = null, dueOn = "2026-11-10",
+                    installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    paymentMethod = PaymentMethod.PIX, initialPaidMinor = 5000, settledOn = "2026-11-10",
+                )
+                val purchased = commands.createOperation(purchase, context("ct231-create-purchase", "01"))
+                val refund = RefundInput(
+                    id = "ct231-pending-refund", operationId = purchase.id, amountMinor = 2000,
+                    status = RefundStatus.PENDING, plannedOn = "2026-11-15", receivedOn = null,
+                    destination = RefundDestination.ACCOUNT, accountId = account.id, cardId = null,
+                    reason = "Reembolso ainda não recebido",
+                )
+                val pending = commands.requestRefund(refund, context("ct231-request-refund", "02"))
+                val pendingFlow = BookMovementQueries.cashFlows(pending, "2026-11-30")
+                    .single { it.movement.id == "refund:${refund.id}" }.movement
+                check(pendingFlow.nature == Nature.COMMITMENT && pendingFlow.direction == Direction.INCOME
+                    && pendingFlow.plannedSettlementOn == refund.plannedOn
+                    && BookFinancialQueries.cashAccountBalance(pending, account.id, "2026-11-14") == 25000L
+                    && BookFinancialQueries.cashAccountBalance(pending, account.id, "2026-11-30") == 25000L) {
+                    "CT-231 pending refund changed cash before receipt."
+                }
+
+                val cancelContext = context("ct231-cancel-refund", "03")
+                val pendingSnapshot = checkNotNull(database.loadBook()) { "CT-231 pending refund book disappeared." }
+                val revisionBeforeCancel = database.currentRevision()
+                openRaw().use { raw ->
+                    raw.execSQL(
+                        """CREATE TRIGGER abort_ct231_refund_cancel_audit BEFORE INSERT ON book_audit
+                            WHEN NEW.request_id = '${cancelContext.requestId}'
+                            BEGIN SELECT RAISE(ABORT, 'synthetic pending refund cancellation audit failure'); END""".trimIndent(),
+                    )
+                }
+                triggerCreated = true
+                val beforeFailureFiles = encryptedFileSnapshot()
+                proofStage = "pending-refund-cancellation-audit-rollback"
+                val rejected = try {
+                    commands.cancelRefund(refund.id, cancelContext)
+                    false
+                } catch (_: IOException) {
+                    true
+                }
+                val afterFailure = checkNotNull(database.loadBook()) { "CT-231 book disappeared after audit failure." }
+                val afterFailureFiles = encryptedFileSnapshot()
+                val bytesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                    && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+                check(rejected && bytesUnchanged && afterFailure.toString() == pendingSnapshot.toString()
+                    && database.currentRevision() == revisionBeforeCancel
+                    && afterFailure.getJSONArray("refunds").getJSONObject(0).optString("status") == "pending"
+                    && (0 until afterFailure.getJSONArray("audit").length()).none {
+                        afterFailure.getJSONArray("audit").getJSONObject(it).optString("requestId") == cancelContext.requestId
+                    }
+                    && (0 until afterFailure.getJSONArray("requests").length()).none {
+                        afterFailure.getJSONArray("requests").getJSONObject(it).optString("id") == cancelContext.requestId
+                    }) {
+                    "CT-231 failed audit changed the pending refund, cash, SQLCipher bytes, audit, requests or revision."
+                }
+                openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct231_refund_cancel_audit") }
+                triggerCreated = false
+
+                proofStage = "pending-refund-cancellation-commit"
+                val cancelled = commands.cancelRefund(refund.id, cancelContext)
+                val persisted = checkNotNull(database.loadBook()) { "CT-231 cancelled refund was not saved." }
+                val refundRow = persisted.getJSONArray("refunds").getJSONObject(0)
+                val cancelFlows = BookMovementQueries.cashFlows(persisted, "2026-11-30")
+                    .filter { it.movement.id == "refund:${refund.id}" }
+                val revisionAfterCancel = database.currentRevision()
+                val retry = commands.cancelRefund(refund.id, cancelContext)
+                check(cancelled.toString() == persisted.toString() && refundRow.optString("status") == "cancelled"
+                    && refundRow.isNull("receivedOn") && cancelFlows.isEmpty()
+                    && BookFinancialQueries.cashAccountBalance(persisted, account.id, "2026-11-30") == 25000L
+                    && retry.toString() == persisted.toString() && database.currentRevision() == revisionAfterCancel) {
+                    "CT-231 cancellation invented cash, retained the forecast or duplicated its audit on retry."
+                }
+                committedSnapshot = persisted.toString()
+            }
+
+            proofStage = "pending-refund-cancellation-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-231 SQLCipher book disappeared after reopen." }
+                check(restored.toString() == committedSnapshot
+                    && restored.getJSONArray("refunds").getJSONObject(0).optString("status") == "cancelled"
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct231-refund-cash", "2026-11-30") == 25000L
+                    && BookMovementQueries.cashFlows(restored, "2026-11-30").none {
+                        it.movement.id == "refund:ct231-pending-refund"
+                    }) { "CT-231 cancelled refund or cash changed after SQLCipher reopen." }
+            }
+
+            proofStage = "pending-refund-replacement-limit"
+            var receivedSnapshot = ""
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val commands = BookCommandService(reopened)
+                val replacement = RefundInput(
+                    id = "ct231-replacement-refund", operationId = "ct231-paid-purchase", amountMinor = 5000,
+                    status = RefundStatus.PENDING, plannedOn = "2026-11-15", receivedOn = null,
+                    destination = RefundDestination.ACCOUNT, accountId = "ct231-refund-cash", cardId = null,
+                    reason = "Substituição sintética após cancelar a previsão anterior",
+                )
+                val requested = commands.requestRefund(replacement, context("ct231-replacement-request", "04"))
+                check(requested.getJSONArray("refunds").length() == 2
+                    && requested.getJSONArray("refunds").getJSONObject(0).optString("status") == "cancelled"
+                    && requested.getJSONArray("refunds").getJSONObject(1).optLong("amountMinor") == 5000L
+                    && BookFinancialQueries.cashAccountBalance(requested, "ct231-refund-cash", "2026-11-30") == 25000L) {
+                    "CT-231 cancelled refund did not release its eligibility or the replacement changed cash."
+                }
+                val beforeExcess = checkNotNull(reopened.loadBook()) { "CT-231 replacement book disappeared." }
+                val revisionBeforeExcess = reopened.currentRevision()
+                val bytesBeforeExcess = encryptedFileSnapshot()
+                val excessiveRequestRejected = try {
+                    commands.requestRefund(replacement.copy(id = "ct231-one-cent-over", amountMinor = 1),
+                        context("ct231-one-cent-over-request", "05"))
+                    false
+                } catch (_: IllegalArgumentException) {
+                    true
+                }
+                val afterExcess = checkNotNull(reopened.loadBook()) { "CT-231 book disappeared after over-limit rejection." }
+                val bytesAfterExcess = encryptedFileSnapshot()
+                val excessBytesUnchanged = bytesBeforeExcess.keys == bytesAfterExcess.keys
+                    && bytesBeforeExcess.all { (name, bytes) -> bytes.contentEquals(bytesAfterExcess[name]) }
+                check(excessiveRequestRejected && excessBytesUnchanged && afterExcess.toString() == beforeExcess.toString()
+                    && reopened.currentRevision() == revisionBeforeExcess) {
+                    "CT-231 one-cent over-refund changed the replacement, SQLCipher bytes or revision."
+                }
+
+                val receiveContext = context("ct231-receive-replacement", "06")
+                val received = commands.receiveRefund(replacement.id, "2026-11-20", receiveContext)
+                val persisted = checkNotNull(reopened.loadBook()) { "CT-231 replacement receipt was not saved." }
+                val receivedFlow = BookMovementQueries.cashFlows(persisted, "2026-11-30")
+                    .single { it.movement.id == "refund:${replacement.id}" }.movement
+                val revisionAfterReceipt = reopened.currentRevision()
+                val retry = commands.receiveRefund(replacement.id, "2026-11-20", receiveContext)
+                check(received.toString() == persisted.toString()
+                    && receivedFlow.nature == Nature.REALIZED && receivedFlow.settledOn == "2026-11-20"
+                    && BookFinancialQueries.cashAccountBalance(persisted, "ct231-refund-cash", "2026-11-19") == 25000L
+                    && BookFinancialQueries.cashAccountBalance(persisted, "ct231-refund-cash", "2026-11-20") == 30000L
+                    && retry.toString() == persisted.toString() && reopened.currentRevision() == revisionAfterReceipt) {
+                    "CT-231 replacement refund was not received exactly once on its effective date."
+                }
+                receivedSnapshot = persisted.toString()
+            }
+            proofStage = "pending-refund-replacement-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-231 replacement disappeared after reopen." }
+                check(restored.toString() == receivedSnapshot
+                    && restored.getJSONArray("refunds").getJSONObject(0).optString("status") == "cancelled"
+                    && restored.getJSONArray("refunds").getJSONObject(1).optString("status") == "received"
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct231-refund-cash", "2026-11-20") == 30000L) {
+                    "CT-231 replacement refund or cash changed after the final SQLCipher reopen."
+                }
+            }
+        } finally {
+            if (triggerCreated) runCatching { openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct231_refund_cancel_audit") } }
+            rawKey.fill(0)
+            key.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun proveRefundEligibilityAfterPaymentCorrection() {
+        proofStage = "refund-payment-correction-setup"
+        val file = File.createTempFile("refund-correction-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético da correção de pagamento." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in key.indices) {
+                val value = key[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> }, null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file, File("${file.path}-journal"), File("${file.path}-wal"), File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+        fun context(requestId: String, second: String, reason: String? = null) = CommandContext(
+            requestId, "2026-12-01", "2026-12-01T15:00:$second.000Z", reason,
+        )
+        var committedSnapshot = ""
+        var auditTriggerCreated = false
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-10"), null)
+                val commands = BookCommandService(database)
+                val account = AccountInput(
+                    id = "ct238-cash", name = "Conta sintética CT-238", kind = "cash",
+                    moneyType = "digital", openingOn = "2026-10-01", openingMinor = 500000, eligible = true,
+                )
+                commands.saveAccount(account, context("ct238-save-account", "00"))
+                val operation = OperationInput(
+                    id = "ct238-paid-operation", title = "Compra sintética CT-238", direction = Direction.EXPENSE,
+                    amountMinor = 10000, nature = Nature.COMMITMENT, occurredOn = "2026-10-20", expectedOn = null,
+                    accountId = account.id, categoryId = null, projectId = null, cardId = null, dueOn = "2026-11-10",
+                    installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    paymentMethod = PaymentMethod.PIX,
+                )
+                val created = commands.createOperation(operation, context("ct238-create-operation", "01"))
+                val obligation = BookOperationQueries.openObligations(created).single { it.operationId == operation.id }
+                val payment = SettlementInput(
+                    id = "ct238-payment", obligationId = obligation.obligationId, amountMinor = 10000,
+                    settledOn = "2026-10-28", accountId = account.id, method = SettlementMethod.CASH,
+                    creditRefundId = null, paymentMethod = PaymentMethod.PIX,
+                )
+                commands.settlePayment(payment, context("ct238-settle", "02"))
+                val firstRefund = RefundInput(
+                    id = "ct238-received-refund", operationId = operation.id, amountMinor = 4000,
+                    status = RefundStatus.PENDING, plannedOn = "2026-10-31", receivedOn = null,
+                    destination = RefundDestination.ACCOUNT, accountId = account.id, cardId = null,
+                    reason = "Devolução parcial sintética",
+                )
+                commands.requestRefund(firstRefund, context("ct238-request-received", "03"))
+                commands.receiveRefund(firstRefund.id, "2026-10-31", context("ct238-receive-first", "04"))
+                val pendingRefund = firstRefund.copy(id = "ct238-pending-refund", amountMinor = 5000)
+                commands.requestRefund(pendingRefund, context("ct238-request-pending", "05"))
+
+                proofStage = "refund-payment-correction-reject-over-limit"
+                val beforeInvalidCorrection = checkNotNull(database.loadBook())
+                val revisionBeforeInvalidCorrection = database.currentRevision()
+                val correctionReason = "Correção de valor após conferência"
+                val invalidCorrectionRejected = try {
+                    commands.correctSettlement(payment.copy(amountMinor = 8000), context(
+                        "ct238-reject-correction", "06", correctionReason,
+                    ))
+                    false
+                } catch (_: IllegalArgumentException) {
+                    true
+                }
+                val afterInvalidCorrection = checkNotNull(database.loadBook())
+                check(invalidCorrectionRejected && afterInvalidCorrection.toString() == beforeInvalidCorrection.toString()
+                    && database.currentRevision() == revisionBeforeInvalidCorrection) {
+                    "CT-238 correction below active received and pending refunds changed SQLCipher state."
+                }
+
+                commands.cancelRefund(pendingRefund.id, context("ct238-cancel-pending", "07"))
+                proofStage = "refund-correction-audit-rollback"
+                val correctionContext = context("ct240-correction-retry", "08", correctionReason)
+                val beforeCorrectionFailure = checkNotNull(database.loadBook())
+                val revisionBeforeCorrectionFailure = database.currentRevision()
+                openRaw().use { raw ->
+                    raw.execSQL(
+                        """CREATE TRIGGER abort_ct240_correction_audit BEFORE INSERT ON book_audit
+                            WHEN NEW.request_id = '${correctionContext.requestId}'
+                            BEGIN SELECT RAISE(ABORT, 'synthetic correction audit failure'); END""".trimIndent(),
+                    )
+                }
+                auditTriggerCreated = true
+                val beforeCorrectionFailureFiles = encryptedFileSnapshot()
+                val failedCorrectionRejected = try {
+                    commands.correctSettlement(payment.copy(amountMinor = 8000), correctionContext)
+                    false
+                } catch (_: IOException) {
+                    true
+                }
+                val afterCorrectionFailure = checkNotNull(database.loadBook())
+                val afterCorrectionFailureFiles = encryptedFileSnapshot()
+                val correctionFailureBytesUnchanged = beforeCorrectionFailureFiles.keys == afterCorrectionFailureFiles.keys
+                    && beforeCorrectionFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterCorrectionFailureFiles[name]) }
+                check(failedCorrectionRejected && correctionFailureBytesUnchanged
+                    && afterCorrectionFailure.toString() == beforeCorrectionFailure.toString()
+                    && database.currentRevision() == revisionBeforeCorrectionFailure
+                    && (0 until afterCorrectionFailure.getJSONArray("audit").length()).none {
+                        afterCorrectionFailure.getJSONArray("audit").getJSONObject(it).optString("requestId") == correctionContext.requestId
+                    }
+                    && (0 until afterCorrectionFailure.getJSONArray("requests").length()).none {
+                        afterCorrectionFailure.getJSONArray("requests").getJSONObject(it).optString("id") == correctionContext.requestId
+                    }) {
+                    "CT-240 failed correction audit changed the payment, refunds, bytes, revision, audit or request."
+                }
+                openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct240_correction_audit") }
+                auditTriggerCreated = false
+
+                val corrected = commands.correctSettlement(payment.copy(amountMinor = 8000), correctionContext)
+                val correctionAudit = corrected.getJSONArray("audit").let { audit ->
+                    (0 until audit.length()).map { audit.getJSONObject(it) }
+                        .single { it.optString("requestId") == "ct240-correction-retry" }
+                }
+                check(correctionAudit.optString("kind") == "correct-settlement"
+                    && correctionAudit.optString("reason") == correctionReason
+                    && BookFinancialQueries.cashAccountBalance(corrected, account.id, "2026-10-28") == 492000L
+                    && corrected.getJSONArray("operations").getJSONObject(0).optString("occurredOn") == "2026-10-20"
+                    && corrected.getJSONArray("obligations").getJSONObject(0).optString("dueOn") == "2026-11-10") {
+                    "CT-238 accepted correction changed the fact, due date, audit reason or effective cash."
+                }
+
+                val replacement = firstRefund.copy(id = "ct238-replacement-refund", amountMinor = 4000)
+                commands.requestRefund(replacement, context("ct238-request-replacement", "09"))
+                proofStage = "refund-payment-correction-reject-excess"
+                val beforeExcess = checkNotNull(database.loadBook())
+                val revisionBeforeExcess = database.currentRevision()
+                val excessRejected = try {
+                    commands.requestRefund(replacement.copy(id = "ct238-one-cent-over", amountMinor = 1),
+                        context("ct238-reject-excess", "10"))
+                    false
+                } catch (_: IllegalArgumentException) {
+                    true
+                }
+                check(excessRejected && database.loadBook()?.toString() == beforeExcess.toString()
+                    && database.currentRevision() == revisionBeforeExcess) {
+                    "CT-238 one-cent excess refund changed SQLCipher state."
+                }
+
+                proofStage = "refund-payment-correction-receive"
+                val receiptContext = context("ct238-receive-replacement", "11")
+                val received = commands.receiveRefund(replacement.id, "2026-11-10", receiptContext)
+                val revisionAfterReceipt = database.currentRevision()
+                val retry = commands.receiveRefund(replacement.id, "2026-11-10", receiptContext)
+                val finalBook = checkNotNull(database.loadBook())
+                check(received.toString() == finalBook.toString() && retry.toString() == finalBook.toString()
+                    && database.currentRevision() == revisionAfterReceipt
+                    && BookFinancialQueries.cashAccountBalance(finalBook, account.id, "2026-10-27") == 500000L
+                    && BookFinancialQueries.cashAccountBalance(finalBook, account.id, "2026-10-28") == 492000L
+                    && BookFinancialQueries.cashAccountBalance(finalBook, account.id, "2026-10-31") == 496000L
+                    && BookFinancialQueries.cashAccountBalance(finalBook, account.id, "2026-11-09") == 496000L
+                    && BookFinancialQueries.cashAccountBalance(finalBook, account.id, "2026-11-10") == 500000L
+                    && finalBook.getJSONArray("refunds").getJSONObject(0).optString("status") == "received"
+                    && finalBook.getJSONArray("refunds").getJSONObject(1).optString("status") == "cancelled"
+                    && finalBook.getJSONArray("refunds").getJSONObject(2).optString("status") == "received") {
+                    "CT-238 refund receipt did not preserve the corrected eligible total and cash dates."
+                }
+                committedSnapshot = finalBook.toString()
+            }
+
+            proofStage = "refund-payment-correction-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook())
+                check(restored.toString() == committedSnapshot
+                    && BookFinancialQueries.cashAccountBalance(restored, "ct238-cash", "2026-11-10") == 500000L) {
+                    "CT-238 correction and refund sequence changed after SQLCipher reopen."
+                }
+            }
+        } finally {
+            if (auditTriggerCreated) runCatching { openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct240_correction_audit") } }
+            rawKey.fill(0)
+            key.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun proveNextEligibleIncomeWithMovedOverride() {
+        proofStage = "next-eligible-income-moved-override-setup"
+        val file = File.createTempFile("next-income-override-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético da recorrência." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val context = { requestId: String, second: String ->
+            CommandContext(requestId, "2026-06-15", "2026-06-15T15:00:$second.000Z")
+        }
+        var savedSnapshot = ""
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-06"), null)
+                val commands = BookCommandService(database)
+                val account = AccountInput(
+                    id = "ct232-income-account", name = "Conta de entrada CT-232", kind = "cash",
+                    moneyType = "digital", openingOn = "2026-06-01", openingMinor = 10000, eligible = true,
+                )
+                commands.saveAccount(account, context("ct232-save-account", "00"))
+                val rule = RecurrenceRule(
+                    id = "ct232-monthly-income", title = "Entrada recorrente CT-232", version = 1,
+                    kind = RecurrenceKind.MONTHLY, anchorOn = "2026-06-01", interval = 1,
+                    endOn = null, count = 3, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    canceledFrom = null, contractual = false, amountMinor = 2500, direction = Direction.INCOME,
+                    accountId = account.id, categoryId = null, projectId = null,
+                    lastCompletedOn = null, completedCount = 0, conditionNote = null,
+                )
+                commands.saveRecurrenceRule(rule, context("ct232-save-rule", "01"))
+                commands.saveRecurrenceException(
+                    RecurrenceException(
+                        id = "ct232-delay-first-cycle", ruleId = rule.id, position = 0,
+                        action = ExceptionAction.OVERRIDE, date = "2026-08-01",
+                    ),
+                    context("ct232-delay-first-cycle", "02"),
+                )
+                val book = checkNotNull(database.loadBook()) { "CT-232 recurrence book disappeared." }
+                val next = BookMovementQueries.nextEligibleIncomeDate(book, "2026-06-15", setOf(account.id))
+                check(next == "2026-07-01") {
+                    "CT-232 expected July 1 before the moved August 1 occurrence, got $next."
+                }
+                savedSnapshot = book.toString()
+            }
+
+            proofStage = "next-eligible-income-moved-override-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-232 SQLCipher recurrence disappeared after reopen." }
+                val next = BookMovementQueries.nextEligibleIncomeDate(restored, "2026-06-15", setOf("ct232-income-account"))
+                check(restored.toString() == savedSnapshot && next == "2026-07-01") {
+                    "CT-232 next eligible income changed after SQLCipher reopen: $next."
+                }
+            }
+        } finally {
+            key.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun proveNextEligibleIncomeAtCalendarBoundary() {
+        proofStage = "next-eligible-income-calendar-boundary-setup"
+        val file = File.createTempFile("next-income-boundary-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético do limite civil." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val date = "9999-12-31"
+        val today = "2026-06-15"
+        val accountId = "ct233-boundary-account"
+        val context = { requestId: String, second: String ->
+            CommandContext(requestId, today, "$today" + "T15:01:$second.000Z")
+        }
+        var savedSnapshot = ""
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-06"), null)
+                val commands = BookCommandService(database)
+                val account = AccountInput(
+                    id = accountId, name = "Conta limite CT-233", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-06-01", openingMinor = 0, eligible = true,
+                )
+                commands.saveAccount(account, context("ct233-save-account", "00"))
+                val rules = listOf(
+                    RecurrenceRule(
+                        id = "ct233-monthly-boundary", title = "Entrada mensal limite CT-233", version = 1,
+                        kind = RecurrenceKind.MONTHLY, anchorOn = date, interval = 1, endOn = null, count = null,
+                        shortMonthPolicy = ShortMonthPolicy.LAST_DAY, canceledFrom = null, contractual = false,
+                        amountMinor = 1, direction = Direction.INCOME, accountId = accountId,
+                    ),
+                    RecurrenceRule(
+                        id = "ct233-interval-boundary", title = "Entrada diária limite CT-233", version = 1,
+                        kind = RecurrenceKind.INTERVAL, anchorOn = date, interval = 1, endOn = null, count = null,
+                        shortMonthPolicy = ShortMonthPolicy.LAST_DAY, canceledFrom = null, contractual = false,
+                        amountMinor = 1, direction = Direction.INCOME, accountId = accountId,
+                    ),
+                )
+                rules.forEachIndexed { index, rule ->
+                    commands.saveRecurrenceRule(rule, context("ct233-save-rule-$index", "0${index + 1}"))
+                }
+                val initial = checkNotNull(database.loadBook()) { "CT-233 recurrence book disappeared after creation." }
+                check(BookMovementQueries.nextEligibleIncomeDate(initial, date, setOf(accountId)) == date) {
+                    "CT-233 lost a valid recurrence on the last supported civil date."
+                }
+
+                rules.forEachIndexed { index, rule ->
+                    commands.saveRecurrenceException(
+                        RecurrenceException("${rule.id}-last-cycle-skip", rule.id, 0, ExceptionAction.SKIP),
+                        context("ct233-skip-first-$index", "1${index}"),
+                    )
+                    commands.saveRecurrenceException(
+                        RecurrenceException("${rule.id}-out-of-range-override", rule.id, 1,
+                            ExceptionAction.OVERRIDE, date = date),
+                        context("ct233-override-out-of-range-$index", "2${index}"),
+                    )
+                }
+                val book = checkNotNull(database.loadBook()) { "CT-233 recurrence book disappeared after exceptions." }
+                check(BookMovementQueries.nextEligibleIncomeDate(book, date, setOf(accountId)) == null) {
+                    "CT-233 projected an occurrence after the supported civil calendar."
+                }
+                savedSnapshot = book.toString()
+            }
+
+            proofStage = "next-eligible-income-calendar-boundary-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-233 SQLCipher recurrence disappeared after reopen." }
+                check(restored.toString() == savedSnapshot
+                    && BookMovementQueries.nextEligibleIncomeDate(restored, date, setOf(accountId)) == null) {
+                    "CT-233 boundary recurrence changed after SQLCipher reopen."
+                }
+            }
+        } finally {
+            key.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun provePersistedLongRecurrenceBoundary() {
+        proofStage = "persisted-long-recurrence-boundary-setup"
+        val file = File.createTempFile("long-recurrence-boundary-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético da série longa." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val today = "2026-06-15"
+        val lastDate = "9999-12-01"
+        val rule = RecurrenceRule(
+            id = "ct235-long-monthly", title = "Mensal longo CT-235", version = 1,
+            kind = RecurrenceKind.MONTHLY, anchorOn = "0001-01-01", interval = 1,
+            endOn = null, count = null, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+            canceledFrom = null, contractual = false, amountMinor = 1, direction = Direction.INCOME,
+            accountId = "ct235-long-account",
+        )
+        val completedAtCalendarEnd = RecurrenceRule(
+            id = "ct236-completed-calendar-end", title = "Conclusão no limite civil CT-236", version = 1,
+            kind = RecurrenceKind.AFTER_COMPLETION, anchorOn = "9999-12-31", interval = 1,
+            endOn = null, count = null, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+            canceledFrom = null, contractual = false, amountMinor = 1, direction = Direction.INCOME,
+            accountId = "ct235-long-account", completedCount = 1, lastCompletedOn = "9999-12-31",
+        )
+        val outOfRangeOverride = RecurrenceException(
+            id = "ct235-long-out-of-range", ruleId = rule.id, position = 119_988,
+            action = ExceptionAction.OVERRIDE, date = lastDate,
+        )
+        val skipLast = RecurrenceException(
+            id = "ct235-long-skip-last", ruleId = rule.id, position = 119_987,
+            action = ExceptionAction.SKIP,
+        )
+        fun context(requestId: String, second: String) =
+            CommandContext(requestId, today, "${today}T15:02:$second.000Z")
+        fun storedExceptions(book: JSONObject): List<RecurrenceException> {
+            val rows = book.getJSONArray("recurrenceExceptions")
+            return (0 until rows.length()).map { index ->
+                val row = rows.getJSONObject(index)
+                RecurrenceException(
+                    id = row.getString("id"), ruleId = row.getString("ruleId"),
+                    position = row.getLong("position"),
+                    action = ExceptionAction.valueOf(row.getString("action").uppercase(java.util.Locale.ROOT)),
+                    date = row.optString("date").takeIf { !row.isNull("date") },
+                    amountMinor = if (row.isNull("amountMinor")) null else row.getLong("amountMinor"),
+                    title = row.optString("title").takeIf { !row.isNull("title") },
+                )
+            }.filter { it.ruleId == rule.id }
+        }
+        fun checkStoredRule(book: JSONObject) {
+            val rows = book.getJSONArray("recurrenceRules")
+            val row = (0 until rows.length()).map(rows::getJSONObject).single { it.optString("id") == rule.id }
+            check(row.optString("anchorOn") == "0001-01-01" && row.optLong("interval") == 1L
+                && row.isNull("count") && row.optString("kind") == "monthly") {
+                "CT-235 SQLCipher rule did not preserve the long monthly recurrence fields."
+            }
+        }
+        fun checkStoredCompletedRule(book: JSONObject) {
+            val rows = book.getJSONArray("recurrenceRules")
+            val row = (0 until rows.length()).map(rows::getJSONObject)
+                .single { it.optString("id") == completedAtCalendarEnd.id }
+            check(row.optString("anchorOn") == "9999-12-31"
+                && row.optString("kind") == "after-completion"
+                && row.optLong("completedCount") == 1L
+                && row.optString("lastCompletedOn") == "9999-12-31") {
+                "CT-236 SQLCipher did not preserve the completed recurrence at the calendar boundary."
+            }
+        }
+        var savedSnapshot = ""
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-06"), null)
+                val commands = BookCommandService(database)
+                commands.saveAccount(
+                    AccountInput(
+                        id = "ct235-long-account", name = "Conta série longa CT-235", kind = "cash",
+                        moneyType = "digital", openingOn = "2026-06-01", openingMinor = 0, eligible = true,
+                    ),
+                    context("ct235-long-save-account", "00"),
+                )
+                commands.saveRecurrenceRule(rule, context("ct235-long-save-rule", "01"))
+                val initial = checkNotNull(database.loadBook()) { "CT-235 SQLCipher rule disappeared after creation." }
+                checkStoredRule(initial)
+                val finalCycle = Recurrences.nextOccurrence(rule, emptyList(), lastDate)
+                check(finalCycle?.position == 119_987L && finalCycle.date == lastDate
+                    && Recurrences.nextOccurrence(rule, emptyList(), "9999-12-02") == null) {
+                    "CT-235 did not find exactly the last supported monthly cycle: $finalCycle."
+                }
+
+                proofStage = "persisted-long-recurrence-out-of-range-override"
+                commands.saveRecurrenceException(outOfRangeOverride, context("ct235-long-save-override", "02"))
+                val afterOverride = checkNotNull(database.loadBook()) { "CT-235 SQLCipher book disappeared after override." }
+                checkStoredRule(afterOverride)
+                val loadedOverride = storedExceptions(afterOverride)
+                check(loadedOverride.singleOrNull()?.position == 119_988L
+                    && Recurrences.nextOccurrence(rule, loadedOverride, lastDate)?.date == lastDate) {
+                    "CT-235 out-of-range exception changed the last valid monthly occurrence."
+                }
+
+                proofStage = "persisted-long-recurrence-skip-last-cycle"
+                commands.saveRecurrenceException(skipLast, context("ct235-long-save-skip", "03"))
+                val afterSkip = checkNotNull(database.loadBook()) { "CT-235 SQLCipher book disappeared after skip." }
+                checkStoredRule(afterSkip)
+                val loadedExceptions = storedExceptions(afterSkip)
+                check(loadedExceptions.size == 2
+                    && loadedExceptions.map { it.position }.toSet() == setOf(119_987L, 119_988L)
+                    && Recurrences.nextOccurrence(rule, loadedExceptions, lastDate) == null) {
+                    "CT-235 skipping the last valid long-series cycle left a SQLCipher occurrence."
+                }
+
+                proofStage = "persisted-completion-at-calendar-end"
+                commands.saveRecurrenceRule(
+                    completedAtCalendarEnd,
+                    context("ct236-save-completed-boundary", "04"),
+                )
+                val afterCompletedBoundary = checkNotNull(database.loadBook()) {
+                    "CT-236 SQLCipher book disappeared after completed boundary rule."
+                }
+                checkStoredCompletedRule(afterCompletedBoundary)
+                check(Recurrences.expand(completedAtCalendarEnd, emptyList(), "9999-12-31", "9999-12-31").isEmpty()
+                    && Recurrences.nextOccurrence(completedAtCalendarEnd, emptyList(), "9999-12-31") == null) {
+                    "CT-236 completed recurrence produced a cycle outside the supported civil calendar."
+                }
+                savedSnapshot = afterCompletedBoundary.toString()
+            }
+
+            proofStage = "persisted-long-recurrence-boundary-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val restored = checkNotNull(reopened.loadBook()) { "CT-235 long recurrence disappeared after SQLCipher reopen." }
+                checkStoredRule(restored)
+                checkStoredCompletedRule(restored)
+                val loadedExceptions = storedExceptions(restored)
+                val overrideOnly = loadedExceptions.filter { it.action == ExceptionAction.OVERRIDE }
+                check(restored.toString() == savedSnapshot
+                    && Recurrences.nextOccurrence(rule, overrideOnly, lastDate)?.date == lastDate
+                    && Recurrences.nextOccurrence(rule, loadedExceptions, lastDate) == null
+                    && Recurrences.nextOccurrence(rule, loadedExceptions, "9999-12-02") == null
+                    && Recurrences.expand(completedAtCalendarEnd, emptyList(), "9999-12-31", "9999-12-31").isEmpty()
+                    && Recurrences.nextOccurrence(completedAtCalendarEnd, emptyList(), "9999-12-31") == null) {
+                    "CT-235 long recurrence results changed after SQLCipher reopen."
+                }
+            }
+        } finally {
+            key.fill(0)
+            listOf(file, File("${file.path}-wal"), File("${file.path}-shm"), File("${file.path}-journal"))
+                .forEach { it.delete() }
+        }
     }
 
     private fun freshPassword(): CharArray {

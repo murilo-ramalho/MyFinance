@@ -20,7 +20,7 @@ function persisted(book: FinanceBook): FinanceBook {
 }
 
 test('SQLCipher command fixture matches TypeScript for each persisted transition', () => {
-  assert.equal(fixture.steps.length, 54);
+  assert.equal(fixture.steps.length, 78);
   let book = fixture.seedBook;
   for (const step of fixture.steps) {
     book = JSON.parse(JSON.stringify(applyFinanceCommand(book, step.command, step.context))) as FinanceBook;
@@ -62,7 +62,7 @@ test('all successful command retries stay idempotent after later book changes', 
 });
 
 test('each finance command rejects its negative case without changing the TypeScript book', () => {
-  assert.equal(fixture.steps.length, 54);
+  assert.equal(fixture.steps.length, 78);
   let book = fixture.seedBook;
   for (const step of fixture.steps) {
     book = JSON.parse(JSON.stringify(applyFinanceCommand(book, step.command, step.context))) as FinanceBook;

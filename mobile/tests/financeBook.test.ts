@@ -508,6 +508,52 @@ test('partial early and late payments affect cash only on their actual dates and
     amountMinor: 1, settledOn: '2026-12-02', accountId: 'bank', method: 'cash', creditRefundId: null } }));
 });
 
+test('a rescheduled partially paid obligation keeps its due date while refund and late payment use effective cash dates', () => {
+  const operationId = 'rescheduled-partial-refund-operation';
+  let book = apply(initial(), { kind: 'create-operation', operation: operation(operationId, {
+    occurredOn: '2026-10-10', dueOn: '2026-11-10', initialPaidMinor: 0,
+  }) }, 'rescheduled-partial-refund-create');
+  const obligationId = book.obligations.find((entry) => entry.operationId === operationId)!.id;
+
+  book = apply(book, { kind: 'settle', settlement: { id: 'rescheduled-partial-payment', obligationId,
+    amountMinor: 4000, settledOn: '2026-10-28', accountId: 'bank', method: 'cash', creditRefundId: null } },
+  'rescheduled-partial-refund-partial-payment');
+  assert.equal(accountBalance(book, 'bank', '2026-10-27'), 500000);
+  assert.equal(accountBalance(book, 'bank', '2026-10-28'), 496000);
+
+  book = apply(book, { kind: 'reschedule', obligationId, plannedOn: '2026-12-02' }, 'rescheduled-partial-refund-reschedule');
+  const rescheduled = book.obligations.find((entry) => entry.id === obligationId)!;
+  assert.equal(rescheduled.dueOn, '2026-11-10');
+  assert.equal(rescheduled.plannedOn, '2026-12-02');
+  assert.equal(remainingMinor(book, rescheduled), 6000);
+
+  const refund = { id: 'rescheduled-partial-refund', operationId, amountMinor: 1500, status: 'pending' as const,
+    plannedOn: '2026-11-15' as const, receivedOn: null, destination: 'account' as const,
+    accountId: 'bank', cardId: null, reason: 'Devolução parcial sintética' };
+  book = apply(book, { kind: 'request-refund', refund }, 'rescheduled-partial-refund-request');
+  assert.equal(accountBalance(book, 'bank', '2026-11-19'), 496000,
+    'a pending refund is not settled cash even after its planned date');
+
+  book = apply(book, { kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' },
+    'rescheduled-partial-refund-receive');
+  assert.equal(accountBalance(book, 'bank', '2026-11-19'), 496000);
+  assert.equal(accountBalance(book, 'bank', '2026-11-20'), 497500);
+
+  book = apply(book, { kind: 'settle', settlement: { id: 'rescheduled-late-remainder', obligationId,
+    amountMinor: 6000, settledOn: '2026-12-02', accountId: 'bank', method: 'cash', creditRefundId: null } },
+  'rescheduled-partial-refund-settle-remainder');
+  const savedObligation = book.obligations.find((entry) => entry.id === obligationId)!;
+  const refundFlow = bookMovements(book, '2026-12-31').find((entry) => entry.id === `refund:${refund.id}`)!;
+  assert.equal(savedObligation.dueOn, '2026-11-10');
+  assert.equal(savedObligation.plannedOn, '2026-12-02');
+  assert.equal(remainingMinor(book, savedObligation), 0);
+  assert.equal(refundFlow.settledOn, '2026-11-20');
+  assert.equal(accountBalance(book, 'bank', '2026-12-01'), 497500);
+  assert.equal(accountBalance(book, 'bank', '2026-12-02'), 491500);
+  assert.equal(book.operations.find((entry) => entry.id === operationId)?.occurredOn, '2026-10-10');
+  validateBook(book);
+});
+
 test('pending refunds do not credit settled cash, and partial requests reserve the eligible amount', () => {
   let book = apply(initial(), { kind: 'create-operation', operation: operation('purchase', { amountMinor: 16900, initialPaidMinor: 16900, settledOn: '2026-10-20' }) });
   const refund = { id: 'refund-1', operationId: 'purchase', amountMinor: 6000, status: 'pending' as const,
@@ -523,6 +569,223 @@ test('pending refunds do not credit settled cash, and partial requests reserve t
   assert.equal(book.operations.length, 1);
   assert.equal(book.settlements.length, 1);
   assert.equal(bookMovements(book, '2026-10-31').filter((entry) => entry.flowKind === 'refund').length, 2);
+});
+
+test('correcting a paid amount cannot leave received and pending refunds above the new eligible total', () => {
+  const operationId = 'refund-eligibility-correction';
+  let book = apply(initial(), { kind: 'create-operation', operation: operation(operationId, {
+    amountMinor: 10000, initialPaidMinor: 10000, settledOn: '2026-10-28',
+  }) }, 'refund-eligibility-create');
+  const obligationId = book.obligations.find((entry) => entry.operationId === operationId)!.id;
+  const originalPayment = book.settlements.find((entry) => entry.obligationId === obligationId)!;
+  const refund = (id: string, amountMinor: number) => ({ id, operationId, amountMinor, status: 'pending' as const,
+    plannedOn: '2026-10-31' as const, receivedOn: null, destination: 'account' as const,
+    accountId: 'bank', cardId: null, reason: 'Devolução parcial' });
+
+  book = apply(book, { kind: 'request-refund', refund: refund('received-refund', 4000) }, 'refund-eligibility-request-received');
+  book = apply(book, { kind: 'receive-refund', refundId: 'received-refund', receivedOn: '2026-10-31' }, 'refund-eligibility-receive');
+  book = apply(book, { kind: 'request-refund', refund: refund('pending-refund', 5000) }, 'refund-eligibility-request-pending');
+
+  const beforeInvalidCorrection = structuredClone(book);
+  const reducedPayment = { ...originalPayment, amountMinor: 8000 };
+  assert.throws(() => applyFinanceCommand(book, { kind: 'correct-settlement', settlement: reducedPayment }, {
+    ...context('refund-eligibility-reject-correction'), reason: 'Valor pago corrigido após conferência',
+  }), /Reembolso excede o valor elegível/);
+  assert.deepEqual(book, beforeInvalidCorrection);
+
+  book = apply(book, { kind: 'cancel-refund', refundId: 'pending-refund' }, 'refund-eligibility-cancel-pending');
+  book = applyFinanceCommand(book, { kind: 'correct-settlement', settlement: reducedPayment }, {
+    ...context('refund-eligibility-accept-correction'), reason: 'Valor pago corrigido após conferência',
+  });
+  assert.equal(book.settlements[0]?.amountMinor, 8000);
+  assert.equal(book.obligations.find((entry) => entry.id === obligationId)?.dueOn, '2026-11-10');
+  assert.equal(book.operations.find((entry) => entry.id === operationId)?.occurredOn, '2026-10-20');
+
+  book = apply(book, { kind: 'request-refund', refund: refund('replacement-refund', 4000) }, 'refund-eligibility-request-replacement');
+  const beforeExcess = structuredClone(book);
+  assert.throws(() => apply(book, { kind: 'request-refund', refund: refund('one-cent-over', 1) }, 'refund-eligibility-over-limit'),
+    /Reembolso excede o valor elegível/);
+  assert.deepEqual(book, beforeExcess);
+  book = apply(book, { kind: 'receive-refund', refundId: 'replacement-refund', receivedOn: '2026-11-10' }, 'refund-eligibility-receive-replacement');
+
+  assert.deepEqual(book.refunds.map((entry) => [entry.id, entry.status]), [
+    ['received-refund', 'received'], ['pending-refund', 'cancelled'], ['replacement-refund', 'received'],
+  ]);
+  assert.equal(accountBalance(book, 'bank', '2026-10-27'), 500000);
+  assert.equal(accountBalance(book, 'bank', '2026-10-28'), 492000);
+  assert.equal(accountBalance(book, 'bank', '2026-10-30'), 492000);
+  assert.equal(accountBalance(book, 'bank', '2026-10-31'), 496000);
+  assert.equal(accountBalance(book, 'bank', '2026-11-09'), 496000);
+  assert.equal(accountBalance(book, 'bank', '2026-11-10'), 500000);
+  const correctionAudit = book.audit.find((entry) => entry.kind === 'correct-settlement')!;
+  assert.equal(correctionAudit.reason, 'Valor pago corrigido após conferência');
+  assert.equal(book.refunds.filter((entry) => entry.operationId === operationId && entry.status !== 'cancelled')
+    .reduce((sum, entry) => sum + entry.amountMinor, 0), 8000);
+  validateBook(book);
+});
+
+test('canceling an unreceived sale removes its receivable without inventing an outflow', () => {
+  const seeded = emptyBook('2026-11');
+  seeded.accounts = [{ id: 'ct225-cash', name: 'Conta CT-225', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+    openingOn: '2026-11-01', openingMinor: 30000, eligible: true }];
+  const saleId = 'ct225-unreceived-sale';
+  const obligationId = `${saleId}:installment:1`;
+  let book = apply(seeded, { kind: 'create-operation', operation: operation(saleId, {
+    direction: 'income', amountMinor: 20000, nature: 'commitment', occurredOn: '2026-11-10',
+    expectedOn: '2026-11-25', dueOn: '2026-11-25', accountId: 'ct225-cash',
+  }) }, 'ct225-create-sale');
+  const receivable = bookMovements(book, '2026-11-30').find((entry) => entry.operationId === saleId
+    && entry.obligationId === obligationId)!;
+  assert.equal(receivable.direction, 'income');
+  assert.equal(receivable.nature, 'commitment');
+  assert.equal(receivable.plannedSettlementOn, '2026-11-25');
+  assert.equal(accountBalance(book, 'ct225-cash', '2026-11-30'), 30000);
+
+  const beforeCancellation = structuredClone(book);
+  assert.throws(() => apply(book, { kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: false },
+    'ct225-cancel-unconfirmed'), /Confirme que a obrigação foi efetivamente dispensada/);
+  assert.deepEqual(book, beforeCancellation);
+
+  book = apply(book, { kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, 'ct225-cancel-sale');
+  assert.equal(book.operations.find((entry) => entry.id === saleId)?.direction, 'income');
+  assert.equal(book.operations.find((entry) => entry.id === saleId)?.occurredOn, '2026-11-10');
+  assert.equal(book.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+  assert.equal(bookMovements(book, '2026-11-30').some((entry) => entry.operationId === saleId), false);
+  assert.equal(accountBalance(book, 'ct225-cash', '2026-11-30'), 30000);
+  assert.equal(book.settlements.length, 0);
+  assert.equal(book.refunds.length, 0);
+});
+
+test('canceling a partially received sale preserves the cash already received and cancels only the remainder', () => {
+  const seeded = emptyBook('2026-11');
+  seeded.accounts = [{ id: 'ct227-cash', name: 'Conta CT-227', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+    openingOn: '2026-11-01', openingMinor: 30000, eligible: true }];
+  const saleId = 'ct227-partially-received-sale';
+  const obligationId = `${saleId}:installment:1`;
+  let book = apply(seeded, { kind: 'create-operation', operation: operation(saleId, {
+    direction: 'income', amountMinor: 20000, nature: 'commitment', occurredOn: '2026-11-10',
+    expectedOn: '2026-11-25', accountId: 'ct227-cash', dueOn: '2026-11-25', installmentCount: 1,
+    initialPaidMinor: 8000, settledOn: '2026-11-20',
+  }) }, 'ct227-create-sale');
+  const initialSettlement = book.settlements.find((entry) => entry.obligationId === obligationId)!;
+  const initialSettlementId = initialSettlement.id;
+  assert.equal(initialSettlement.amountMinor, 8000);
+  assert.equal(book.obligations.find((entry) => entry.id === obligationId)?.status, 'open');
+  assert.equal(accountBalance(book, 'ct227-cash', '2026-11-19'), 30000);
+  assert.equal(accountBalance(book, 'ct227-cash', '2026-11-25'), 38000);
+  assert.equal(bookMovements(book, '2026-11-30').filter((entry) => entry.obligationId === obligationId)
+    .some((entry) => entry.nature === 'commitment'), true);
+
+  const beforeCancellation = structuredClone(book);
+  assert.throws(() => apply(book, { kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: false },
+    'ct227-cancel-unconfirmed'), /Confirme que a obrigação foi efetivamente dispensada/);
+  assert.deepEqual(book, beforeCancellation);
+
+  const cancellationRequestId = 'ct227-cancel-remainder';
+  book = apply(book, { kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, cancellationRequestId);
+  const paymentFlow = bookMovements(book, '2026-11-30').filter((entry) => entry.obligationId === obligationId);
+  assert.equal(book.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+  const savedSettlements = book.settlements.filter((entry) => entry.obligationId === obligationId);
+  assert.equal(savedSettlements.length, 1);
+  assert.equal(savedSettlements[0]?.id, initialSettlementId);
+  assert.equal(savedSettlements[0]?.amountMinor, 8000);
+  assert.equal(savedSettlements[0]?.settledOn, '2026-11-20');
+  assert.equal(paymentFlow.length, 1);
+  assert.equal(paymentFlow[0]?.nature, 'realized');
+  assert.equal(paymentFlow[0]?.amountMinor, 8000);
+  assert.equal(paymentFlow[0]?.displayOn, '2026-11-20');
+  assert.equal(accountBalance(book, 'ct227-cash', '2026-11-25'), 38000);
+  assert.equal(book.refunds.length, 0);
+  const committed = structuredClone(book);
+  book = apply(book, { kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, cancellationRequestId);
+  assert.deepEqual(book, committed);
+});
+
+test('a partial sale can be explicitly refunded after its remaining receivable is cancelled', () => {
+  const seeded = emptyBook('2026-11');
+  seeded.accounts = [{ id: 'ct229-cash', name: 'Conta CT-229', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+    openingOn: '2026-11-01', openingMinor: 30000, eligible: true }];
+  const saleId = 'ct229-partial-sale';
+  const obligationId = `${saleId}:installment:1`;
+  let book = apply(seeded, { kind: 'create-operation', operation: operation(saleId, {
+    direction: 'income', amountMinor: 20000, nature: 'commitment', occurredOn: '2026-11-10',
+    expectedOn: '2026-11-25', accountId: 'ct229-cash', dueOn: '2026-11-25', installmentCount: 1,
+    initialPaidMinor: 8000, settledOn: '2026-11-20',
+  }) }, 'ct229-create-sale');
+
+  book = apply(book, { kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, 'ct229-cancel-remainder');
+  assert.equal(book.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+  assert.equal(book.settlements.filter((entry) => entry.obligationId === obligationId).reduce((sum, entry) => sum + entry.amountMinor, 0), 8000);
+  assert.equal(accountBalance(book, 'ct229-cash', '2026-11-25'), 38000);
+
+  const refund = { id: 'ct229-customer-return', operationId: saleId, amountMinor: 8000,
+    status: 'pending' as const, plannedOn: '2026-11-26' as const, receivedOn: null,
+    destination: 'account' as const, accountId: 'ct229-cash', cardId: null, reason: 'Devolução após cancelamento parcial' };
+  const beforeOverRefund = structuredClone(book);
+  assert.throws(() => apply(book, { kind: 'request-refund', refund: { ...refund, id: 'ct229-over-refund', amountMinor: 8001 } },
+    'ct229-over-request'), /Reembolso excede o valor elegível/);
+  assert.deepEqual(book, beforeOverRefund);
+
+  book = apply(book, { kind: 'request-refund', refund }, 'ct229-request-return');
+  const pendingFlow = bookMovements(book, '2026-11-30').find((entry) => entry.id === `refund:${refund.id}`)!;
+  assert.equal(pendingFlow.direction, 'expense');
+  assert.equal(pendingFlow.nature, 'commitment');
+  assert.equal(accountBalance(book, 'ct229-cash', '2026-11-27'), 38000);
+
+  book = apply(book, { kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-28' }, 'ct229-receive-return');
+  const receivedFlow = bookMovements(book, '2026-11-30').find((entry) => entry.id === `refund:${refund.id}`)!;
+  assert.equal(receivedFlow.direction, 'expense');
+  assert.equal(receivedFlow.nature, 'realized');
+  assert.equal(receivedFlow.settledOn, '2026-11-28');
+  assert.equal(accountBalance(book, 'ct229-cash', '2026-11-27'), 38000);
+  assert.equal(accountBalance(book, 'ct229-cash', '2026-11-28'), 30000);
+  assert.equal(book.operations.find((entry) => entry.id === saleId)?.direction, 'income');
+  assert.equal(book.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+  assert.equal(book.settlements.length, 1);
+  assert.equal(book.refunds.find((entry) => entry.id === refund.id)?.status, 'received');
+});
+
+test('a received sale return debits only its selected destination account on the effective date', () => {
+  const seeded = emptyBook('2026-11');
+  seeded.accounts = [
+    { id: 'ct223-sale-account', name: 'Conta da venda CT-223', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-11-01', openingMinor: 10000, eligible: true },
+    { id: 'ct223-return-account', name: 'Conta da devolução CT-223', currency: 'BRL', kind: 'cash',
+      moneyType: 'physical', openingOn: '2026-11-01', openingMinor: 40000, eligible: true },
+  ];
+  const sale = operation('ct223-customer-sale', {
+    direction: 'income', amountMinor: 20000, occurredOn: '2026-11-10', accountId: 'ct223-sale-account',
+    dueOn: '2026-11-10', initialPaidMinor: 20000, settledOn: '2026-11-10',
+  });
+  let book = apply(seeded, { kind: 'create-operation', operation: sale }, 'ct223-create-sale');
+  assert.equal(accountBalance(book, 'ct223-sale-account', '2026-11-10'), 30000);
+  assert.equal(accountBalance(book, 'ct223-return-account', '2026-11-10'), 40000);
+
+  const returnRequest = { id: 'ct223-customer-return', operationId: sale.id, amountMinor: 5000,
+    status: 'pending' as const, plannedOn: '2026-11-15' as const, receivedOn: null,
+    destination: 'account' as const, accountId: 'ct223-return-account', cardId: null, reason: 'Devolução sintética CT-223' };
+  book = apply(book, { kind: 'request-refund', refund: returnRequest }, 'ct223-request-return');
+  const pendingFlow = bookMovements(book, '2026-11-30').find((entry) => entry.id === `refund:${returnRequest.id}`)!;
+  assert.equal(pendingFlow.direction, 'expense');
+  assert.equal(pendingFlow.nature, 'commitment');
+  assert.equal(pendingFlow.accountId, 'ct223-return-account');
+  assert.equal(accountBalance(book, 'ct223-sale-account', '2026-11-19'), 30000);
+  assert.equal(accountBalance(book, 'ct223-return-account', '2026-11-19'), 40000);
+  assert.equal(financialPosition(book, '2026-11-19').cashMinor, 70000);
+
+  book = apply(book, { kind: 'receive-refund', refundId: returnRequest.id, receivedOn: '2026-11-20' }, 'ct223-receive-return');
+  const receivedFlow = bookMovements(book, '2026-11-30').find((entry) => entry.id === `refund:${returnRequest.id}`)!;
+  assert.equal(receivedFlow.direction, 'expense');
+  assert.equal(receivedFlow.nature, 'realized');
+  assert.equal(receivedFlow.settledOn, '2026-11-20');
+  assert.equal(receivedFlow.accountId, 'ct223-return-account');
+  assert.equal(accountBalance(book, 'ct223-sale-account', '2026-11-20'), 30000);
+  assert.equal(accountBalance(book, 'ct223-return-account', '2026-11-19'), 40000);
+  assert.equal(accountBalance(book, 'ct223-return-account', '2026-11-20'), 35000);
+  assert.equal(financialPosition(book, '2026-11-20').cashMinor, 65000);
+  assert.equal(book.operations.find((entry) => entry.id === sale.id)?.direction, 'income');
+  assert.equal(book.settlements.length, 1);
+  assert.equal(book.refunds.find((entry) => entry.id === returnRequest.id)?.status, 'received');
 });
 
 test('card credits reduce an invoice without inventing bank income or duplicating purchase plus invoice payment', () => {
@@ -624,6 +887,23 @@ test('internal transfers conserve consolidated cash and do not inflate income an
   assert.equal(accountBalance(book, 'wallet', '2026-10-21'), 30000);
   const summary = summarizeMonth(bookMovements(book, '2026-10-31'), '2026-10', 500000);
   assert.equal(summary.inflowMinor, 0); assert.equal(summary.outflowMinor, 0); assert.equal(summary.closingBalanceMinor, 500000);
+});
+
+test('a general reserve stays protected when cash is transferred between accounts', () => {
+  let book = apply(initial(), { kind: 'save-reserve', reserve: { id: 'general-emergency', name: 'Reserva geral', amountMinor: 300000 } });
+  book = apply(book, { kind: 'transfer', transfer: {
+    id: 'reserve-transfer', fromAccountId: 'bank', toAccountId: 'wallet', amountMinor: 200000, occurredOn: '2026-10-21',
+  } });
+
+  assert.equal(accountBalance(book, 'bank', '2026-10-21'), 300000);
+  assert.equal(accountBalance(book, 'wallet', '2026-10-21'), 200000);
+  assert.equal(financialPosition(book, '2026-10-21').cashMinor, 500000);
+  assert.equal(protectedMinor(book), 300000);
+  const summary = summarizeMonth(bookMovements(book, '2026-10-31'), '2026-10', 500000);
+  assert.equal(summary.inflowMinor, 0);
+  assert.equal(summary.outflowMinor, 0);
+  assert.equal(summary.closingBalanceMinor, 500000);
+  assert.equal(dailyCashForecast(book, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
 });
 
 test('reserves protect existing money without creating payment or wealth', () => {

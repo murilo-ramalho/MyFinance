@@ -190,7 +190,10 @@ def selected_navigation_tab(smoke: UiSmoke) -> str | None:
     nodes, parents = smoke.nodes()
     selected = []
     for label in NAVIGATION_TABS:
-        candidates = [node for node in nodes if smoke.value(node) == label]
+        candidates = [
+            node for node in nodes
+            if node.attrib.get("content-desc") == label or node.attrib.get("text") == label
+        ]
         is_selected = False
         for candidate in candidates:
             control = candidate

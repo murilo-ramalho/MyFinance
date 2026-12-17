@@ -1227,18 +1227,35 @@ class MainActivity : FragmentActivity() {
         val operation = (0 until book.getJSONArray("operations").length()).map { book.getJSONArray("operations").getJSONObject(it) }
             .firstOrNull { it.optString("id") == row.operationId } ?: return
         val commitment = operation.optString("nature") == "commitment"
+        val incoming = row.direction == Direction.INCOME
         android.app.AlertDialog.Builder(this)
-            .setTitle(if (commitment) "Confirmar dispensa da obrigação?" else "Cancelar previsão?")
-            .setMessage(if (commitment) {
-                "Só confirme se o credor realmente dispensou esta parcela. O vencimento e pagamentos históricos permanecem auditáveis."
-            } else {
-                "Apenas esta previsão será cancelada; nenhum pagamento será criado ou removido."
+            .setTitle(when {
+                !commitment && incoming -> "Cancelar expectativa de recebimento?"
+                !commitment -> "Cancelar previsão?"
+                incoming -> "Cancelar recebível pendente?"
+                else -> "Confirmar dispensa da obrigação?"
+            })
+            .setMessage(when {
+                !commitment && incoming -> "Apenas esta expectativa de recebimento será cancelada; nenhum pagamento ou reembolso será criado."
+                commitment && incoming -> "Confirme que este recebimento não é mais devido. O fato e as liquidações já realizadas permanecem auditáveis. Se a operação cancelada teve valores recebidos, registre a devolução em uma ação separada; este cancelamento não cria pagamentos nem devoluções."
+                commitment -> "Só confirme se o credor realmente dispensou esta parcela. O vencimento e pagamentos históricos permanecem auditáveis."
+                else -> "Apenas esta previsão será cancelada; nenhum pagamento será criado ou removido."
             })
             .setNegativeButton("Voltar", null)
-            .setPositiveButton(if (commitment) "Confirmar dispensa" else "Cancelar previsão") { _, _ ->
+            .setPositiveButton(when {
+                !commitment && incoming -> "Cancelar expectativa"
+                !commitment -> "Cancelar previsão"
+                incoming -> "Confirmar cancelamento"
+                else -> "Confirmar dispensa"
+            }) { _, _ ->
                 waiveObligations(
                     listOf(row.obligationId), legalReleaseConfirmed = commitment,
-                    reason = if (commitment) "Dispensa confirmada pelo usuário" else "Previsão cancelada pelo usuário",
+                    reason = when {
+                        !commitment && incoming -> "Expectativa de recebimento cancelada pelo usuário"
+                        !commitment -> "Previsão cancelada pelo usuário"
+                        incoming -> "Cancelamento do recebível confirmado pelo usuário"
+                        else -> "Dispensa confirmada pelo usuário"
+                    },
                 )
             }
             .show()
@@ -1252,19 +1269,36 @@ class MainActivity : FragmentActivity() {
         if (rows.isEmpty()) return
         val currentOperation = details.operation
         val commitment = currentOperation.optString("nature") == "commitment"
+        val incoming = currentOperation.optString("direction") == "income"
         val remainingMinor = details.openRemainingMinor
         android.app.AlertDialog.Builder(this)
-            .setTitle(if (commitment) "Dispensar parcelas pendentes?" else "Cancelar previsões pendentes?")
-            .setMessage(if (commitment) {
-                "${rows.size} parcela(s), ${Money.formatBrl(remainingMinor)} em aberto. Só confirme se o credor realmente dispensou essas obrigações. Pagamentos parciais continuarão no histórico."
-            } else {
-                "${rows.size} previsão(ões), ${Money.formatBrl(remainingMinor)}. Apenas as previsões pendentes serão canceladas; nenhum pagamento será criado ou removido."
+            .setTitle(when {
+                !commitment && incoming -> "Cancelar expectativas de recebimento?"
+                !commitment -> "Cancelar previsões pendentes?"
+                incoming -> "Cancelar recebimentos pendentes?"
+                else -> "Dispensar parcelas pendentes?"
+            })
+            .setMessage(when {
+                !commitment && incoming -> "${rows.size} expectativa(s), ${Money.formatBrl(remainingMinor)}. Apenas as expectativas de recebimento pendentes serão canceladas; nenhum pagamento ou reembolso será criado."
+                commitment && incoming -> "${rows.size} recebimento(s), ${Money.formatBrl(remainingMinor)} em aberto. Confirme que estes valores não são mais devidos. O fato e as liquidações já realizadas permanecem. Se a operação cancelada teve valores recebidos, registre a devolução em uma ação separada; este cancelamento não cria pagamentos nem devoluções."
+                commitment -> "${rows.size} parcela(s), ${Money.formatBrl(remainingMinor)} em aberto. Só confirme se o credor realmente dispensou essas obrigações. Pagamentos parciais continuarão no histórico."
+                else -> "${rows.size} previsão(ões), ${Money.formatBrl(remainingMinor)}. Apenas as previsões pendentes serão canceladas; nenhum pagamento será criado ou removido."
             })
             .setNegativeButton("Voltar", null)
-            .setPositiveButton(if (commitment) "Confirmar dispensa" else "Cancelar previsões") { _, _ ->
+            .setPositiveButton(when {
+                !commitment && incoming -> "Cancelar expectativas"
+                !commitment -> "Cancelar previsões"
+                incoming -> "Confirmar cancelamento"
+                else -> "Confirmar dispensa"
+            }) { _, _ ->
                 cancelOperation(
                     operationId, legalReleaseConfirmed = commitment,
-                    reason = if (commitment) "Dispensa coletiva confirmada pelo usuário" else "Previsões coletivas canceladas pelo usuário",
+                    reason = when {
+                        !commitment && incoming -> "Expectativas de recebimento canceladas pelo usuário"
+                        !commitment -> "Previsões coletivas canceladas pelo usuário"
+                        incoming -> "Cancelamento coletivo de recebíveis confirmado pelo usuário"
+                        else -> "Dispensa coletiva confirmada pelo usuário"
+                    },
                 )
             }
             .show()
@@ -2870,6 +2904,10 @@ private fun OrganizerContent(activity: MainActivity) {
 
     BasicText("Operações, pagamentos e devoluções", style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink))
     val operations = book.getJSONArray("operations")
+    val operationNatureById = (0 until operations.length()).associate { index ->
+        val operation = operations.getJSONObject(index)
+        operation.getString("id") to operation.getString("nature")
+    }
     val operationDetails = BookOperationQueries.operationDetails(book)
     if (operations.length() == 0) BasicText("Nenhuma operação cadastrada.", style = TextStyle(fontSize = 12.sp, color = Muted))
     for (operationIndex in 0 until operations.length()) {
@@ -2892,7 +2930,9 @@ private fun OrganizerContent(activity: MainActivity) {
             ActionButton("Revisar operação", !activity.busy, onClick = { activity.openOperationEditor(operation) }, secondary = true)
             ActionButton(if (operation.optString("direction") == "income") "Registrar devolução ao cliente" else "Registrar reembolso", !activity.busy && details.mayRequestRefund,
                 onClick = { activity.openRefundEditor(operation) }, secondary = true)
-            if (pendingRows.isNotEmpty()) ActionButton("Cancelar parcelas pendentes desta operação", !activity.busy,
+            if (pendingRows.isNotEmpty()) ActionButton(
+                if (operation.optString("direction") == "income") "Cancelar recebimentos pendentes" else "Cancelar parcelas pendentes desta operação",
+                !activity.busy,
                 onClick = { activity.confirmWaiveOperation(operation) }, secondary = true)
 
             operationSettlements.forEach { payment ->
@@ -2939,7 +2979,14 @@ private fun OrganizerContent(activity: MainActivity) {
             ActionButton("Reagendar sem alterar vencimento", !activity.busy, onClick = {
                 activity.chooseDate(row.plannedOn, onDate = { activity.rescheduleObligation(row.obligationId, it) })
             }, secondary = true)
-            ActionButton(if (row.direction == Direction.EXPENSE) "Dispensar dívida confirmada" else "Dispensar recebível/expectativa", !activity.busy,
+            val isForecast = operationNatureById[row.operationId] == "forecast"
+            val actionLabel = when {
+                isForecast && row.direction == Direction.INCOME -> "Cancelar expectativa de recebimento"
+                isForecast -> "Cancelar previsão"
+                row.direction == Direction.INCOME -> "Cancelar recebível pendente"
+                else -> "Dispensar dívida confirmada"
+            }
+            ActionButton(actionLabel, !activity.busy,
                 onClick = { activity.confirmWaiveObligation(row) }, secondary = true)
         }
     }

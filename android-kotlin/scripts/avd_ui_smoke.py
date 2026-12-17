@@ -233,20 +233,17 @@ class UiSmoke:
                 f"'{label}' does not expose {state_attribute}={expected} to accessibility during {self.step}."
             )
 
-    def control_viewport(self, control: ET.Element) -> tuple[int, int, int, int]:
-        target_bounds = control.attrib.get("bounds")
-        nodes, parents = self.nodes()
-        current = next(
-            (
-                node for node in nodes
-                if node.attrib.get("bounds") == target_bounds
-                and node.attrib.get("clickable") == "true"
-            ),
-            control,
-        )
-        _, top, _, bottom = self.bounds(current)
+    def control_viewport(
+        self,
+        control: ET.Element,
+        parents: dict[ET.Element, ET.Element],
+    ) -> tuple[int, int, int, int]:
+        # `tap_text` just resolved this node and its ancestors from one fresh
+        # hierarchy. Reuse that snapshot instead of issuing a second, costly
+        # `uiautomator dump` before every tap.
+        _, top, _, bottom = self.bounds(control)
         viewport_top, viewport_bottom = 0, self.height - max(64, self.height // 20)
-        ancestor = parents.get(current)
+        ancestor = parents.get(control)
         while ancestor is not None and ancestor.attrib.get("class") != "android.widget.ScrollView":
             ancestor = parents.get(ancestor)
         if ancestor is not None:
@@ -387,7 +384,7 @@ class UiSmoke:
                         f"accessibility chain: {' > '.join(chain)}."
                     )
                 last_bounds = str(self.bounds(node))
-                top, bottom, viewport_top, viewport_bottom = self.control_viewport(node)
+                top, bottom, viewport_top, viewport_bottom = self.control_viewport(node, parents)
                 if top >= viewport_top and bottom <= viewport_bottom:
                     if needle == "Criar perfil protegido":
                         print(f"[{self.step}] tapping profile button at {self.bounds(node)}", flush=True)
@@ -519,12 +516,12 @@ class UiSmoke:
         last_bounds = "not found"
         for _ in range(12):
             try:
-                control = self.date_control_after_label(label)
+                control, parents = self.date_control_after_label(label)
             except SmokeFailure:
                 self.scroll_form()
                 time.sleep(0.25)
                 continue
-            top, bottom, viewport_top, viewport_bottom = self.control_viewport(control)
+            top, bottom, viewport_top, viewport_bottom = self.control_viewport(control, parents)
             last_bounds = str(self.bounds(control))
             if top >= viewport_top and bottom <= viewport_bottom:
                 print(
@@ -648,10 +645,11 @@ class UiSmoke:
                 self.scroll_form()
         raise SmokeFailure(f"Field label '{label}' is not visible during {self.step}.")
 
-    def date_control_after_label(self, label: str) -> ET.Element:
+    def date_control_after_label(
+        self, label: str,
+    ) -> tuple[ET.Element, dict[ET.Element, ET.Element]]:
         nodes, parents, label_node = self.ensure_visible(label)
         label_bottom = self.bounds(label_node)[3]
-        nodes, parents = self.nodes()
         controls: dict[str, ET.Element] = {}
         for node in nodes:
             value = self.value(node)
@@ -666,19 +664,19 @@ class UiSmoke:
                 controls[control.attrib.get("bounds", str(id(control)))] = control
         if not controls:
             raise SmokeFailure(f"Date button following '{label}' is not visible during {self.step}.")
-        return min(controls.values(), key=lambda node: self.bounds(node)[1])
+        return min(controls.values(), key=lambda node: self.bounds(node)[1]), parents
 
     def button_text_after_label(self, label: str) -> str:
         for attempt in range(12):
             try:
-                button = self.date_control_after_label(label)
+                button, parents = self.date_control_after_label(label)
             except SmokeFailure:
                 if attempt == 11:
                     raise
                 self.scroll_form()
                 time.sleep(0.25)
                 continue
-            top, bottom, viewport_top, viewport_bottom = self.control_viewport(button)
+            top, bottom, viewport_top, viewport_bottom = self.control_viewport(button, parents)
             if top < viewport_top:
                 self.scroll_form_down()
                 time.sleep(0.25)
@@ -1064,114 +1062,115 @@ def main() -> int:
         if retro_initial_date.strftime("%Y-%m") != today.strftime("%Y-%m"):
             smoke.tap_text("‹")
             smoke.wait_for("ui-smoke-retroactive")
-        smoke.step = "checking movement filter draft, apply, and clear behavior"
-        smoke.tap_text("Filtrar")
-        smoke.wait_for("Filtrar movimentações")
-        smoke.assert_accessible_target("Aplicar filtros", "android.widget.Button")
-        smoke.type_field("Buscar por descrição", "ui-filter-no-match")
-        smoke.hide_keyboard()
-        smoke.tap_text("Fechar sem aplicar")
-        smoke.wait_for("ui-smoke-retroactive")
-        smoke.tap_text("Filtrar")
-        smoke.type_field("Buscar por descrição", "ui-filter-no-match")
-        smoke.hide_keyboard()
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
-        smoke.tap_text("Filtrar · 1 filtro")
-        smoke.tap_text("Limpar")
-        smoke.tap_text("Fechar sem aplicar")
-        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
-        smoke.tap_text("Filtrar · 1 filtro")
-        smoke.tap_text("Limpar")
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("ui-smoke-retroactive")
-        smoke.wait_for("Filtrar")
-        smoke.tap_text("Filtrar")
-        smoke.tap_text("Situação · Todas")
-        smoke.tap_list_item("Previsões")
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
-        smoke.tap_text("Filtrar · 1 filtro")
-        smoke.tap_text("Situação · Previsões")
-        smoke.tap_list_item("Todas")
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("ui-smoke-retroactive")
-        smoke.wait_for("Filtrar")
-        smoke.tap_text("Filtrar")
-        smoke.tap_text("Tipo de movimento · Todos")
-        smoke.tap_list_item("Entradas")
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
-        smoke.tap_text("Filtrar · 1 filtro")
-        smoke.tap_text("Tipo de movimento · Entradas")
-        smoke.tap_list_item("Todos")
-        smoke.tap_text("Ordem cronológica · Mais recentes primeiro")
-        smoke.tap_list_item("Mais antigos primeiro")
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("ui-smoke-retroactive")
-        smoke.wait_for("Filtrar · 1 filtro")
-        smoke.tap_text("Filtrar · 1 filtro")
-        smoke.tap_text("Ordem cronológica · Mais antigos primeiro")
-        smoke.tap_list_item("Mais recentes primeiro")
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("ui-smoke-retroactive")
-        smoke.wait_for("Filtrar")
-        smoke.step = "checking inclusive date-range movement filtering"
-        selected_month = retro_initial_date.strftime("%Y-%m")
-        month_start = retro_initial_date.replace(day=1)
-        month_end = (month_start + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
-        month_start_label = month_start.strftime("%d/%m/%Y")
-        month_end_label = month_end.strftime("%d/%m/%Y")
-        smoke.tap_text("Filtrar")
-        smoke.tap_text(f"Mês da lista · {selected_month}")
-        smoke.tap_list_item("Intervalo de datas")
-        smoke.tap_text(f"De · {month_start_label}")
-        smoke.select_day(retro_initial_date, month_start)
-        smoke.tap_text("Aplicar filtros")
-        smoke.wait_for("ui-smoke-retroactive")
-        if retro_initial_date < month_end:
-            no_match_date = retro_initial_date + dt.timedelta(days=1)
-            no_match_label = no_match_date.strftime("%d/%m/%Y")
-            smoke.tap_text("Filtrar · 1 filtro")
-            smoke.tap_text(f"De · {retro_initial_label}")
-            smoke.select_day(no_match_date, retro_initial_date)
-            smoke.tap_text("Aplicar filtros")
-            smoke.wait_for("Nenhuma movimentação neste intervalo.")
-            smoke.tap_text("Filtrar · 1 filtro")
-            smoke.tap_text(f"Intervalo da lista · {no_match_label} a {month_end_label}")
-            smoke.tap_list_item("Mês selecionado")
-            smoke.tap_text("Aplicar filtros")
-            smoke.wait_for("ui-smoke-retroactive")
-            smoke.wait_for("Filtrar")
-        else:
-            smoke.tap_text("Filtrar · 1 filtro")
-            smoke.tap_text(f"Intervalo da lista · {retro_initial_label} a {month_end_label}")
-            smoke.tap_list_item("Mês selecionado")
-            smoke.tap_text("Aplicar filtros")
-            smoke.wait_for("ui-smoke-retroactive")
-            smoke.wait_for("Filtrar")
-
-        smoke.step = "checking advanced movement metadata filters"
-        for selector, chosen, selected_button, all_choice, all_button in [
-            ("Conta · Todas", "Sem conta", "Conta · Sem conta", "Todas", "Conta · Todas"),
-            ("Cartão · Todos", "Sem cartão", "Cartão · Sem cartão", "Todos", "Cartão · Todos"),
-            ("Categoria · Todas", "Sem categoria", "Categoria · Sem categoria", "Todas", "Categoria · Todas"),
-            ("Projeto · Todos", "Sem projeto", "Projeto · Sem projeto", "Todos", "Projeto · Todos"),
-            ("Origem · Todas", "Movimento simples", "Origem · Movimento simples", "Todas", "Origem · Todas"),
-            ("Classe de evento · Todas", "Externo", "Classe de evento · Externo", "Todas", "Classe de evento · Todas"),
-        ]:
+        if not args.retroactive_only:
+            smoke.step = "checking movement filter draft, apply, and clear behavior"
             smoke.tap_text("Filtrar")
-            smoke.tap_text(selector)
-            smoke.tap_list_item(chosen)
+            smoke.wait_for("Filtrar movimentações")
+            smoke.assert_accessible_target("Aplicar filtros", "android.widget.Button")
+            smoke.type_field("Buscar por descrição", "ui-filter-no-match")
+            smoke.hide_keyboard()
+            smoke.tap_text("Fechar sem aplicar")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.tap_text("Filtrar")
+            smoke.type_field("Buscar por descrição", "ui-filter-no-match")
+            smoke.hide_keyboard()
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text("Limpar")
+            smoke.tap_text("Fechar sem aplicar")
+            smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text("Limpar")
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.wait_for("Filtrar")
+            smoke.tap_text("Filtrar")
+            smoke.tap_text("Situação · Todas")
+            smoke.tap_list_item("Previsões")
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text("Situação · Previsões")
+            smoke.tap_list_item("Todas")
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            smoke.wait_for("Filtrar")
+            smoke.tap_text("Filtrar")
+            smoke.tap_text("Tipo de movimento · Todos")
+            smoke.tap_list_item("Entradas")
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("Nenhuma movimentação corresponde aos filtros ativos.")
+            smoke.tap_text("Filtrar · 1 filtro")
+            smoke.tap_text("Tipo de movimento · Entradas")
+            smoke.tap_list_item("Todos")
+            smoke.tap_text("Ordem cronológica · Mais recentes primeiro")
+            smoke.tap_list_item("Mais antigos primeiro")
             smoke.tap_text("Aplicar filtros")
             smoke.wait_for("ui-smoke-retroactive")
             smoke.wait_for("Filtrar · 1 filtro")
             smoke.tap_text("Filtrar · 1 filtro")
-            smoke.tap_text(selected_button)
-            smoke.tap_list_item(all_choice)
+            smoke.tap_text("Ordem cronológica · Mais antigos primeiro")
+            smoke.tap_list_item("Mais recentes primeiro")
             smoke.tap_text("Aplicar filtros")
             smoke.wait_for("ui-smoke-retroactive")
             smoke.wait_for("Filtrar")
+            smoke.step = "checking inclusive date-range movement filtering"
+            selected_month = retro_initial_date.strftime("%Y-%m")
+            month_start = retro_initial_date.replace(day=1)
+            month_end = (month_start + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
+            month_start_label = month_start.strftime("%d/%m/%Y")
+            month_end_label = month_end.strftime("%d/%m/%Y")
+            smoke.tap_text("Filtrar")
+            smoke.tap_text(f"Mês da lista · {selected_month}")
+            smoke.tap_list_item("Intervalo de datas")
+            smoke.tap_text(f"De · {month_start_label}")
+            smoke.select_day(retro_initial_date, month_start)
+            smoke.tap_text("Aplicar filtros")
+            smoke.wait_for("ui-smoke-retroactive")
+            if retro_initial_date < month_end:
+                no_match_date = retro_initial_date + dt.timedelta(days=1)
+                no_match_label = no_match_date.strftime("%d/%m/%Y")
+                smoke.tap_text("Filtrar · 1 filtro")
+                smoke.tap_text(f"De · {retro_initial_label}")
+                smoke.select_day(no_match_date, retro_initial_date)
+                smoke.tap_text("Aplicar filtros")
+                smoke.wait_for("Nenhuma movimentação neste intervalo.")
+                smoke.tap_text("Filtrar · 1 filtro")
+                smoke.tap_text(f"Intervalo da lista · {no_match_label} a {month_end_label}")
+                smoke.tap_list_item("Mês selecionado")
+                smoke.tap_text("Aplicar filtros")
+                smoke.wait_for("ui-smoke-retroactive")
+                smoke.wait_for("Filtrar")
+            else:
+                smoke.tap_text("Filtrar · 1 filtro")
+                smoke.tap_text(f"Intervalo da lista · {retro_initial_label} a {month_end_label}")
+                smoke.tap_list_item("Mês selecionado")
+                smoke.tap_text("Aplicar filtros")
+                smoke.wait_for("ui-smoke-retroactive")
+                smoke.wait_for("Filtrar")
+
+            smoke.step = "checking advanced movement metadata filters"
+            for selector, chosen, selected_button, all_choice, all_button in [
+                ("Conta · Todas", "Sem conta", "Conta · Sem conta", "Todas", "Conta · Todas"),
+                ("Cartão · Todos", "Sem cartão", "Cartão · Sem cartão", "Todos", "Cartão · Todos"),
+                ("Categoria · Todas", "Sem categoria", "Categoria · Sem categoria", "Todas", "Categoria · Todas"),
+                ("Projeto · Todos", "Sem projeto", "Projeto · Sem projeto", "Todos", "Projeto · Todos"),
+                ("Origem · Todas", "Movimento simples", "Origem · Movimento simples", "Todas", "Origem · Todas"),
+                ("Classe de evento · Todas", "Externo", "Classe de evento · Externo", "Todas", "Classe de evento · Todas"),
+            ]:
+                smoke.tap_text("Filtrar")
+                smoke.tap_text(selector)
+                smoke.tap_list_item(chosen)
+                smoke.tap_text("Aplicar filtros")
+                smoke.wait_for("ui-smoke-retroactive")
+                smoke.wait_for("Filtrar · 1 filtro")
+                smoke.tap_text("Filtrar · 1 filtro")
+                smoke.tap_text(selected_button)
+                smoke.tap_list_item(all_choice)
+                smoke.tap_text("Aplicar filtros")
+                smoke.wait_for("ui-smoke-retroactive")
+                smoke.wait_for("Filtrar")
 
         smoke.step = "checking initial negative cash and daily minimum"
         smoke.tap_text("Início")

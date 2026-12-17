@@ -11,6 +11,7 @@ import br.com.myfinance.domain.RecurrenceException
 import br.com.myfinance.domain.RecurrenceKind
 import br.com.myfinance.domain.RecurrenceRevision
 import br.com.myfinance.domain.RecurrenceRule
+import br.com.myfinance.domain.SafeSpendScenario
 import br.com.myfinance.domain.ShortMonthPolicy
 import br.com.myfinance.kotlin.commands.AccountInput
 import br.com.myfinance.kotlin.commands.AcquisitionPlanInput
@@ -40,6 +41,8 @@ import br.com.myfinance.kotlin.commands.StockUseInput
 import br.com.myfinance.kotlin.commands.ToolInput
 import br.com.myfinance.kotlin.commands.TransferInput
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
+import br.com.myfinance.kotlin.queries.BookFinancialQueries
+import br.com.myfinance.kotlin.queries.BookSafeSpendQueries
 import br.com.myfinance.kotlin.commands.InvestmentAssetInput
 import net.zetetic.database.DatabaseErrorHandler
 import net.zetetic.database.sqlcipher.SQLiteDatabase
@@ -67,16 +70,18 @@ internal object CommandParityProof {
             db.restoreBook(fixture.getJSONObject("seedBook"), null)
             val service = BookCommandService(db)
             val steps = fixture.getJSONArray("steps")
-            require(steps.length() == 54) { "Expected 54 persisted positive command transitions." }
+            require(steps.length() == 78) { "Expected 78 persisted positive command transitions." }
             verifySeriesWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
             verifyOperationWriteRollbacks(service, db, file, sqlCipherKey, steps, onStage)
             verifyPlanConversionWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
             verifyOperationRevisionWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
             verifyInvalidSeriesEndMonths(service, db, file, steps, onStage)
+            verifyRefundReceiptWriteRollback(service, db, file, sqlCipherKey, steps, fixture.getJSONObject("seedBook"), onStage)
             for (index in 0 until steps.length()) {
                 val step = steps.getJSONObject(index)
                 val label = step.getString("label")
                 onStage("command-parity-${index + 1}-$label")
+                val before = db.loadBook() ?: throw IllegalStateException("SQLCipher book disappeared before $label.")
                 val returned = execute(
                     service = service,
                     database = db,
@@ -105,6 +110,8 @@ internal object CommandParityProof {
                 if (difference != null) throw IllegalStateException(
                     "Kotlin/TypeScript command result diverged at step ${index + 1} ($label): $difference",
                 )
+                verifyGeneralReserveTransferState(persisted, step.getJSONObject("command"))
+                verifyStockCashSemantics(before, persisted, step.getJSONObject("command"))
                 verifyChangedRequestForStep(service, db, step, index, onStage)
             }
 
@@ -136,6 +143,49 @@ internal object CommandParityProof {
             check(rejectedKinds.size == 44) { "Negative command proof missed a FinanceCommand kind." }
         } finally {
             try { database?.close() } finally { SQLiteDatabase.deleteDatabase(file) }
+        }
+    }
+
+    private fun verifyGeneralReserveTransferState(book: JSONObject, command: JSONObject) {
+        val kind = command.getString("kind")
+        val asOf = "2026-10-21"
+        when (kind) {
+            "save-reserve" -> if (command.getJSONObject("reserve").optString("id") == "parity-general-reserve") {
+                check(BookFinancialQueries.cashPosition(book, asOf) == 55_000L)
+                check(BookFinancialQueries.cashAccountBalance(book, "parity-digital", asOf) == 50_000L)
+                check(BookFinancialQueries.cashAccountBalance(book, "parity-physical", asOf) == 5_000L)
+                val estimate = BookSafeSpendQueries.estimate(book, asOf, SafeSpendScenario.EXPECTED)
+                    ?: error("General reserve parity case needs a configured safe-spend horizon.")
+                check(estimate.protectedMinor == 10_000L && estimate.spendableMinor == 45_000L)
+            }
+            "transfer" -> if (command.getJSONObject("transfer").optString("id") == "parity-reserve-transfer") {
+                check(BookFinancialQueries.cashPosition(book, asOf) == 55_000L)
+                check(BookFinancialQueries.cashAccountBalance(book, "parity-digital", asOf) == 30_000L)
+                check(BookFinancialQueries.cashAccountBalance(book, "parity-physical", asOf) == 25_000L)
+                val estimate = BookSafeSpendQueries.estimate(book, asOf, SafeSpendScenario.EXPECTED)
+                    ?: error("General reserve transfer parity case needs a configured safe-spend horizon.")
+                check(estimate.protectedMinor == 10_000L && estimate.spendableMinor == 45_000L)
+            }
+        }
+    }
+
+    private fun verifyStockCashSemantics(before: JSONObject, after: JSONObject, command: JSONObject) {
+        val kind = command.getString("kind")
+        val cashBefore = BookFinancialQueries.cashPosition(before, "2026-12-31")
+        val cashAfter = BookFinancialQueries.cashPosition(after, "2026-12-31")
+        when (kind) {
+            "purchase-stock" -> if (command.getJSONObject("operation").optString("id") == "parity-stock-operation") {
+                check(cashAfter == cashBefore) { "An unpaid stock purchase changed settled cash." }
+            }
+            "settle" -> if (command.getJSONObject("settlement").optString("id") == "parity-stock-settlement") {
+                check(cashAfter == cashBefore - 2_000L) { "The paid stock purchase must reduce cash exactly once." }
+            }
+            "consume-stock" -> if (command.optString("id") == "parity-stock-use") {
+                check(cashAfter == cashBefore) { "Stock consumption created a second cash movement." }
+            }
+            "save-production-cost" -> if (command.getJSONObject("cost").optString("id") == "parity-production-cost") {
+                check(cashAfter == cashBefore) { "Manual production cost created a second cash movement." }
+            }
         }
     }
 
@@ -418,6 +468,133 @@ internal object CommandParityProof {
         check(beforeFiles.keys == afterFiles.keys
             && beforeFiles.all { (name, bytes) -> bytes.contentEquals(afterFiles[name]) }) {
             "Invalid series end months changed SQLCipher database or sidecar bytes."
+        }
+    }
+
+    private fun verifyRefundReceiptWriteRollback(
+        service: BookCommandService,
+        database: SqlCipherBookDatabase,
+        file: File,
+        sqlCipherKey: ByteArray,
+        steps: JSONArray,
+        seedBook: JSONObject,
+        onStage: (String) -> Unit,
+    ) {
+        val requestIndex = (0 until steps.length()).firstOrNull {
+            steps.getJSONObject(it).getJSONObject("command").optString("kind") == "request-refund"
+        } ?: error("Missing request-refund fixture.")
+        val receiveIndex = (0 until steps.length()).firstOrNull {
+            steps.getJSONObject(it).getJSONObject("command").optString("kind") == "receive-refund"
+        } ?: error("Missing receive-refund fixture.")
+        check(receiveIndex > requestIndex) { "Refund receipt fixture precedes its pending request." }
+        val pendingStep = steps.getJSONObject(requestIndex)
+        val receiveStep = steps.getJSONObject(receiveIndex)
+        val pendingBook = pendingStep.getJSONObject("expectedBook")
+        val receiveCommand = receiveStep.getJSONObject("command")
+        val receiveContext = commandContext(receiveStep.getJSONObject("context"))
+        val refundId = receiveCommand.getString("refundId")
+        val requestId = receiveContext.requestId
+        val rawKey = ByteArray(67).also { encoded ->
+            val hex = "0123456789abcdef"
+            encoded[0] = 'x'.code.toByte()
+            encoded[1] = '\''.code.toByte()
+            for (index in sqlCipherKey.indices) {
+                val value = sqlCipherKey[index].toInt() and 0xff
+                encoded[2 + index * 2] = hex[value ushr 4].code.toByte()
+                encoded[3 + index * 2] = hex[value and 0x0f].code.toByte()
+            }
+            encoded[66] = '\''.code.toByte()
+        }
+        fun openRawDatabase(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path,
+            rawKey,
+            null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            DatabaseErrorHandler { _, _ -> },
+            null,
+        )
+        fun encryptedFileSnapshot(): Map<String, ByteArray> = listOf(
+            file,
+            File("${file.path}-journal"),
+            File("${file.path}-wal"),
+            File("${file.path}-shm"),
+        ).filter { it.isFile }.associate { it.name to it.readBytes() }
+
+        var triggerCreated = false
+        try {
+            onStage("command-refund-receipt-rollback-setup")
+            database.restoreBook(pendingBook, database.currentRevision())
+            val before = database.loadBook() ?: error("Pending-refund SQLCipher snapshot is missing.")
+            val beforeRevision = database.currentRevision()
+            val pendingRefund = findById(before.getJSONArray("refunds"), refundId)
+                ?: error("Pending-refund snapshot does not contain $refundId.")
+            check(pendingRefund.optString("status") == "pending") { "Refund receipt rollback fixture is not pending." }
+            openRawDatabase().use { rawDatabase ->
+                rawDatabase.execSQL(
+                    """CREATE TRIGGER abort_ct218_refund_receipt_audit BEFORE INSERT ON book_audit
+                        WHEN NEW.request_id = '$requestId'
+                        BEGIN SELECT RAISE(ABORT, 'synthetic refund receipt audit failure'); END""".trimIndent(),
+                )
+                triggerCreated = true
+            }
+            val beforeFailureFiles = encryptedFileSnapshot()
+            onStage("command-refund-receipt-rollback-attempt")
+            val rejected = try {
+                service.receiveRefund(refundId, receiveCommand.getString("receivedOn"), receiveContext)
+                false
+            } catch (_: java.io.IOException) {
+                true
+            }
+            val afterFailure = database.loadBook() ?: error("SQLCipher book disappeared after refund receipt failure.")
+            val afterFailureFiles = encryptedFileSnapshot()
+            val encryptedFilesUnchanged = beforeFailureFiles.keys == afterFailureFiles.keys
+                && beforeFailureFiles.all { (name, bytes) -> bytes.contentEquals(afterFailureFiles[name]) }
+            val afterFailureRefund = findById(afterFailure.getJSONArray("refunds"), refundId)
+                ?: error("Refund disappeared after the audit write failed.")
+            check(rejected && encryptedFilesUnchanged && afterFailure.toString() == before.toString()
+                && database.currentRevision() == beforeRevision
+                && afterFailureRefund.optString("status") == "pending"
+                && afterFailureRefund.isNull("receivedOn")
+                && (0 until afterFailure.getJSONArray("audit").length()).none {
+                    afterFailure.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                }
+                && (0 until afterFailure.getJSONArray("requests").length()).none {
+                    afterFailure.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                }) {
+                "Refund receipt audit failure changed the pending record, revision, audit, request or SQLCipher bytes."
+            }
+
+            openRawDatabase().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct218_refund_receipt_audit") }
+            triggerCreated = false
+            onStage("command-refund-receipt-rollback-retry")
+            val receivedOn = receiveCommand.getString("receivedOn")
+            val committed = service.receiveRefund(refundId, receivedOn, receiveContext)
+            val persisted = database.loadBook() ?: error("Refund receipt retry was not persisted.")
+            val receivedRefund = findById(persisted.getJSONArray("refunds"), refundId)
+                ?: error("Refund receipt retry removed the record.")
+            val committedRevision = database.currentRevision()
+            check(committed.toString() == persisted.toString()
+                && committedRevision == (beforeRevision ?: -1) + 1
+                && receivedRefund.optString("status") == "received"
+                && receivedRefund.optString("receivedOn") == receivedOn
+                && (0 until persisted.getJSONArray("audit").length()).count {
+                    persisted.getJSONArray("audit").getJSONObject(it).optString("requestId") == requestId
+                } == 1
+                && (0 until persisted.getJSONArray("requests").length()).count {
+                    persisted.getJSONArray("requests").getJSONObject(it).optString("id") == requestId
+                } == 1) {
+                "Refund receipt retry did not commit exactly one received record, audit and request."
+            }
+            val retried = service.receiveRefund(refundId, receivedOn, receiveContext)
+            check(retried.toString() == persisted.toString() && database.currentRevision() == committedRevision) {
+                "Refund receipt retry duplicated history or changed the SQLCipher book."
+            }
+        } finally {
+            if (triggerCreated) {
+                openRawDatabase().use { it.execSQL("DROP TRIGGER IF EXISTS abort_ct218_refund_receipt_audit") }
+            }
+            rawKey.fill(0)
+            database.restoreBook(seedBook, database.currentRevision())
         }
     }
 

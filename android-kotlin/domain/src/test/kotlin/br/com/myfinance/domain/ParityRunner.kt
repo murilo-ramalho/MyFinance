@@ -51,6 +51,156 @@ private fun recurrenceScenario(name: String): String {
     return Recurrences.expand(rule, exceptions, "2026-01-01", "2026-06-30").joinToString(";") { "${it.key},${it.date},${it.amountMinor},${it.title}" }.ifEmpty { "empty" }
 }
 
+private fun recurrenceBoundaryScenario(): String {
+    val anchor = "9999-12-31"
+    val rules = listOf(
+        RecurrenceRule("boundary-monthly", "Mensal", 1, RecurrenceKind.MONTHLY, anchor, 1,
+            shortMonthPolicy = ShortMonthPolicy.LAST_DAY, contractual = false, amountMinor = 1,
+            direction = Direction.INCOME, accountId = "boundary-account"),
+        RecurrenceRule("boundary-interval", "Intervalo", 1, RecurrenceKind.INTERVAL, anchor, 1,
+            shortMonthPolicy = ShortMonthPolicy.LAST_DAY, contractual = false, amountMinor = 1,
+            direction = Direction.INCOME, accountId = "boundary-account"),
+    )
+    val calendarEndResults = rules.joinToString(";") { rule ->
+        val firstKey = "${rule.id}:0"
+        val reference = Recurrences.expand(rule, emptyList(), anchor, anchor).firstOrNull()
+        val first = Recurrences.nextOccurrence(rule, emptyList(), anchor)
+        check(first == reference) { "Last supported recurrence date $rule: expected $reference, got $first" }
+
+        val excluded = Recurrences.nextOccurrence(rule, emptyList(), anchor, setOf(firstKey))
+        val expectedAfterExclusion = Recurrences.expand(rule, emptyList(), anchor, anchor)
+            .firstOrNull { it.key != firstKey }
+        check(excluded == expectedAfterExclusion) {
+            "Exhausted recurrence boundary $rule: expected $expectedAfterExclusion, got $excluded"
+        }
+
+        val impossibleOverride = RecurrenceException(
+            "${rule.id}-out-of-range", rule.id, 1, ExceptionAction.OVERRIDE, date = anchor,
+        )
+        val overrideResult = Recurrences.nextOccurrence(rule, listOf(impossibleOverride), anchor, setOf(firstKey))
+        val expectedOverride = Recurrences.expand(rule, listOf(impossibleOverride), anchor, anchor)
+            .firstOrNull { it.key != firstKey }
+        check(overrideResult == expectedOverride) {
+            "Out-of-range recurrence exception $rule: expected $expectedOverride, got $overrideResult"
+        }
+        "${first?.date ?: "null"},${excluded?.date ?: "null"},${overrideResult?.date ?: "null"}"
+    }
+
+    val longRule = RecurrenceRule(
+        "boundary-long-monthly", "Mensal longo", 1, RecurrenceKind.MONTHLY, "0001-01-01", 1,
+        shortMonthPolicy = ShortMonthPolicy.LAST_DAY, contractual = false, amountMinor = 1,
+        direction = Direction.INCOME, accountId = "boundary-account",
+    )
+    val lastSupportedDate = "9999-12-01"
+    val lastCycleKey = "${longRule.id}:119987"
+    val reference = Recurrences.expand(longRule, emptyList(), lastSupportedDate, "9999-12-31")
+    val lastOccurrence = reference.firstOrNull()
+    check(lastOccurrence?.position == 119_987L && lastOccurrence.date == lastSupportedDate) {
+        "Long monthly reference did not reach the last civil month: $lastOccurrence"
+    }
+    val actualLast = Recurrences.nextOccurrence(longRule, emptyList(), lastSupportedDate)
+    check(actualLast == lastOccurrence) {
+        "Long monthly final cycle: expected $lastOccurrence, got $actualLast"
+    }
+
+    val afterLastReference = Recurrences.expand(longRule, emptyList(), "9999-12-02", "9999-12-31").firstOrNull()
+    val afterLast = Recurrences.nextOccurrence(longRule, emptyList(), "9999-12-02")
+    check(afterLast == afterLastReference && afterLast == null) {
+        "Long monthly query after last cycle: expected $afterLastReference, got $afterLast"
+    }
+
+    val afterSkipReference = reference.firstOrNull { it.key != lastCycleKey }
+    val afterSkip = Recurrences.nextOccurrence(longRule, emptyList(), lastSupportedDate, setOf(lastCycleKey))
+    check(afterSkip == afterSkipReference && afterSkip == null) {
+        "Long monthly exhausted series: expected $afterSkipReference, got $afterSkip"
+    }
+
+    val impossibleOverride = RecurrenceException(
+        "${longRule.id}-out-of-range", longRule.id, 119_988, ExceptionAction.OVERRIDE, date = lastSupportedDate,
+    )
+    val overrideReference = Recurrences.expand(longRule, listOf(impossibleOverride), lastSupportedDate, "9999-12-31")
+        .firstOrNull()
+    val overrideResult = Recurrences.nextOccurrence(longRule, listOf(impossibleOverride), lastSupportedDate)
+    check(overrideResult == overrideReference && overrideResult == lastOccurrence) {
+        "Long monthly out-of-range exception: expected $overrideReference, got $overrideResult"
+    }
+    return "$calendarEndResults;${lastOccurrence.date},${afterLast?.date ?: "null"},${afterSkip?.date ?: "null"},${overrideResult.date}"
+}
+
+private fun recurrenceCompletionBoundaryScenario(): String {
+    val anchor = "9999-12-31"
+    val exhausted = RecurrenceRule(
+        "completion-exhausted", "Depois da última data", 1, RecurrenceKind.AFTER_COMPLETION, anchor, 1,
+        count = null, shortMonthPolicy = ShortMonthPolicy.LAST_DAY, contractual = false, amountMinor = 1,
+        direction = Direction.INCOME, accountId = "boundary-account", lastCompletedOn = anchor, completedCount = 1,
+    )
+    val exhaustedExpansion = Recurrences.expand(exhausted, emptyList(), anchor, anchor)
+    val exhaustedNext = Recurrences.nextOccurrence(exhausted, emptyList(), anchor)
+    check(exhaustedExpansion.isEmpty() && exhaustedNext == null) {
+        "After-completion recurrence beyond the calendar must be exhausted: $exhaustedExpansion / $exhaustedNext"
+    }
+
+    val pending = exhausted.copy(
+        id = "completion-pending-at-boundary", lastCompletedOn = null, completedCount = 0,
+    )
+    val pendingExpansion = Recurrences.expand(pending, emptyList(), anchor, anchor).singleOrNull()
+    val pendingNext = Recurrences.nextOccurrence(pending, emptyList(), anchor)
+    check(pendingExpansion?.date == anchor && pendingNext == pendingExpansion) {
+        "An uncompleted after-completion anchor on the boundary must remain eligible: $pendingExpansion / $pendingNext"
+    }
+    return "${if (exhaustedExpansion.isEmpty()) "empty" else exhaustedExpansion.first().date},${exhaustedNext?.date ?: "null"},${pendingExpansion.date},${pendingNext.date}"
+}
+
+private fun recurrenceCompletionPropertyScenario(seed: Long, iterations: Int): String {
+    val random = PropertyRandom(seed)
+    val digest = MessageDigest.getInstance("SHA-256")
+    repeat(iterations) { iteration ->
+        val year = 9_997 + random.next(3)
+        val month = 1 + random.next(12)
+        val anchorOn = dateText(year, month, 1 + random.next(Dates.daysInMonth(year, month)))
+        val interval = 1 + random.next(36)
+        val count = when (random.next(3)) {
+            0 -> null
+            else -> (2 + random.next(35)).toLong()
+        }
+        val completedCount = if (count == null) 1L + random.next(5) else 1L + random.next(count.toInt() + 1)
+        val id = "completion-property-$seed-$iteration"
+        val rule = RecurrenceRule(
+            id = id, title = "Conclusão $iteration", version = 1, kind = RecurrenceKind.AFTER_COMPLETION,
+            anchorOn = anchorOn, interval = interval.toLong(),
+            endOn = if (random.next(4) == 0) anchorOn else null,
+            count = count,
+            shortMonthPolicy = listOf(ShortMonthPolicy.LAST_DAY, ShortMonthPolicy.SKIP, ShortMonthPolicy.NEXT_MONTH)[random.next(3)],
+            canceledFrom = if (random.next(5) == 0) anchorOn else null,
+            contractual = false, amountMinor = 1L + random.next(1_000_000),
+            direction = if (random.next(2) == 0) Direction.INCOME else Direction.EXPENSE,
+            accountId = "completion-property-account", lastCompletedOn = anchorOn, completedCount = completedCount,
+        )
+        val exceptions = mutableListOf<RecurrenceException>()
+        if (random.next(3) == 0) {
+            val action = if (random.next(2) == 0) ExceptionAction.SKIP else ExceptionAction.OVERRIDE
+            exceptions += RecurrenceException(
+                id = "$id-exception", ruleId = id, position = completedCount, action = action,
+                date = if (action == ExceptionAction.OVERRIDE && random.next(2) == 0) anchorOn else null,
+                amountMinor = if (action == ExceptionAction.OVERRIDE && random.next(2) == 0) 1L + random.next(1_000_000) else null,
+                title = if (action == ExceptionAction.OVERRIDE && random.next(2) == 0) "Exceção $iteration" else null,
+            )
+        }
+        val occurrences = Recurrences.expand(rule, exceptions, "0001-01-01", "9999-12-31")
+        check(occurrences.size <= 1) { "After-completion recurrence generated multiple pending occurrences: $rule / $occurrences" }
+        val signature = occurrences.joinToString(";") { "${it.key},${it.date},${it.amountMinor},${it.title}" }.ifEmpty { "empty" }
+        for (onOrAfter in listOf(anchorOn, "9999-12-30", "9999-12-31")) {
+            val expected = Recurrences.expand(rule, exceptions, onOrAfter, "9999-12-31").firstOrNull()
+            val actual = Recurrences.nextOccurrence(rule, exceptions, onOrAfter)
+            check(actual == expected) {
+                "After-completion next occurrence mismatch for $rule on $onOrAfter: expected $expected, got $actual"
+            }
+        }
+        digest.update("$signature\n".toByteArray(Charsets.UTF_8))
+    }
+    return digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+}
+
 private fun simpleForecastScenario(sameDate: Boolean): String {
     val m = Movement("first", "Venda", Direction.INCOME, MoneyType.DIGITAL, 500, Nature.REALIZED, occurredOn = "2026-01-31", settledOn = if (sameDate) "2026-01-31" else "2026-02-05")
     val r = RecurrenceRule("simple", m.title, 1, RecurrenceKind.MONTHLY, "2026-01-31", 1, count = 4, shortMonthPolicy = ShortMonthPolicy.LAST_DAY, contractual = false, amountMinor = m.amountMinor, direction = m.direction, simpleTemplate = m)
@@ -143,6 +293,19 @@ private fun recurrencePropertyScenario(seed: Long, iterations: Int): String {
             })
             check(exceptions.filter { it.ruleId == id && it.action == ExceptionAction.SKIP }
                 .none { skipped -> occurrences.any { it.position == skipped.position } })
+            repeat(3) { sample ->
+                val offset = ((iteration * 53L + sample * 311L + seed) % 961L).toInt() - 60
+                val onOrAfter = Recurrences.addDays(anchorOn, offset.toLong())
+                val allFollowing = Recurrences.expand(ruleWithRevisions, exceptions, onOrAfter, "9999-12-31")
+                val excludedKeys = if (allFollowing.isNotEmpty() && (iteration + sample) % 2 == 0) {
+                    setOf(allFollowing[(iteration + sample) % allFollowing.size].key)
+                } else emptySet()
+                val expectedNext = allFollowing.firstOrNull { it.key !in excludedKeys }
+                val actualNext = Recurrences.nextOccurrence(ruleWithRevisions, exceptions, onOrAfter, excludedKeys)
+                check(actualNext == expectedNext) {
+                    "Next recurrence mismatch $id/$sample on $onOrAfter with rule=$ruleWithRevisions and exceptions=$exceptions: expected $expectedNext, got $actualNext"
+                }
+            }
             occurrences.joinToString(";") { "${it.key},${it.date},${it.amountMinor},${it.title}" }.ifEmpty { "empty" }
         }
         digest.update("$signature\n".toByteArray(Charsets.UTF_8))
@@ -486,6 +649,9 @@ fun main() {
                 "projection" -> projectionScenario(args[1])
                 "planning" -> planningScenario(args[1])
                 "recurrence" -> recurrenceScenario(args[1])
+                "recurrence-next-boundary" -> recurrenceBoundaryScenario()
+                "recurrence-completion-boundary" -> recurrenceCompletionBoundaryScenario()
+                "recurrence-completion-property" -> recurrenceCompletionPropertyScenario(args[1].toLong(), args[2].toInt())
                 "simpleForecast" -> simpleForecastScenario(args[1] == "same")
                 "recurrence-property" -> recurrencePropertyScenario(args[1].toLong(), args[2].toInt())
                 "cash-property" -> cashPropertyScenario(args[1].toLong(), args[2].toInt())

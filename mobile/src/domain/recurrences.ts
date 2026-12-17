@@ -130,7 +130,7 @@ export function expandRecurrence(
         ? addDays(anchor, position * rule.interval)
         : addMonths(anchor, (position + (completion && rule.lastCompletedOn ? 1 : 0)) * rule.interval, rule.shortMonthPolicy);
     } catch (error) {
-      if (error instanceof RangeError && position > 0) break;
+      if (error instanceof RangeError && (position > 0 || (completion && rule.lastCompletedOn !== null))) break;
       throw error;
     }
     const identity = completion ? rule.completedCount + position : position;

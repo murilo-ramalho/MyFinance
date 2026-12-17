@@ -9,7 +9,7 @@ import { BookRepository, openCipherRepository, type BookDatabase, type SqlValue 
 import { createDemoBook } from '../src/demo/demoData.ts';
 import { emptyBook } from '../src/domain/book.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
-import { accountBalance, bookMovements } from '../src/domain/bookSelectors.ts';
+import { accountBalance, bookMovements, dailyCashForecast, financialPosition, protectedMinor } from '../src/domain/bookSelectors.ts';
 import { summarizeMonth } from '../src/domain/movements.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
 import { SCRYPT_PROFILE, type CryptoProvider } from '../src/security/envelope.ts';
@@ -393,8 +393,12 @@ test('correcting a payment to before its due date and receiving a refund preserv
     repository = new BookRepository(adapter(database));
     repository.initialize();
     const initial = emptyBook('2026-11');
-    initial.accounts = [{ id: 'ct050-cash', name: 'Conta sintética CT-050', currency: 'BRL', kind: 'cash',
-      moneyType: 'digital', openingOn: '2026-11-01', openingMinor: 50000, eligible: true }];
+    initial.accounts = [
+      { id: 'ct050-cash', name: 'Conta sintética CT-050', currency: 'BRL', kind: 'cash',
+        moneyType: 'digital', openingOn: '2026-11-01', openingMinor: 50000, eligible: true },
+      { id: 'ct050-refund-destination', name: 'Destino sintético CT-050', currency: 'BRL', kind: 'cash',
+        moneyType: 'digital', openingOn: '2026-11-01', openingMinor: 7000, eligible: true },
+    ];
     const request = (requestId: string, second: string, reason?: string) => ({
       requestId, today: '2026-12-01' as const, recordedAt: `2026-12-01T10:00:${second}.000Z`,
       ...(reason ? { reason } : {}),
@@ -425,13 +429,15 @@ test('correcting a payment to before its due date and receiving a refund preserv
 
     const refund = { id: 'ct050-refund', operationId, amountMinor: 10000, status: 'pending' as const,
       plannedOn: '2026-11-15' as const, receivedOn: null, destination: 'account' as const,
-      accountId: 'ct050-cash', cardId: null, reason: 'Devolução parcial sintética' };
+      accountId: 'ct050-refund-destination', cardId: null, reason: 'Devolução parcial sintética' };
     store.execute({ kind: 'request-refund', refund }, request('ct050-request-refund', '03'));
     const pending = store.snapshot();
     assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-09'), 50000);
     assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-10'), 25000);
     assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-19'), 25000);
     assert.equal(accountBalance(pending, 'ct050-cash', '2026-11-30'), 25000);
+    assert.equal(accountBalance(pending, 'ct050-refund-destination', '2026-11-19'), 7000);
+    assert.equal(accountBalance(pending, 'ct050-refund-destination', '2026-11-30'), 7000);
 
     const receivedContext = request('ct050-receive-refund', '04');
     store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' }, receivedContext);
@@ -441,14 +447,18 @@ test('correcting a payment to before its due date and receiving a refund preserv
     const payment = committed.settlements.find((entry) => entry.id === dueDatePayment.id);
     const received = committed.refunds.find((entry) => entry.id === refund.id);
     assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-19'), 25000);
-    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-20'), 35000);
-    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-30'), 35000);
+    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-20'), 25000);
+    assert.equal(accountBalance(committed, 'ct050-cash', '2026-11-30'), 25000);
+    assert.equal(accountBalance(committed, 'ct050-refund-destination', '2026-11-19'), 7000);
+    assert.equal(accountBalance(committed, 'ct050-refund-destination', '2026-11-20'), 17000);
+    assert.equal(accountBalance(committed, 'ct050-refund-destination', '2026-11-30'), 17000);
     assert.equal(operation?.occurredOn, '2026-11-03');
     assert.equal(operation?.amountMinor, 25000);
     assert.equal(obligation?.dueOn, '2026-11-30');
     assert.equal(payment?.settledOn, '2026-11-10');
     assert.equal(received?.status, 'received');
     assert.equal(received?.receivedOn, '2026-11-20');
+    assert.equal(received?.accountId, 'ct050-refund-destination');
     assert.equal(committed.settlements.length, 1);
     assert.equal(committed.refunds.length, 1);
     assert.deepEqual(repository.load(), committed);
@@ -462,7 +472,519 @@ test('correcting a payment to before its due date and receiving a refund preserv
     repository = null;
     reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
     reopenedRepository.initialize();
+    const reopened = reopenedRepository.load()!;
+    assert.deepEqual(reopened, committed);
+    assert.equal(accountBalance(reopened, 'ct050-cash', '2026-11-30'), 25000);
+    assert.equal(accountBalance(reopened, 'ct050-refund-destination', '2026-11-30'), 17000);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('refund eligibility and payment amount correction stay consistent after SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-refund-correction-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const initial = emptyBook('2026-10');
+    initial.accounts = [{ id: 'ct238-cash', name: 'Conta sintética CT-238', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 500000, eligible: true }];
+    const request = (requestId: string, second: string, reason?: string) => ({
+      requestId, today: '2026-12-01' as const, recordedAt: `2026-12-01T11:00:${second}.000Z`,
+      ...(reason ? { reason } : {}),
+    });
+    const operationId = 'ct238-paid-operation';
+    const seeded = applyFinanceCommand(initial, { kind: 'create-operation', operation: {
+      id: operationId, title: 'Compra sintética CT-238', direction: 'expense', amountMinor: 10000,
+      nature: 'commitment', occurredOn: '2026-10-20', expectedOn: null, accountId: 'ct238-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-10', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+    } }, request('ct238-create-operation', '00'));
+    repository.save(seeded, null);
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const payment = { id: 'ct238-payment', obligationId: `${operationId}:installment:1`, amountMinor: 10000,
+      settledOn: '2026-10-28' as const, accountId: 'ct238-cash', method: 'cash' as const, creditRefundId: null };
+    store.execute({ kind: 'settle', settlement: payment }, request('ct238-settle', '01'));
+    const makeRefund = (id: string, amountMinor: number) => ({ id, operationId, amountMinor, status: 'pending' as const,
+      plannedOn: '2026-10-31' as const, receivedOn: null, destination: 'account' as const,
+      accountId: 'ct238-cash', cardId: null, reason: 'Devolução parcial sintética' });
+    store.execute({ kind: 'request-refund', refund: makeRefund('ct238-received-refund', 4000) }, request('ct238-request-received', '02'));
+    store.execute({ kind: 'receive-refund', refundId: 'ct238-received-refund', receivedOn: '2026-10-31' }, request('ct238-receive-first', '03'));
+    store.execute({ kind: 'request-refund', refund: makeRefund('ct238-pending-refund', 5000) }, request('ct238-request-pending', '04'));
+
+    const reducedPayment = { ...payment, amountMinor: 8000 };
+    const beforeInvalidCorrection = store.snapshot();
+    const revisionBeforeInvalidCorrection = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    assert.throws(() => store.execute({ kind: 'correct-settlement', settlement: reducedPayment },
+      request('ct238-reject-correction', '05', 'Correção de valor após conferência')), /Reembolso excede o valor elegível/);
+    assert.deepEqual(store.snapshot(), beforeInvalidCorrection);
+    assert.deepEqual(repository.load(), beforeInvalidCorrection);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeInvalidCorrection);
+
+    store.execute({ kind: 'cancel-refund', refundId: 'ct238-pending-refund' }, request('ct238-cancel-pending', '06'));
+    const correctionContext = request('ct240-correction-retry', '07', 'Correção de valor após conferência');
+    const beforeAuditFailure = store.snapshot();
+    const revisionBeforeAuditFailure = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    database.exec("CREATE TRIGGER reject_refund_correction_audit BEFORE INSERT ON book_audit WHEN NEW.request_id = 'ct240-correction-retry' BEGIN SELECT RAISE(ABORT, 'synthetic correction audit failure'); END");
+    assert.throws(() => store.execute({ kind: 'correct-settlement', settlement: reducedPayment }, correctionContext), /synthetic correction audit failure/);
+    assert.deepEqual(store.snapshot(), beforeAuditFailure);
+    assert.deepEqual(repository.load(), beforeAuditFailure);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get(correctionContext.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get(correctionContext.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeAuditFailure);
+    database.exec('DROP TRIGGER reject_refund_correction_audit');
+    store.execute({ kind: 'correct-settlement', settlement: reducedPayment }, correctionContext);
+    store.execute({ kind: 'request-refund', refund: makeRefund('ct238-replacement-refund', 4000) }, request('ct238-request-replacement', '08'));
+    const beforeExcess = store.snapshot();
+    const revisionBeforeExcess = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    assert.throws(() => store.execute({ kind: 'request-refund', refund: makeRefund('ct238-one-cent-over', 1) },
+      request('ct238-reject-excess', '09')), /Reembolso excede o valor elegível/);
+    assert.deepEqual(store.snapshot(), beforeExcess);
+    assert.deepEqual(repository.load(), beforeExcess);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeExcess);
+    store.execute({ kind: 'receive-refund', refundId: 'ct238-replacement-refund', receivedOn: '2026-11-10' }, request('ct238-receive-replacement', '10'));
+
+    const committed = store.snapshot();
+    assert.equal(committed.operations.find((entry) => entry.id === operationId)?.occurredOn, '2026-10-20');
+    assert.equal(committed.obligations.find((entry) => entry.operationId === operationId)?.dueOn, '2026-11-10');
+    assert.deepEqual(committed.refunds.map((entry) => [entry.id, entry.status]), [
+      ['ct238-received-refund', 'received'], ['ct238-pending-refund', 'cancelled'], ['ct238-replacement-refund', 'received'],
+    ]);
+    assert.equal(committed.audit.find((entry) => entry.requestId === 'ct240-correction-retry')?.reason,
+      'Correção de valor após conferência');
+    assert.equal(accountBalance(committed, 'ct238-cash', '2026-10-27'), 500000);
+    assert.equal(accountBalance(committed, 'ct238-cash', '2026-10-28'), 492000);
+    assert.equal(accountBalance(committed, 'ct238-cash', '2026-10-31'), 496000);
+    assert.equal(accountBalance(committed, 'ct238-cash', '2026-11-09'), 496000);
+    assert.equal(accountBalance(committed, 'ct238-cash', '2026-11-10'), 500000);
+
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    const reopened = reopenedRepository.load()!;
+    assert.deepEqual(reopened, committed);
+    assert.equal(accountBalance(reopened, 'ct238-cash', '2026-11-10'), 500000);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('a received sale return debits its selected account, rolls back audit failure, and survives SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-sale-return-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const seeded = emptyBook('2026-11');
+    seeded.accounts = [
+      { id: 'ct223-sale-account', name: 'Conta da venda CT-223', currency: 'BRL', kind: 'cash',
+        moneyType: 'digital', openingOn: '2026-11-01', openingMinor: 10000, eligible: true },
+      { id: 'ct223-return-account', name: 'Conta da devolução CT-223', currency: 'BRL', kind: 'cash',
+        moneyType: 'physical', openingOn: '2026-11-01', openingMinor: 40000, eligible: true },
+    ];
+    repository.save(seeded, null);
+    const request = (requestId: string, second: string) => ({ requestId, today: '2026-12-01' as const,
+      recordedAt: `2026-12-01T10:00:${second}.000Z` });
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const saleId = 'ct223-customer-sale';
+    store.execute({ kind: 'create-operation', operation: {
+      id: saleId, title: 'Venda sintética CT-223', direction: 'income', amountMinor: 20000,
+      nature: 'commitment', occurredOn: '2026-11-10', expectedOn: '2026-11-10', accountId: 'ct223-sale-account',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-10', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 20000, settledOn: '2026-11-10',
+    } }, request('ct223-create-sale', '00'));
+    const saleBook = store.snapshot();
+    assert.equal(accountBalance(saleBook, 'ct223-sale-account', '2026-11-10'), 30000);
+    assert.equal(accountBalance(saleBook, 'ct223-return-account', '2026-11-10'), 40000);
+
+    const refund = { id: 'ct223-customer-return', operationId: saleId, amountMinor: 5000,
+      status: 'pending' as const, plannedOn: '2026-11-15' as const, receivedOn: null,
+      destination: 'account' as const, accountId: 'ct223-return-account', cardId: null, reason: 'Devolução sintética CT-223' };
+    store.execute({ kind: 'request-refund', refund }, request('ct223-request-return', '01'));
+    const pending = store.snapshot();
+    const pendingMovement = bookMovements(pending, '2026-11-30').find((entry) => entry.id === `refund:${refund.id}`)!;
+    assert.equal(pendingMovement.direction, 'expense');
+    assert.equal(pendingMovement.nature, 'commitment');
+    assert.equal(pendingMovement.accountId, 'ct223-return-account');
+    assert.equal(accountBalance(pending, 'ct223-sale-account', '2026-11-19'), 30000);
+    assert.equal(accountBalance(pending, 'ct223-return-account', '2026-11-19'), 40000);
+
+    const receiptRequest = request('ct224-receive-return', '02');
+    const beforeReceipt = store.snapshot();
+    const revisionBeforeReceipt = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    database.exec("CREATE TRIGGER reject_sale_return_audit BEFORE INSERT ON book_audit WHEN NEW.request_id = 'ct224-receive-return' BEGIN SELECT RAISE(ABORT, 'synthetic sale return audit failure'); END");
+    assert.throws(() => store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' }, receiptRequest),
+      /synthetic sale return audit failure/);
+    assert.deepEqual(repository.load(), beforeReceipt);
+    assert.deepEqual(store.snapshot(), beforeReceipt);
+    assert.equal(beforeReceipt.refunds.find((entry) => entry.id === refund.id)?.status, 'pending');
+    assert.equal(accountBalance(beforeReceipt, 'ct223-sale-account', '2026-11-20'), 30000);
+    assert.equal(accountBalance(beforeReceipt, 'ct223-return-account', '2026-11-20'), 40000);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get(receiptRequest.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get(receiptRequest.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeReceipt);
+
+    database.exec('DROP TRIGGER reject_sale_return_audit');
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' }, receiptRequest);
+    const committed = store.snapshot();
+    const receivedMovement = bookMovements(committed, '2026-11-30').find((entry) => entry.id === `refund:${refund.id}`)!;
+    assert.equal(receivedMovement.direction, 'expense');
+    assert.equal(receivedMovement.nature, 'realized');
+    assert.equal(receivedMovement.settledOn, '2026-11-20');
+    assert.equal(receivedMovement.accountId, 'ct223-return-account');
+    assert.equal(accountBalance(committed, 'ct223-sale-account', '2026-11-20'), 30000);
+    assert.equal(accountBalance(committed, 'ct223-return-account', '2026-11-19'), 40000);
+    assert.equal(accountBalance(committed, 'ct223-return-account', '2026-11-20'), 35000);
+    assert.equal(committed.operations.find((entry) => entry.id === saleId)?.direction, 'income');
+    assert.equal(committed.settlements.length, 1);
+    assert.equal(committed.refunds.find((entry) => entry.id === refund.id)?.status, 'received');
+    assert.deepEqual(repository.load(), committed);
+
+    const revisionAfterReceipt = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-20' }, receiptRequest);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterReceipt);
+
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    const reopened = reopenedRepository.load()!;
+    assert.deepEqual(reopened, committed);
+    assert.equal(accountBalance(reopened, 'ct223-sale-account', '2026-11-30'), 30000);
+    assert.equal(accountBalance(reopened, 'ct223-return-account', '2026-11-30'), 35000);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('canceling an unreceived sale removes its receivable and persists without creating cash outflow', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-unreceived-sale-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const seeded = emptyBook('2026-11');
+    seeded.accounts = [{ id: 'ct225-cash', name: 'Conta CT-225', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-11-01', openingMinor: 30000, eligible: true }];
+    repository.save(seeded, null);
+    const request = (requestId: string, second: string) => ({ requestId, today: '2026-12-01' as const,
+      recordedAt: `2026-12-01T11:00:${second}.000Z` });
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const saleId = 'ct225-unreceived-sale';
+    const obligationId = `${saleId}:installment:1`;
+    store.execute({ kind: 'create-operation', operation: {
+      id: saleId, title: 'Venda sintética ainda não recebida CT-225', direction: 'income', amountMinor: 20000,
+      nature: 'commitment', occurredOn: '2026-11-10', expectedOn: '2026-11-25', accountId: 'ct225-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-25', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+    } }, request('ct225-create-sale', '00'));
+    const beforeCancellation = store.snapshot();
+    const receivable = bookMovements(beforeCancellation, '2026-11-30').find((entry) => entry.operationId === saleId
+      && entry.obligationId === obligationId)!;
+    assert.equal(receivable.direction, 'income');
+    assert.equal(receivable.nature, 'commitment');
+    assert.equal(receivable.plannedSettlementOn, '2026-11-25');
+    assert.equal(accountBalance(beforeCancellation, 'ct225-cash', '2026-11-30'), 30000);
+
+    const cancellationRequest = request('ct225-cancel-sale', '01');
+    assert.throws(() => store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: false },
+      request('ct225-cancel-unconfirmed', '02')), /Confirme que a obrigação foi efetivamente dispensada/);
+    assert.deepEqual(store.snapshot(), beforeCancellation);
+    assert.deepEqual(repository.load(), beforeCancellation);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, beforeCancellation.audit.length);
+
+    store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, cancellationRequest);
+    const committed = store.snapshot();
+    assert.equal(committed.operations.find((entry) => entry.id === saleId)?.direction, 'income');
+    assert.equal(committed.operations.find((entry) => entry.id === saleId)?.occurredOn, '2026-11-10');
+    assert.equal(committed.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+    assert.equal(bookMovements(committed, '2026-11-30').some((entry) => entry.operationId === saleId), false);
+    assert.equal(accountBalance(committed, 'ct225-cash', '2026-11-30'), 30000);
+    assert.equal(committed.settlements.length, 0);
+    assert.equal(committed.refunds.length, 0);
+    assert.deepEqual(repository.load(), committed);
+
+    store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, cancellationRequest);
+    assert.deepEqual(store.snapshot(), committed);
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
     assert.deepEqual(reopenedRepository.load(), committed);
+    assert.equal(accountBalance(reopenedRepository.load()!, 'ct225-cash', '2026-11-30'), 30000);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('canceling a partially received sale preserves its receipt and persists only the cancelled remainder', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-partial-sale-cancel-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const seeded = emptyBook('2026-11');
+    seeded.accounts = [{ id: 'ct227-cash', name: 'Conta CT-227', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-11-01', openingMinor: 30000, eligible: true }];
+    repository.save(seeded, null);
+    const request = (requestId: string, second: string) => ({ requestId, today: '2026-12-01' as const,
+      recordedAt: `2026-12-01T12:00:${second}.000Z` });
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const saleId = 'ct227-partially-received-sale';
+    const obligationId = `${saleId}:installment:1`;
+    store.execute({ kind: 'create-operation', operation: {
+      id: saleId, title: 'Venda parcialmente recebida CT-227', direction: 'income', amountMinor: 20000,
+      nature: 'commitment', occurredOn: '2026-11-10', expectedOn: '2026-11-25', accountId: 'ct227-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-25', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 8000, settledOn: '2026-11-20',
+    } }, request('ct227-create-sale', '00'));
+    const beforeCancellation = store.snapshot();
+    const originalSettlement = beforeCancellation.settlements[0]!;
+    assert.equal(originalSettlement.obligationId, obligationId);
+    assert.equal(originalSettlement.amountMinor, 8000);
+    assert.equal(accountBalance(beforeCancellation, 'ct227-cash', '2026-11-19'), 30000);
+    assert.equal(accountBalance(beforeCancellation, 'ct227-cash', '2026-11-25'), 38000);
+
+    assert.throws(() => store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: false },
+      request('ct227-cancel-unconfirmed', '01')), /Confirme que a obrigação foi efetivamente dispensada/);
+    assert.deepEqual(store.snapshot(), beforeCancellation);
+    assert.deepEqual(repository.load(), beforeCancellation);
+
+    const cancellationRequest = request('ct227-cancel-remainder', '02');
+    const revisionBeforeCancellation = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    database.exec("CREATE TRIGGER reject_partial_sale_cancel_audit BEFORE INSERT ON book_audit WHEN NEW.request_id = 'ct227-cancel-remainder' BEGIN SELECT RAISE(ABORT, 'synthetic partial sale cancellation audit failure'); END");
+    assert.throws(() => store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true },
+      cancellationRequest), /synthetic partial sale cancellation audit failure/);
+    assert.deepEqual(repository.load(), beforeCancellation);
+    assert.deepEqual(store.snapshot(), beforeCancellation);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?')
+      .get(cancellationRequest.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?')
+      .get(cancellationRequest.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeCancellation);
+
+    database.exec('DROP TRIGGER reject_partial_sale_cancel_audit');
+    store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, cancellationRequest);
+    const committed = store.snapshot();
+    const cashFlows = bookMovements(committed, '2026-11-30').filter((entry) => entry.obligationId === obligationId);
+    assert.equal(committed.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+    assert.equal(committed.settlements.length, 1);
+    assert.equal(committed.settlements[0]?.id, originalSettlement.id);
+    assert.equal(committed.settlements[0]?.amountMinor, originalSettlement.amountMinor);
+    assert.equal(committed.settlements[0]?.settledOn, originalSettlement.settledOn);
+    assert.equal(cashFlows.length, 1);
+    assert.equal(cashFlows[0]?.nature, 'realized');
+    assert.equal(cashFlows[0]?.amountMinor, 8000);
+    assert.equal(accountBalance(committed, 'ct227-cash', '2026-11-25'), 38000);
+    assert.equal(committed.refunds.length, 0);
+    assert.deepEqual(repository.load(), committed);
+    const revisionAfterCancel = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+
+    store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true }, cancellationRequest);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterCancel);
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    assert.deepEqual(reopenedRepository.load(), committed);
+    assert.equal(accountBalance(reopenedRepository.load()!, 'ct227-cash', '2026-11-25'), 38000);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('a partially received sale can be returned explicitly after cancelling its remaining obligation', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-partial-sale-return-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const seeded = emptyBook('2026-11');
+    seeded.accounts = [{ id: 'ct229-cash', name: 'Conta CT-229', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-11-01', openingMinor: 30000, eligible: true }];
+    repository.save(seeded, null);
+    const request = (requestId: string, second: string) => ({ requestId, today: '2026-12-01' as const,
+      recordedAt: `2026-12-01T13:00:${second}.000Z` });
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const saleId = 'ct229-partial-sale';
+    const obligationId = `${saleId}:installment:1`;
+    store.execute({ kind: 'create-operation', operation: {
+      id: saleId, title: 'Venda parcialmente recebida CT-229', direction: 'income', amountMinor: 20000,
+      nature: 'commitment', occurredOn: '2026-11-10', expectedOn: '2026-11-25', accountId: 'ct229-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-11-25', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 8000, settledOn: '2026-11-20',
+    } }, request('ct229-create-sale', '00'));
+    store.execute({ kind: 'waive', obligationIds: [obligationId], legalReleaseConfirmed: true },
+      request('ct229-cancel-remainder', '01'));
+    const afterCancellation = store.snapshot();
+    assert.equal(afterCancellation.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+    assert.equal(afterCancellation.settlements.length, 1);
+    assert.equal(accountBalance(afterCancellation, 'ct229-cash', '2026-11-25'), 38000);
+    assert.equal(afterCancellation.refunds.length, 0);
+
+    const refund = { id: 'ct229-customer-return', operationId: saleId, amountMinor: 8000,
+      status: 'pending' as const, plannedOn: '2026-11-26' as const, receivedOn: null,
+      destination: 'account' as const, accountId: 'ct229-cash', cardId: null, reason: 'Devolução após cancelamento parcial' };
+    const beforeOverRefund = store.snapshot();
+    const revisionBeforeOverRefund = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    assert.throws(() => store.execute({ kind: 'request-refund', refund: { ...refund, id: 'ct229-over-refund', amountMinor: 8001 } },
+      request('ct229-over-request', '02')), /Reembolso excede o valor elegível/);
+    assert.deepEqual(store.snapshot(), beforeOverRefund);
+    assert.deepEqual(repository.load(), beforeOverRefund);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?')
+      .get('ct229-over-request')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?')
+      .get('ct229-over-request')!.total, 0);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeOverRefund);
+
+    store.execute({ kind: 'request-refund', refund }, request('ct229-request-return', '02'));
+    const pending = store.snapshot();
+    const pendingFlow = bookMovements(pending, '2026-11-30').find((entry) => entry.id === `refund:${refund.id}`)!;
+    assert.equal(pendingFlow.nature, 'commitment');
+    assert.equal(pendingFlow.amountMinor, 8000);
+    assert.equal(accountBalance(pending, 'ct229-cash', '2026-11-27'), 38000);
+
+    const receiveRequest = request('ct229-receive-return', '03');
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-28' }, receiveRequest);
+    const received = store.snapshot();
+    const receivedFlow = bookMovements(received, '2026-11-30').find((entry) => entry.id === `refund:${refund.id}`)!;
+    const revisionAfterReceipt = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    assert.equal(receivedFlow.nature, 'realized');
+    assert.equal(receivedFlow.settledOn, '2026-11-28');
+    assert.equal(accountBalance(received, 'ct229-cash', '2026-11-27'), 38000);
+    assert.equal(accountBalance(received, 'ct229-cash', '2026-11-28'), 30000);
+    assert.equal(received.operations.find((entry) => entry.id === saleId)?.direction, 'income');
+    assert.equal(received.obligations.find((entry) => entry.id === obligationId)?.status, 'waived');
+    assert.equal(received.settlements.length, 1);
+    assert.equal(received.refunds.find((entry) => entry.id === refund.id)?.status, 'received');
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-11-28' }, receiveRequest);
+    assert.deepEqual(store.snapshot(), received);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterReceipt);
+
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    assert.deepEqual(reopenedRepository.load(), received);
+    assert.equal(accountBalance(reopenedRepository.load()!, 'ct229-cash', '2026-11-28'), 30000);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('SQLite persists cancellation of a pending refund and refuses cancellation after receipt', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-refund-cancel-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    const database = new DatabaseSync(file);
+    repository = new BookRepository(adapter(database));
+    repository.initialize();
+    const seeded = emptyBook('2026-10');
+    seeded.accounts = [{ id: 'ct230-cash', name: 'Conta CT-230', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 500000, eligible: true }];
+    repository.save(seeded, null);
+    const request = (requestId: string, second: string) => ({ requestId, today: '2026-12-01' as const,
+      recordedAt: `2026-12-01T14:00:${second}.000Z` });
+    const store = new FinanceStore(seeded, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const operationId = 'ct230-paid-purchase';
+    store.execute({ kind: 'create-operation', operation: {
+      id: operationId, title: 'Compra paga CT-230', direction: 'expense', amountMinor: 16900,
+      nature: 'commitment', occurredOn: '2026-10-20', expectedOn: '2026-10-20', accountId: 'ct230-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-10-20', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 16900, settledOn: '2026-10-20',
+    } }, request('ct230-create-purchase', '00'));
+    const pendingRefund = { id: 'ct230-pending-refund', operationId, amountMinor: 6000,
+      status: 'pending' as const, plannedOn: '2026-10-25' as const, receivedOn: null,
+      destination: 'account' as const, accountId: 'ct230-cash', cardId: null, reason: 'Previsão de reembolso' };
+    store.execute({ kind: 'request-refund', refund: pendingRefund }, request('ct230-request-pending', '01'));
+    const beforeCancel = store.snapshot();
+    const pendingFlow = bookMovements(beforeCancel, '2026-10-31').find((entry) => entry.id === `refund:${pendingRefund.id}`)!;
+    assert.equal(pendingFlow.direction, 'income');
+    assert.equal(pendingFlow.nature, 'commitment');
+    assert.equal(accountBalance(beforeCancel, 'ct230-cash', '2026-10-31'), 483100);
+
+    const cancelPendingRequest = request('ct230-cancel-pending', '02');
+    store.execute({ kind: 'cancel-refund', refundId: pendingRefund.id }, cancelPendingRequest);
+    const afterCancel = store.snapshot();
+    const canceled = afterCancel.refunds.find((entry) => entry.id === pendingRefund.id)!;
+    assert.equal(canceled.status, 'cancelled');
+    assert.equal(bookMovements(afterCancel, '2026-10-31').some((entry) => entry.id === `refund:${pendingRefund.id}`), false);
+    assert.equal(afterCancel.operations.find((entry) => entry.id === operationId)?.amountMinor, 16900);
+    assert.equal(afterCancel.settlements.length, 1);
+    assert.equal(accountBalance(afterCancel, 'ct230-cash', '2026-10-31'), 483100);
+    assert.deepEqual(repository.load(), afterCancel);
+    const revisionAfterCancel = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    store.execute({ kind: 'cancel-refund', refundId: pendingRefund.id }, cancelPendingRequest);
+    assert.deepEqual(store.snapshot(), afterCancel);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterCancel);
+
+    const receivedRefund = { ...pendingRefund, id: 'ct230-received-refund', amountMinor: 1000,
+      plannedOn: '2026-10-26' as const, reason: 'Reembolso efetivamente recebido' };
+    store.execute({ kind: 'request-refund', refund: receivedRefund }, request('ct230-request-received', '03'));
+    store.execute({ kind: 'receive-refund', refundId: receivedRefund.id, receivedOn: '2026-10-28' }, request('ct230-receive-refund', '04'));
+    const beforeRefusal = store.snapshot();
+    const revisionBeforeRefusal = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    const receivedAccountBalance = accountBalance(beforeRefusal, 'ct230-cash', '2026-10-28');
+    assert.equal(beforeRefusal.refunds.find((entry) => entry.id === receivedRefund.id)?.status, 'received');
+    assert.throws(() => store.execute({ kind: 'cancel-refund', refundId: receivedRefund.id },
+      request('ct230-cancel-received', '05')), /Somente a previsão de reembolso pendente pode ser retirada/);
+    assert.deepEqual(store.snapshot(), beforeRefusal);
+    assert.deepEqual(repository.load(), beforeRefusal);
+    assert.equal(accountBalance(store.snapshot(), 'ct230-cash', '2026-10-28'), receivedAccountBalance);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?')
+      .get('ct230-cancel-received')!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?')
+      .get('ct230-cancel-received')!.total, 0);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBeforeRefusal);
+
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    const reopened = reopenedRepository.load()!;
+    assert.deepEqual(reopened, beforeRefusal);
+    assert.equal(reopened.refunds.find((entry) => entry.id === pendingRefund.id)?.status, 'cancelled');
+    assert.equal(reopened.refunds.find((entry) => entry.id === receivedRefund.id)?.status, 'received');
+    assert.equal(accountBalance(reopened, 'ct230-cash', '2026-10-28'), 484100);
   } finally {
     reopenedRepository?.close();
     repository?.close();
@@ -561,6 +1083,68 @@ test('a dividend audit failure rolls back the receipt and permits an idempotent 
     store.execute({ kind: 'save-investment-dividend', dividend }, request);
     assert.deepEqual(store.snapshot(), committed);
     assert.equal(repository.load()!.audit.length, revision);
+  } finally { repository.close(); }
+});
+
+test('a refund receipt audit failure keeps the refund pending and permits an idempotent retry', () => {
+  const database = new DatabaseSync(':memory:');
+  const repository = new BookRepository(adapter(database));
+  try {
+    repository.initialize();
+    const initialBook = emptyBook('2026-10');
+    initialBook.accounts = [{ id: 'atomic-refund-cash', name: 'Caixa sintético', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: true }];
+    repository.save(initialBook, null);
+    const store = new FinanceStore(initialBook, (next, revision, previous) => repository.commit(next, previous, revision));
+    const operationId = 'atomic-refund-operation';
+    const request = (requestId: string, second: string) => ({
+      ...context, requestId, recordedAt: `2026-10-25T15:00:${second}.000Z`,
+    });
+    store.execute({ kind: 'create-operation', operation: {
+      id: operationId, title: 'Compra sintética com devolução', direction: 'expense', amountMinor: 10000,
+      nature: 'commitment', occurredOn: '2026-10-20', expectedOn: '2026-10-20', accountId: 'atomic-refund-cash',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-10-20', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+    } }, request('atomic-refund-operation-request', '00'));
+    store.execute({ kind: 'settle', settlement: {
+      id: 'atomic-refund-payment', obligationId: `${operationId}:installment:1`, amountMinor: 10000,
+      settledOn: '2026-10-20', accountId: 'atomic-refund-cash', method: 'cash', creditRefundId: null,
+    } }, request('atomic-refund-payment-request', '01'));
+    const refund = { id: 'atomic-refund-record', operationId, amountMinor: 2500, status: 'pending' as const,
+      plannedOn: '2026-10-22' as const, receivedOn: null, destination: 'account' as const,
+      accountId: 'atomic-refund-cash', cardId: null, reason: 'Devolução parcial sintética' };
+    store.execute({ kind: 'request-refund', refund }, request('atomic-refund-request', '02'));
+
+    const before = store.snapshot();
+    const receiptRequest = request('atomic-refund-receipt-request', '03');
+    const revisionBefore = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+    database.exec("CREATE TRIGGER reject_refund_receipt_audit BEFORE INSERT ON book_audit WHEN NEW.request_id = 'atomic-refund-receipt-request' BEGIN SELECT RAISE(ABORT, 'synthetic refund receipt audit failure'); END");
+
+    assert.throws(() => store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-10-25' }, receiptRequest),
+      /synthetic refund receipt audit failure/);
+    assert.deepEqual(repository.load(), before);
+    assert.deepEqual(store.snapshot(), before);
+    assert.equal(before.refunds.find((entry) => entry.id === refund.id)?.status, 'pending');
+    assert.equal(accountBalance(before, 'atomic-refund-cash', '2026-10-25'), -10000);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_audit WHERE request_id = ?').get(receiptRequest.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT count(*) AS total FROM book_requests WHERE id = ?').get(receiptRequest.requestId)!.total, 0);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionBefore);
+
+    database.exec('DROP TRIGGER reject_refund_receipt_audit');
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-10-25' }, receiptRequest);
+    const committed = store.snapshot();
+    assert.deepEqual(repository.load(), committed);
+    assert.equal(committed.refunds.find((entry) => entry.id === refund.id)?.status, 'received');
+    assert.equal(committed.refunds.find((entry) => entry.id === refund.id)?.receivedOn, '2026-10-25');
+    assert.equal(accountBalance(committed, 'atomic-refund-cash', '2026-10-25'), -7500);
+    assert.equal(committed.audit.filter((entry) => entry.requestId === receiptRequest.requestId).length, 1);
+    assert.equal(committed.requests.filter((entry) => entry.id === receiptRequest.requestId).length, 1);
+    const revisionAfterReceipt = database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision;
+
+    store.execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-10-25' }, receiptRequest);
+    assert.deepEqual(store.snapshot(), committed);
+    assert.equal(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()!.revision, revisionAfterReceipt);
+    assert.equal(accountBalance(repository.load()!, 'atomic-refund-cash', '2026-10-25'), -7500);
   } finally { repository.close(); }
 });
 
@@ -898,4 +1482,40 @@ test('failed v4 table creation rolls back its version and leaves legacy records 
     assert.equal(database.prepare('PRAGMA user_version').get()!.user_version, 4);
     assert.deepEqual(repository.load(), prior);
   } finally { repository.close(); }
+});
+
+test('a general reserve and internal transfer retain their cash position after SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-reserve-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'reserve-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 500000, eligible: true },
+    { id: 'reserve-wallet', name: 'Carteira sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical', openingOn: '2026-10-01', openingMinor: 0, eligible: true },
+  ];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-reserve', reserve: { id: 'general-reserve', name: 'Reserva geral', amountMinor: 300000 } },
+      { ...context, requestId: 'persist-general-reserve' });
+    store.execute({ kind: 'transfer', transfer: {
+      id: 'reserve-internal-transfer', fromAccountId: 'reserve-bank', toAccountId: 'reserve-wallet', amountMinor: 200000, occurredOn: '2026-10-21',
+    } }, { ...context, requestId: 'persist-reserve-transfer' });
+    const saved = store.snapshot();
+    repository.close();
+    repository = null;
+
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(accountBalance(loaded, 'reserve-bank', '2026-10-21'), 300000);
+      assert.equal(accountBalance(loaded, 'reserve-wallet', '2026-10-21'), 200000);
+      assert.equal(financialPosition(loaded, '2026-10-21').cashMinor, 500000);
+      assert.equal(protectedMinor(loaded), 300000);
+      assert.equal(dailyCashForecast(loaded, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
 });
