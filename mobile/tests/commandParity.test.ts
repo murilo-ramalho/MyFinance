@@ -5,6 +5,17 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { CommandContext, FinanceBook, FinanceCommand } from '../src/domain/book.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
+import {
+  accountBalance,
+  bookMovements,
+  eligibleMovements,
+  eligibleOpeningBalance,
+  financialPosition,
+  forecastHorizon,
+  protectedMinor,
+  reserveAvailability,
+} from '../src/domain/bookSelectors.ts';
+import { estimateSafeToSpend } from '../src/domain/movements.ts';
 
 const fixturePath = resolve(dirname(fileURLToPath(import.meta.url)), '../../android-kotlin/app/src/debug/assets/command-parity-fixture.json');
 const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
@@ -19,8 +30,24 @@ function persisted(book: FinanceBook): FinanceBook {
   return result;
 }
 
+const reserveCombinationAsOf = '2026-12-31' as const;
+
+function safeSpend(book: FinanceBook) {
+  const horizonDate = forecastHorizon(book, [], reserveCombinationAsOf);
+  if (!horizonDate) throw new Error('Expected a configured horizon for the reserve combination.');
+  const records = eligibleMovements(book, bookMovements(book, horizonDate));
+  return estimateSafeToSpend(records, {
+    openingBalanceMinor: eligibleOpeningBalance(book, records, reserveCombinationAsOf.slice(0, 7) as FinanceBook['openingMonth']),
+    asOf: reserveCombinationAsOf,
+    horizonDate,
+    protectedMinor: protectedMinor(book, true),
+    cushionMinor: book.cushionMinor,
+    scenario: 'expected',
+  });
+}
+
 test('SQLCipher command fixture matches TypeScript for each persisted transition', () => {
-  assert.equal(fixture.steps.length, 78);
+  assert.equal(fixture.steps.length, 107);
   let book = fixture.seedBook;
   for (const step of fixture.steps) {
     book = JSON.parse(JSON.stringify(applyFinanceCommand(book, step.command, step.context))) as FinanceBook;
@@ -28,6 +55,39 @@ test('SQLCipher command fixture matches TypeScript for each persisted transition
     assert.deepEqual(persisted(book), step.expectedBook, step.label);
   }
   assert.equal(new Set(fixture.steps.map((step) => step.command.kind)).size, 44);
+});
+
+test('linked-reserve transfers to investment and negative cash preserve aggregate semantics', () => {
+  const sourceId = 'parity-linked-reserve-combo-cash';
+  const destinationId = 'parity-linked-reserve-combo-destination';
+  const investmentId = 'parity-linked-reserve-combo-investment';
+  const startIndex = fixture.steps.findIndex((step) => step.command.kind === 'save-account'
+    && step.command.account.id === sourceId);
+  assert.ok(startIndex > 0, 'The isolated linked-reserve account must follow the existing parity fixture.');
+  const before = fixture.steps[startIndex - 1]!.expectedBook;
+  let after = fixture.seedBook;
+  for (const step of fixture.steps) {
+    after = JSON.parse(JSON.stringify(applyFinanceCommand(after, step.command, step.context))) as FinanceBook;
+  }
+
+  assert.equal(accountBalance(after, sourceId, reserveCombinationAsOf), -5001);
+  assert.equal(accountBalance(after, destinationId, reserveCombinationAsOf), 20001);
+  assert.equal(accountBalance(after, investmentId, reserveCombinationAsOf), 35000);
+  assert.deepEqual(reserveAvailability(after, sourceId, reserveCombinationAsOf), {
+    cashMinor: -5001,
+    reservedMinor: 30000,
+    insufficient: true,
+  });
+
+  const beforePosition = financialPosition(before, reserveCombinationAsOf);
+  const afterPosition = financialPosition(after, reserveCombinationAsOf);
+  assert.equal(afterPosition.cashMinor, beforePosition.cashMinor + 15000);
+  assert.equal(afterPosition.investmentMinor, beforePosition.investmentMinor + 35000);
+  assert.equal(afterPosition.netMinor, beforePosition.netMinor + 50000);
+  assert.equal(protectedMinor(after, true), protectedMinor(before, true) + 30000);
+  assert.equal(after.movements.length, before.movements.length, 'Transfers must not create expense movements.');
+  assert.equal(after.transfers.length, before.transfers.length + 3);
+  assert.equal(safeSpend(after).spendableMinor, safeSpend(before).spendableMinor - 15000);
 });
 
 test('a project-linked series retry remains idempotent after project closure', () => {
@@ -62,7 +122,7 @@ test('all successful command retries stay idempotent after later book changes', 
 });
 
 test('each finance command rejects its negative case without changing the TypeScript book', () => {
-  assert.equal(fixture.steps.length, 78);
+  assert.equal(fixture.steps.length, 107);
   let book = fixture.seedBook;
   for (const step of fixture.steps) {
     book = JSON.parse(JSON.stringify(applyFinanceCommand(book, step.command, step.context))) as FinanceBook;

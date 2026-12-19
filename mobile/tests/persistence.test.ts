@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:crypto';
-import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BookRepository, openCipherRepository, type BookDatabase, type SqlValue } from '../src/persistence/bookRepository.ts';
 import { createDemoBook } from '../src/demo/demoData.ts';
 import { emptyBook } from '../src/domain/book.ts';
 import { applyFinanceCommand } from '../src/domain/bookCommands.ts';
-import { accountBalance, bookMovements, dailyCashForecast, financialPosition, protectedMinor } from '../src/domain/bookSelectors.ts';
+import { accountBalance, assetPosition, bookMovements, budgetSummary, dailyCashForecast, financialPosition, productionSummary, protectedMinor, stockPosition } from '../src/domain/bookSelectors.ts';
 import { summarizeMonth } from '../src/domain/movements.ts';
 import { FinanceStore } from '../src/application/financeStore.ts';
 import { SCRYPT_PROFILE, type CryptoProvider } from '../src/security/envelope.ts';
@@ -40,6 +40,28 @@ const nodeCrypto: CryptoProvider = {
   },
 };
 
+interface AcceptanceExample {
+  id: string;
+  planned?: number;
+  actual?: number;
+  expectedDifference?: number;
+  sale?: number;
+  productionCost?: number;
+  expectedGrossProfit?: number;
+  purchaseMinor?: number;
+  refundMinor?: number;
+  expectedNetMinor?: number;
+}
+
+function acceptanceExample(id: string): AcceptanceExample {
+  const fixture = JSON.parse(readFileSync(new URL('../../docs/18-cenarios-de-aceite.json', import.meta.url), 'utf8')) as {
+    examples: AcceptanceExample[];
+  };
+  const example = fixture.examples.find((entry) => entry.id === id);
+  if (!example) throw new Error(`Cenário de aceite ${id} ausente.`);
+  return example;
+}
+
 function pendingStorage(): PendingBookStorage {
   let contents: string | null = null;
   return {
@@ -51,6 +73,99 @@ function pendingStorage(): PendingBookStorage {
 }
 
 function runtimeKey(): string { return randomBytes(32).toString('hex'); }
+
+test('canonical budget, production and refund examples survive SQLite close and reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-acceptance-fixtures-'));
+  const file = join(directory, 'ledger.sqlite');
+  let repository: BookRepository | null = null;
+  let reopenedRepository: BookRepository | null = null;
+  try {
+    repository = new BookRepository(adapter(new DatabaseSync(file)));
+    repository.initialize();
+    const initial = emptyBook('2026-10');
+    initial.accounts = [{ id: 'acceptance-cash', name: 'Conta sintética de aceite', currency: 'BRL', kind: 'cash',
+      moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 100000, eligible: true }];
+    initial.categories = [{ id: 'acceptance-food', name: 'Alimentação', type: 'custom' }];
+    initial.projects = [{ id: 'acceptance-print', name: 'Impressão', description: 'Cenário sintético docs/18',
+      effectiveFrom: '2026-10-01', closedOn: null }];
+    repository.save(initial, null);
+
+    const store = new FinanceStore(initial, (next, revision, previous) => repository!.commit(next, previous, revision));
+    let requestNumber = 0;
+    const execute = (command: Parameters<typeof store.execute>[0], label: string) => store.execute(command, {
+      requestId: `acceptance-${label}`, today: '2026-10-31',
+      recordedAt: `2026-10-31T15:00:${String(requestNumber++).padStart(2, '0')}.000Z`,
+    });
+    const food = acceptanceExample('FOOD-01');
+    const firstPrint = acceptanceExample('PRINT-01');
+    const secondPrint = acceptanceExample('PRINT-02');
+    const refundFixture = acceptanceExample('REFUND-01');
+    assert.equal(food.planned, 60000);
+    assert.equal(firstPrint.sale! - firstPrint.productionCost!, firstPrint.expectedGrossProfit);
+    assert.equal(secondPrint.sale! - secondPrint.productionCost!, secondPrint.expectedGrossProfit);
+    assert.equal(refundFixture.purchaseMinor! + refundFixture.refundMinor!, refundFixture.expectedNetMinor);
+
+    execute({ kind: 'save-budget', budget: { id: 'acceptance-food-budget', categoryId: 'acceptance-food',
+      month: '2026-10', amountMinor: food.planned!, baselineMinor: food.planned! } }, 'food-budget');
+    execute({ kind: 'create-operation', operation: { id: 'acceptance-food-actual', title: 'Despesa FOOD-01',
+      direction: 'expense', amountMinor: food.actual!, nature: 'commitment', occurredOn: '2026-10-21', expectedOn: null,
+      accountId: 'acceptance-cash', categoryId: 'acceptance-food', projectId: null, cardId: null, paymentMethod: 'pix',
+      dueOn: '2026-10-21', installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: food.actual!, settledOn: '2026-10-21' } }, 'food-actual');
+
+    for (const [fixture, id] of [[firstPrint, 'PRINT-01'], [secondPrint, 'PRINT-02']] as const) {
+      const operationId = `acceptance-sale-${id}`;
+      execute({ kind: 'create-operation', operation: { id: operationId, title: `Venda ${id}`, direction: 'income',
+        amountMinor: fixture.sale!, nature: 'commitment', occurredOn: '2026-10-22', expectedOn: null,
+        accountId: 'acceptance-cash', categoryId: null, projectId: 'acceptance-print', cardId: null, paymentMethod: 'pix',
+        dueOn: '2026-10-22', installmentCount: 1, shortMonthPolicy: 'last-day' } }, `${id}-sale`);
+      execute({ kind: 'save-production-cost', cost: { id: `acceptance-cost-${id}`, title: `Custo ${id}`,
+        projectId: 'acceptance-print', saleOperationId: operationId, amountMinor: fixture.productionCost!, occurredOn: '2026-10-22' } }, `${id}-cost`);
+    }
+
+    const beforeRefundPurchase = accountBalance(store.snapshot(), 'acceptance-cash', '2026-10-24');
+    const purchaseAmount = -refundFixture.purchaseMinor!;
+    execute({ kind: 'create-operation', operation: { id: 'acceptance-refund-purchase', title: 'Compra REFUND-01',
+      direction: 'expense', amountMinor: purchaseAmount, nature: 'commitment', occurredOn: '2026-10-24', expectedOn: null,
+      accountId: 'acceptance-cash', categoryId: null, projectId: null, cardId: null, paymentMethod: 'pix',
+      dueOn: '2026-10-24', installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: purchaseAmount, settledOn: '2026-10-24' } }, 'refund-purchase');
+    const refund = { id: 'acceptance-refund', operationId: 'acceptance-refund-purchase', amountMinor: refundFixture.refundMinor!,
+      status: 'pending' as const, plannedOn: '2026-10-25' as const, receivedOn: null, destination: 'account' as const,
+      accountId: 'acceptance-cash', cardId: null, reason: 'Cenário sintético REFUND-01' };
+    execute({ kind: 'request-refund', refund }, 'refund-request');
+    assert.equal(accountBalance(store.snapshot(), 'acceptance-cash', '2026-10-24'), beforeRefundPurchase - purchaseAmount);
+    assert.equal(accountBalance(store.snapshot(), 'acceptance-cash', '2026-10-25'), beforeRefundPurchase - purchaseAmount);
+    execute({ kind: 'receive-refund', refundId: refund.id, receivedOn: '2026-10-25' }, 'refund-received');
+
+    const assertCanonicalResults = (book: ReturnType<typeof store.snapshot>) => {
+      assert.deepEqual(budgetSummary(book, 'acceptance-food-budget'), {
+        baselineMinor: food.planned, plannedMinor: food.planned, spentMinor: food.actual,
+        deviationMinor: food.expectedDifference, deviationBasisPoints: 600,
+      });
+      assert.equal(productionSummary(book, 'acceptance-print').grossResultMinor,
+        firstPrint.expectedGrossProfit! + secondPrint.expectedGrossProfit!);
+      assert.equal(book.productionCosts.length, 2);
+      assert.equal(book.operations.filter((operation) => operation.id.startsWith('acceptance-sale-')).length, 2);
+      assert.equal(accountBalance(book, 'acceptance-cash', '2026-10-25'), beforeRefundPurchase);
+      assert.equal(book.refunds.find((entry) => entry.id === refund.id)?.status, 'received');
+    };
+
+    const committed = store.snapshot();
+    assertCanonicalResults(committed);
+    assert.deepEqual(repository.load(), committed);
+    repository.close();
+    repository = null;
+    reopenedRepository = new BookRepository(adapter(new DatabaseSync(file)));
+    reopenedRepository.initialize();
+    const reopened = reopenedRepository.load()!;
+    assert.deepEqual(reopened, committed);
+    assertCanonicalResults(reopened);
+  } finally {
+    reopenedRepository?.close();
+    repository?.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
 
 test('an interrupted profile creation restores its encrypted pending book before opening the session', async () => {
   const repository = new BookRepository(adapter(new DatabaseSync(':memory:')));
@@ -1516,6 +1631,553 @@ test('a general reserve and internal transfer retain their cash position after S
       assert.equal(financialPosition(loaded, '2026-10-21').cashMinor, 500000);
       assert.equal(protectedMinor(loaded), 300000);
       assert.equal(dailyCashForecast(loaded, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('an account-linked reserve permits a recorded transfer beyond its amount and persists normally', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-linked-reserve-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'linked-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 500000, eligible: true },
+    { id: 'linked-wallet', name: 'Carteira sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical', openingOn: '2026-10-01', openingMinor: 0, eligible: true },
+  ];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-reserve', reserve: {
+      id: 'linked-emergency', name: 'Reserva vinculada', accountId: 'linked-bank', amountMinor: 300000,
+    } }, { ...context, requestId: 'persist-linked-reserve' });
+    store.execute({ kind: 'transfer', transfer: {
+      id: 'linked-reserve-transfer', fromAccountId: 'linked-bank', toAccountId: 'linked-wallet', amountMinor: 350000,
+      occurredOn: '2026-10-21',
+    } }, { ...context, requestId: 'persist-linked-reserve-transfer' });
+    const saved = store.snapshot();
+    repository.close();
+    repository = null;
+
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(loaded.transfers.length, 1);
+      assert.equal(loaded.movements.length, 0);
+      assert.deepEqual(loaded.reserves.map(({ id, accountId, amountMinor }) => ({ id, accountId, amountMinor })), [
+        { id: 'linked-emergency', accountId: 'linked-bank', amountMinor: 300000 },
+      ]);
+      assert.equal(accountBalance(loaded, 'linked-bank', '2026-10-21'), 150000);
+      assert.equal(accountBalance(loaded, 'linked-wallet', '2026-10-21'), 350000);
+      assert.equal(financialPosition(loaded, '2026-10-21').cashMinor, 500000);
+      assert.equal(protectedMinor(loaded), 300000);
+      assert.equal(dailyCashForecast(loaded, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a transfer that makes a linked-reserve account negative remains balanced after SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-negative-linked-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'negative-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 500000, eligible: true },
+    { id: 'negative-wallet', name: 'Carteira sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical', openingOn: '2026-10-01', openingMinor: 0, eligible: true },
+  ];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-reserve', reserve: {
+      id: 'negative-linked-reserve', name: 'Reserva vinculada', accountId: 'negative-bank', amountMinor: 300000,
+    } }, { ...context, requestId: 'persist-negative-linked-reserve' });
+    store.execute({ kind: 'transfer', transfer: {
+      id: 'negative-linked-transfer', fromAccountId: 'negative-bank', toAccountId: 'negative-wallet', amountMinor: 500001,
+      occurredOn: '2026-10-21',
+    } }, { ...context, requestId: 'persist-negative-linked-transfer' });
+    const saved = store.snapshot();
+    repository.close();
+    repository = null;
+
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(loaded.transfers.length, 1);
+      assert.equal(accountBalance(loaded, 'negative-bank', '2026-10-21'), -1);
+      assert.equal(accountBalance(loaded, 'negative-wallet', '2026-10-21'), 500001);
+      assert.equal(financialPosition(loaded, '2026-10-21').cashMinor, 500000);
+      assert.equal(protectedMinor(loaded), 300000);
+      assert.equal(dailyCashForecast(loaded, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a destination-account payment after a linked-reserve transfer persists without double counting cash', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-linked-reserve-payment-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'linked-payment-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 500000, eligible: true },
+    { id: 'linked-payment-wallet', name: 'Carteira sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical', openingOn: '2026-10-01', openingMinor: 0, eligible: true },
+  ];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-reserve', reserve: {
+      id: 'linked-payment-reserve', name: 'Reserva vinculada', accountId: 'linked-payment-bank', amountMinor: 300000,
+    } }, { ...context, requestId: 'persist-linked-payment-reserve' });
+    store.execute({ kind: 'transfer', transfer: {
+      id: 'linked-payment-transfer', fromAccountId: 'linked-payment-bank', toAccountId: 'linked-payment-wallet',
+      amountMinor: 350000, occurredOn: '2026-10-21',
+    } }, { ...context, requestId: 'persist-linked-payment-transfer' });
+    store.execute({ kind: 'create-operation', operation: {
+      id: 'linked-destination-expense', title: 'Pagamento após transferência', direction: 'expense', amountMinor: 10000,
+      nature: 'commitment', occurredOn: '2026-10-21', expectedOn: null, accountId: 'linked-payment-wallet',
+      categoryId: null, projectId: null, cardId: null, dueOn: '2026-10-31', installmentCount: 1,
+      shortMonthPolicy: 'last-day',
+    } }, { ...context, requestId: 'persist-linked-destination-expense' });
+    const obligationId = store.snapshot().obligations.find((entry) => entry.operationId === 'linked-destination-expense')!.id;
+    store.execute({ kind: 'settle', settlement: {
+      id: 'linked-destination-payment', obligationId, amountMinor: 10000, settledOn: '2026-10-22',
+      accountId: 'linked-payment-wallet', method: 'cash', creditRefundId: null, paymentMethod: 'physical-cash',
+    } }, { ...context, requestId: 'persist-linked-destination-payment' });
+    const saved = store.snapshot();
+    repository.close();
+    repository = null;
+
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(loaded.transfers.length, 1);
+      assert.equal(loaded.settlements.filter((entry) => entry.id === 'linked-destination-payment').length, 1);
+      assert.equal(accountBalance(loaded, 'linked-payment-bank', '2026-10-22'), 150000);
+      assert.equal(accountBalance(loaded, 'linked-payment-wallet', '2026-10-22'), 340000);
+      assert.equal(financialPosition(loaded, '2026-10-22').cashMinor, 490000);
+      assert.equal(protectedMinor(loaded), 300000);
+      assert.equal(dailyCashForecast(loaded, '2026-10-22', '2026-10-22', true)[0]!.freeMinor, 190000);
+      assert.equal(bookMovements(loaded, '2026-10-31').filter((entry) => entry.id === 'payment:linked-destination-payment').length, 1);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a linked-reserve transfer audit failure rolls back and permits an idempotent retry', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-linked-reserve-transfer-rollback-'));
+  const file = join(directory, 'book.sqlite');
+  const database = new DatabaseSync(file);
+  const repository = new BookRepository(adapter(database));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'rollback-linked-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 500000, eligible: true },
+    { id: 'rollback-linked-wallet', name: 'Carteira sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical', openingOn: '2026-10-01', openingMinor: 0, eligible: true },
+  ];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-reserve', reserve: {
+      id: 'rollback-linked-reserve', name: 'Reserva vinculada', accountId: 'rollback-linked-bank', amountMinor: 300000,
+    } }, { ...context, requestId: 'rollback-linked-reserve' });
+    const transfer = { id: 'rollback-linked-transfer', fromAccountId: 'rollback-linked-bank',
+      toAccountId: 'rollback-linked-wallet', amountMinor: 350000, occurredOn: '2026-10-21' as const };
+    const request = { ...context, requestId: 'rollback-linked-transfer-request' };
+    const before = store.snapshot();
+    const revisionBefore = Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision);
+    database.exec(`CREATE TRIGGER reject_linked_transfer_audit BEFORE INSERT ON book_audit
+      WHEN NEW.request_id = '${request.requestId}'
+      BEGIN SELECT RAISE(ABORT, 'synthetic linked-reserve transfer audit failure'); END`);
+
+    assert.throws(() => store.execute({ kind: 'transfer', transfer }, request), /synthetic linked-reserve transfer audit failure/);
+    assert.deepEqual(store.snapshot(), before);
+    assert.deepEqual(repository.load(), before);
+    assert.equal(Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision), revisionBefore);
+    assert.equal(before.transfers.length, 0);
+    assert.equal(before.reserves[0]?.amountMinor, 300000);
+    assert.equal(before.audit.some((entry) => entry.requestId === request.requestId), false);
+    assert.equal(before.requests.some((entry) => entry.id === request.requestId), false);
+
+    database.exec('DROP TRIGGER reject_linked_transfer_audit');
+    store.execute({ kind: 'transfer', transfer }, request);
+    const committed = store.snapshot();
+    const revisionAfterCommit = Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision);
+    store.execute({ kind: 'transfer', transfer }, request);
+    const retried = store.snapshot();
+    assert.deepEqual(retried, committed);
+    assert.equal(Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision), revisionAfterCommit);
+    assert.equal(revisionAfterCommit, revisionBefore + 1);
+    assert.equal(committed.transfers.length, 1);
+    assert.equal(committed.reserves[0]?.amountMinor, 300000);
+    assert.equal(committed.audit.filter((entry) => entry.requestId === request.requestId).length, 1);
+    assert.equal(committed.requests.filter((entry) => entry.id === request.requestId).length, 1);
+    assert.equal(accountBalance(committed, 'rollback-linked-bank', '2026-10-21'), 150000);
+    assert.equal(accountBalance(committed, 'rollback-linked-wallet', '2026-10-21'), 350000);
+  } finally {
+    database.exec('DROP TRIGGER IF EXISTS reject_linked_transfer_audit');
+    repository.close();
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test('SQLite rejects a transfer that overflows one account without changing the saved book', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-account-overflow-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  const database = new DatabaseSync(file);
+  const repository = new BookRepository(adapter(database));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'overflow-source', name: 'Origem sintética', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: -1, eligible: true },
+    { id: 'overflow-destination', name: 'Destino sintético', currency: 'BRL', kind: 'cash', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: Number.MAX_SAFE_INTEGER, eligible: true },
+    { id: 'underflow-source', name: 'Origem negativa sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: -Number.MAX_SAFE_INTEGER, eligible: true },
+    { id: 'underflow-destination', name: 'Destino positivo sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 1, eligible: true },
+  ];
+  try {
+    repository.initialize(); repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository.commit(next, previous, revision));
+    const before = store.snapshot();
+    const revisionBefore = Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision);
+    assert.equal(financialPosition(before, '2026-10-25').cashMinor, 0);
+
+    assert.throws(() => store.execute({ kind: 'transfer', transfer: {
+      id: 'sqlite-overflow-transfer', fromAccountId: 'overflow-source', toAccountId: 'overflow-destination',
+      amountMinor: 2, occurredOn: '2026-10-25',
+    } }, { ...context, requestId: 'sqlite-overflow-transfer-request' }), RangeError);
+    assert.deepEqual(store.snapshot(), before);
+    assert.throws(() => store.execute({ kind: 'transfer', transfer: {
+      id: 'sqlite-underflow-transfer', fromAccountId: 'underflow-source', toAccountId: 'underflow-destination',
+      amountMinor: 2, occurredOn: '2026-10-25',
+    } }, { ...context, requestId: 'sqlite-underflow-transfer-request' }), RangeError);
+
+    assert.deepEqual(store.snapshot(), before);
+    assert.deepEqual(repository.load(), before);
+    assert.equal(Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision), revisionBefore);
+    assert.equal(before.transfers.length, 0);
+    assert.equal(before.audit.length, 0);
+    assert.equal(before.requests.length, 0);
+  } finally { repository.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('SQLite rejects cash/investment transfers that overflow a single investment account', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-investment-transfer-overflow-'));
+  const file = join(directory, 'book.sqlite');
+  const database = new DatabaseSync(file);
+  const repository = new BookRepository(adapter(database));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'cash-source', name: 'Origem de caixa sintética', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: -1, eligible: true },
+    { id: 'cash-destination', name: 'Destino de caixa sintético', currency: 'BRL', kind: 'cash', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: 1, eligible: true },
+    { id: 'investment-maximum', name: 'Investimento máximo sintético', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: Number.MAX_SAFE_INTEGER, eligible: false },
+    { id: 'investment-minimum', name: 'Investimento mínimo sintético', currency: 'BRL', kind: 'investment', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: -Number.MAX_SAFE_INTEGER, eligible: false },
+  ];
+  try {
+    repository.initialize(); repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository.commit(next, previous, revision));
+    const before = store.snapshot();
+    const revisionBefore = Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision);
+    assert.equal(financialPosition(before, '2026-10-25').cashMinor, 0);
+    assert.equal(financialPosition(before, '2026-10-25').investmentMinor, 0);
+
+    const cases = [
+      { id: 'sqlite-investment-overflow-transfer', fromAccountId: 'cash-source', toAccountId: 'investment-maximum', requestId: 'sqlite-investment-overflow-request' },
+      { id: 'sqlite-investment-underflow-transfer', fromAccountId: 'investment-minimum', toAccountId: 'cash-destination', requestId: 'sqlite-investment-underflow-request' },
+    ];
+    for (const { requestId, ...transfer } of cases) {
+      assert.throws(() => store.execute({ kind: 'transfer', transfer: {
+        ...transfer, amountMinor: 2, occurredOn: '2026-10-25',
+      } }, { ...context, requestId }), RangeError);
+      assert.deepEqual(store.snapshot(), before);
+      assert.deepEqual(repository.load(), before);
+      assert.equal(Number(database.prepare('SELECT revision FROM book_meta WHERE id = 1').get()?.revision), revisionBefore);
+    }
+    assert.equal(before.transfers.length, 0);
+    assert.equal(before.audit.length, 0);
+    assert.equal(before.requests.length, 0);
+  } finally { repository.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a manual cash-to-investment transfer keeps the saved net worth unchanged after reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-cash-investment-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'transfer-cash', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 100000, eligible: true },
+    { id: 'transfer-investment', name: 'Corretora sintética', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 50000, eligible: false },
+  ];
+  try {
+    repository.initialize(); repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const netWorthBefore = financialPosition(store.snapshot(), '2026-10-25').netMinor;
+    store.execute({ kind: 'transfer', transfer: { id: 'persist-cash-investment-transfer', fromAccountId: 'transfer-cash',
+      toAccountId: 'transfer-investment', amountMinor: 25000, occurredOn: '2026-10-25' } },
+    { ...context, requestId: 'persist-cash-investment-transfer' });
+    const saved = store.snapshot();
+    assert.equal(accountBalance(saved, 'transfer-cash', '2026-10-25'), 75000);
+    assert.equal(accountBalance(saved, 'transfer-investment', '2026-10-25'), 75000);
+    assert.equal(financialPosition(saved, '2026-10-25').netMinor, netWorthBefore);
+    assert.equal(saved.transfers.length, 1);
+    assert.equal(saved.movements.length, 0);
+    assert.deepEqual(repository.load(), saved);
+
+    repository.close(); repository = null;
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(accountBalance(loaded, 'transfer-cash', '2026-10-25'), 75000);
+      assert.equal(accountBalance(loaded, 'transfer-investment', '2026-10-25'), 75000);
+      assert.equal(financialPosition(loaded, '2026-10-25').netMinor, netWorthBefore);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a cash-to-investment transfer preserves a linked reserve and negative available cash after SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-linked-reserve-investment-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'reserve-investment-cash', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 500000, eligible: true },
+    { id: 'reserve-investment-account', name: 'Corretora sintética', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 0, eligible: false },
+  ];
+  try {
+    repository.initialize(); repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-reserve', reserve: { id: 'persisted-linked-investment-reserve', name: 'Reserva sintética',
+      accountId: 'reserve-investment-cash', amountMinor: 300000 } }, { ...context, requestId: 'persist-linked-investment-reserve' });
+    const netWorthBefore = financialPosition(store.snapshot(), '2026-10-25').netMinor;
+    const transfer = { id: 'persist-linked-cash-investment-transfer', fromAccountId: 'reserve-investment-cash',
+      toAccountId: 'reserve-investment-account', amountMinor: 350000, occurredOn: '2026-10-21' as const };
+    const request = { ...context, requestId: 'persist-linked-cash-investment-transfer' };
+    store.execute({ kind: 'transfer', transfer }, request);
+    const saved = store.snapshot();
+    const position = financialPosition(saved, '2026-10-25');
+    assert.equal(accountBalance(saved, 'reserve-investment-cash', '2026-10-25'), 150000);
+    assert.equal(accountBalance(saved, 'reserve-investment-account', '2026-10-25'), 350000);
+    assert.equal(position.cashMinor, 150000);
+    assert.equal(position.investmentMinor, 350000);
+    assert.equal(position.netMinor, netWorthBefore);
+    assert.equal(protectedMinor(saved), 300000);
+    assert.equal(dailyCashForecast(saved, '2026-10-25', '2026-10-25', true)[0]!.freeMinor, -150000);
+    assert.equal(saved.reserves[0]?.amountMinor, 300000);
+    assert.equal(saved.transfers.length, 1);
+    assert.equal(saved.movements.length, 0);
+    assert.deepEqual(repository.load(), saved);
+    const revision = saved.audit.length;
+    store.execute({ kind: 'transfer', transfer }, request);
+    assert.equal(store.snapshot().audit.length, revision);
+
+    repository.close(); repository = null;
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(accountBalance(loaded, 'reserve-investment-cash', '2026-10-25'), 150000);
+      assert.equal(accountBalance(loaded, 'reserve-investment-account', '2026-10-25'), 350000);
+      assert.equal(financialPosition(loaded, '2026-10-25').netMinor, netWorthBefore);
+      assert.equal(protectedMinor(loaded), 300000);
+      assert.equal(dailyCashForecast(loaded, '2026-10-25', '2026-10-25', true)[0]!.freeMinor, -150000);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('a manual investment-to-cash transfer remains balanced after SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-investment-cash-transfer-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'transfer-cash', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 100000, eligible: true },
+    { id: 'transfer-investment', name: 'Corretora sintética', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 50000, eligible: false },
+  ];
+  try {
+    repository.initialize(); repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const netWorthBefore = financialPosition(store.snapshot(), '2026-10-25').netMinor;
+    store.execute({ kind: 'transfer', transfer: { id: 'persist-cash-investment-transfer', fromAccountId: 'transfer-cash',
+      toAccountId: 'transfer-investment', amountMinor: 25000, occurredOn: '2026-10-25' } },
+    { ...context, requestId: 'persist-cash-investment-transfer' });
+    store.execute({ kind: 'transfer', transfer: { id: 'persist-investment-cash-transfer', fromAccountId: 'transfer-investment',
+      toAccountId: 'transfer-cash', amountMinor: 10000, occurredOn: '2026-10-25' } },
+    { ...context, requestId: 'persist-investment-cash-transfer', recordedAt: '2026-10-25T15:00:01.000Z' });
+    const saved = store.snapshot();
+    assert.equal(accountBalance(saved, 'transfer-cash', '2026-10-25'), 85000);
+    assert.equal(accountBalance(saved, 'transfer-investment', '2026-10-25'), 65000);
+    assert.equal(financialPosition(saved, '2026-10-25').netMinor, netWorthBefore);
+    assert.equal(saved.transfers.length, 2);
+    assert.equal(saved.movements.length, 0);
+    assert.deepEqual(repository.load(), saved);
+
+    repository.close(); repository = null;
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(accountBalance(loaded, 'transfer-cash', '2026-10-25'), 85000);
+      assert.equal(accountBalance(loaded, 'transfer-investment', '2026-10-25'), 65000);
+      assert.equal(financialPosition(loaded, '2026-10-25').netMinor, netWorthBefore);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('paid stock purchase, consumption, and manual production cost persist without duplicate cash outflow', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-stock-cost-'));
+  const file = join(directory, 'book.sqlite');
+  const database = new DatabaseSync(file);
+  let repository: BookRepository | null = new BookRepository(adapter(database));
+  const book = emptyBook('2026-10');
+  book.accounts = [{ id: 'stock-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+    openingOn: '2026-10-01', openingMinor: 500000, eligible: true }];
+  book.projects = [{ id: 'stock-project', name: 'Projeto sintético', description: 'Projeto de teste',
+    effectiveFrom: '2026-10-01', closedOn: null }];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    store.execute({ kind: 'save-stock-item', item: { id: 'stock-filament', name: 'Filamento sintético', unit: 'kg' } },
+      { ...context, requestId: 'persist-stock-item' });
+    store.execute({ kind: 'purchase-stock', operation: {
+      id: 'persist-stock-purchase', title: 'Compra paga de filamento', direction: 'expense', amountMinor: 10500,
+      nature: 'commitment', occurredOn: '2026-10-20', expectedOn: null, accountId: 'stock-bank', categoryId: null,
+      projectId: 'stock-project', cardId: null, paymentMethod: 'pix', dueOn: '2026-10-20', installmentCount: 1,
+      shortMonthPolicy: 'last-day', initialPaidMinor: 4000, settledOn: '2026-10-20',
+    }, lot: { id: 'persist-stock-lot', itemId: 'stock-filament', operationId: 'persist-stock-purchase',
+      quantity: 3000000, costMinor: 10500, acquiredOn: '2026-10-20' } },
+    { ...context, requestId: 'persist-stock-purchase' });
+    const cashAfterInitialPayment = accountBalance(store.snapshot(), 'stock-bank', '2026-10-20');
+    const remainderPayment = { id: 'persist-stock-remainder',
+      obligationId: 'persist-stock-purchase:installment:1', amountMinor: 6500, settledOn: '2026-10-20' as const,
+      accountId: 'stock-bank', method: 'cash' as const, creditRefundId: null, paymentMethod: 'pix' as const };
+    const paymentContext = { ...context, requestId: 'persist-stock-remainder' };
+    const beforeRemainderPayment = store.snapshot();
+    database.exec("CREATE TRIGGER reject_stock_remainder BEFORE INSERT ON settlements WHEN NEW.id = 'persist-stock-remainder' BEGIN SELECT RAISE(ABORT, 'synthetic stock remainder failure'); END");
+    assert.throws(() => store.execute({ kind: 'settle', settlement: remainderPayment }, paymentContext), /synthetic stock remainder failure/);
+    assert.deepEqual(store.snapshot(), beforeRemainderPayment);
+    assert.deepEqual(repository.load(), beforeRemainderPayment);
+    assert.equal(accountBalance(beforeRemainderPayment, 'stock-bank', '2026-10-20'), 496000);
+    assert.equal(beforeRemainderPayment.settlements.length, 1);
+    assert.equal(stockPosition(beforeRemainderPayment, 'stock-filament').quantity, 3000000);
+    assert.equal(beforeRemainderPayment.audit.some((entry) => entry.requestId === paymentContext.requestId), false);
+    assert.equal(beforeRemainderPayment.requests.some((entry) => entry.id === paymentContext.requestId), false);
+    database.exec('DROP TRIGGER reject_stock_remainder');
+    store.execute({ kind: 'settle', settlement: remainderPayment }, paymentContext);
+    const cashAfterFullPayment = accountBalance(store.snapshot(), 'stock-bank', '2026-10-20');
+    store.execute({ kind: 'consume-stock', id: 'persist-stock-use', itemId: 'stock-filament', quantity: 200000,
+      occurredOn: '2026-10-21', projectId: 'stock-project', loss: false }, { ...context, requestId: 'persist-stock-use' });
+    store.execute({ kind: 'save-production-cost', cost: { id: 'persist-production-cost', title: 'Custo informado',
+      projectId: 'stock-project', saleOperationId: null, amountMinor: 8487, occurredOn: '2026-10-21' } },
+    { ...context, requestId: 'persist-production-cost' });
+    const saved = store.snapshot();
+    assert.equal(cashAfterInitialPayment, 496000);
+    assert.equal(cashAfterFullPayment, 489500);
+    assert.equal(accountBalance(saved, 'stock-bank', '2026-10-21'), cashAfterFullPayment);
+    assert.equal(stockPosition(saved, 'stock-filament').quantity, 2800000);
+    assert.equal(saved.settlements.length, 2);
+    assert.equal(saved.settlements.reduce((total, settlement) => total + settlement.amountMinor, 0), 10500);
+    assert.equal(productionSummary(saved, 'stock-project').informedCostMinor, 8487);
+    const afterPaymentRetry = JSON.stringify(saved);
+    const committedAuditCount = saved.audit.length;
+    store.execute({ kind: 'settle', settlement: remainderPayment }, paymentContext);
+    assert.equal(JSON.stringify(store.snapshot()), afterPaymentRetry);
+    assert.equal(store.snapshot().audit.length, committedAuditCount);
+    repository.close();
+    repository = null;
+
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(accountBalance(loaded, 'stock-bank', '2026-10-21'), 489500);
+      assert.equal(financialPosition(loaded, '2026-10-21').cashMinor, 489500);
+      assert.equal(stockPosition(loaded, 'stock-filament').quantity, 2800000);
+      assert.equal(loaded.settlements.length, 2);
+      assert.equal(loaded.settlements.reduce((total, settlement) => total + settlement.amountMinor, 0), 10500);
+      assert.equal(loaded.productionCosts.length, 1);
+      assert.equal(productionSummary(loaded, 'stock-project').informedCostMinor, 8487);
+    } finally { reopened.close(); }
+  } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
+});
+
+test('an actual investment dividend replaces its forecast and persists cash and position after SQLite reopen', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'myfinance-dividend-reopen-'));
+  const file = join(directory, 'book.sqlite');
+  let repository: BookRepository | null = new BookRepository(adapter(new DatabaseSync(file)));
+  const book = emptyBook('2026-12');
+  book.accounts = [{ id: 'dividend-bank', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+    openingOn: '2026-12-01', openingMinor: 500000, eligible: true }];
+  try {
+    repository.initialize();
+    repository.save(book, null);
+    const store = new FinanceStore(book, (next, revision, previous) => repository!.commit(next, previous, revision));
+    const dividendCommandContext = (requestId: string) => ({ ...context, requestId, today: '2026-12-12' as const,
+      recordedAt: '2026-12-12T15:00:00.000Z' });
+    store.execute({ kind: 'save-asset', asset: { id: 'dividend-asset', name: 'Ativo sintético',
+      marketUnitPriceMinor: 5000, valuedOn: '2026-12-01', estimatedDividendPerUnitMinor: 125,
+      dividendPeriodMonths: 1, nextDividendOn: '2026-12-10' } }, dividendCommandContext('persist-dividend-asset'));
+    store.execute({ kind: 'trade', trade: { id: 'dividend-buy', assetId: 'dividend-asset', kind: 'buy',
+      quantity: 2000000, amountMinor: 10000, costBasisMinor: 0, accountId: 'dividend-bank', occurredOn: '2026-12-02' } },
+    dividendCommandContext('persist-dividend-buy'));
+    const bought = store.snapshot();
+    const positionBeforeReceipt = assetPosition(bought, 'dividend-asset');
+    assert.equal(accountBalance(bought, 'dividend-bank', '2026-12-11'), 490000);
+    const forecastsBeforeReceipt = bookMovements(bought, '2027-02-28').filter((movement) => movement.flowKind === 'investment-dividend');
+    assert.deepEqual(forecastsBeforeReceipt.map((movement) => [movement.expectedOn, movement.amountMinor, movement.nature]), [
+      ['2026-12-10', 250, 'forecast'], ['2027-01-10', 250, 'forecast'], ['2027-02-10', 250, 'forecast'],
+    ]);
+
+    store.execute({ kind: 'save-investment-dividend', dividend: { id: 'dividend-receipt', assetId: 'dividend-asset',
+      amountMinor: 275, receivedOn: '2026-12-12', expectedOn: '2026-12-10', accountId: 'dividend-bank' } },
+    dividendCommandContext('persist-dividend-receipt'));
+    const saved = store.snapshot();
+    assert.equal(accountBalance(saved, 'dividend-bank', '2026-12-11'), 490000);
+    assert.equal(accountBalance(saved, 'dividend-bank', '2026-12-12'), 490275);
+    assert.deepEqual(assetPosition(saved, 'dividend-asset'), positionBeforeReceipt);
+    repository.close();
+    repository = null;
+
+    const reopened = new BookRepository(adapter(new DatabaseSync(file)));
+    try {
+      reopened.initialize();
+      const loaded = reopened.load()!;
+      assert.deepEqual(loaded, saved);
+      assert.equal(financialPosition(loaded, '2026-12-11').cashMinor, 490000);
+      assert.equal(financialPosition(loaded, '2026-12-12').cashMinor, 490275);
+      assert.deepEqual(assetPosition(loaded, 'dividend-asset'), positionBeforeReceipt);
+      const flows = bookMovements(loaded, '2027-02-28').filter((movement) => movement.flowKind === 'investment-dividend')
+        .sort((left, right) => left.expectedOn!.localeCompare(right.expectedOn!));
+      assert.deepEqual(flows.map((movement) => [movement.expectedOn, movement.settledOn, movement.amountMinor, movement.nature]), [
+        ['2026-12-10', '2026-12-12', 275, 'realized'],
+        ['2027-01-10', null, 250, 'forecast'],
+        ['2027-02-10', null, 250, 'forecast'],
+      ]);
+      assert.equal(loaded.investmentDividends.length, 1);
+      assert.equal(loaded.trades.length, 1);
     } finally { reopened.close(); }
   } finally { repository?.close(); unlinkSync(file); rmdirSync(directory); }
 });

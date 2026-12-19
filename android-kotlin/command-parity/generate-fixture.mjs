@@ -1,9 +1,16 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { categoriesWithDefaults, emptyBook } from '../../mobile/src/domain/book.ts';
 import { applyFinanceCommand } from '../../mobile/src/domain/bookCommands.ts';
 
 const outputPath = process.argv[2];
 if (!outputPath) throw new Error('Usage: node generate-fixture.mjs <output-path>');
+
+const canonicalAcceptanceExamples = JSON.parse(readFileSync(new URL('../../docs/18-cenarios-de-aceite.json', import.meta.url), 'utf8')).examples;
+function acceptanceExample(id) {
+  const example = canonicalAcceptanceExamples.find((entry) => entry.id === id);
+  if (!example) throw new Error(`Missing canonical acceptance example ${id}.`);
+  return example;
+}
 
 let book = emptyBook('2026-10');
 book.categories = categoriesWithDefaults(book.categories);
@@ -78,6 +85,23 @@ run({ kind: 'transfer', transfer: {
 } });
 run({ kind: 'save-reserve', reserve: {
   id: 'parity-reserve', name: 'Reserva de paridade', accountId: digitalAccount.id, amountMinor: 3000,
+} });
+run({ kind: 'transfer', transfer: {
+  id: 'parity-linked-reserve-transfer', fromAccountId: digitalAccount.id, toAccountId: physicalAccount.id,
+  amountMinor: 3500, occurredOn: '2026-10-22',
+} });
+
+const reserveDestinationOperation = {
+  id: 'parity-reserve-destination-payment', title: 'Pagamento manual após transferência', direction: 'expense',
+  amountMinor: 1000, nature: 'commitment', occurredOn: '2026-10-23', expectedOn: null,
+  accountId: physicalAccount.id, categoryId: null, projectId: null, cardId: null, paymentMethod: 'physical-cash',
+  dueOn: '2026-10-31', installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: 0,
+};
+run({ kind: 'create-operation', operation: reserveDestinationOperation });
+run({ kind: 'settle', settlement: {
+  id: 'parity-reserve-destination-settlement', obligationId: `${reserveDestinationOperation.id}:installment:1`,
+  amountMinor: 1000, settledOn: '2026-10-24', accountId: physicalAccount.id, method: 'cash',
+  creditRefundId: null, paymentMethod: 'physical-cash', settledTime: null,
 } });
 
 const mainOperation = {
@@ -283,14 +307,14 @@ run({ kind: 'purchase-stock', operation: {
   nature: 'commitment', occurredOn: '2026-11-18', expectedOn: null, accountId: digitalAccount.id,
   categoryId: 'parity-food', projectId: project.id, cardId: null, paymentMethod: 'pix',
   dueOn: '2026-11-20', installmentCount: 1, shortMonthPolicy: 'last-day',
-  occurredTime: null, settledTime: null,
+  initialPaidMinor: 800, settledOn: '2026-11-20', occurredTime: null, settledTime: null,
 }, lot: {
   id: 'parity-stock-lot', itemId: 'parity-filament', operationId: 'parity-stock-operation',
   quantity: 1000, costMinor: 2000, acquiredOn: '2026-11-20',
 } });
 run({ kind: 'settle', settlement: {
-  id: 'parity-stock-settlement', obligationId: 'parity-stock-operation:installment:1', amountMinor: 2000,
-  settledOn: '2026-11-20', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
+  id: 'parity-stock-settlement', obligationId: 'parity-stock-operation:installment:1', amountMinor: 1200,
+  settledOn: '2026-11-26', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
   paymentMethod: 'pix', settledTime: null,
 } });
 run({ kind: 'consume-stock', id: 'parity-stock-use', itemId: 'parity-filament', quantity: 250,
@@ -345,6 +369,137 @@ run({ kind: 'settle', settlement: {
   id: 'parity-rescheduled-refund-late-remainder', obligationId: rescheduledRefundObligation.id, amountMinor: 6000,
   settledOn: '2026-12-02', accountId: digitalAccount.id, method: 'cash', creditRefundId: null,
   paymentMethod: 'pix', settledTime: null,
+} });
+
+run({ kind: 'transfer', transfer: {
+  id: 'parity-cash-investment-transfer', fromAccountId: digitalAccount.id, toAccountId: investmentAccount.id,
+  amountMinor: 5000, occurredOn: '2026-12-03',
+} });
+run({ kind: 'transfer', transfer: {
+  id: 'parity-investment-cash-transfer', fromAccountId: investmentAccount.id, toAccountId: digitalAccount.id,
+  amountMinor: 2000, occurredOn: '2026-12-04',
+} });
+
+const acceptanceCashAccount = {
+  id: 'acceptance-cash', name: 'Conta sintética de aceite', currency: 'BRL', kind: 'cash',
+  moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 100000, eligible: true,
+};
+const acceptanceCategory = { id: 'acceptance-food', name: 'Alimentação de aceite', type: 'custom' };
+const acceptanceProject = {
+  id: 'acceptance-print', name: 'Impressão de aceite', description: 'Cenário sintético docs/18',
+  effectiveFrom: '2026-10-01', closedOn: null,
+};
+run({ kind: 'save-account', account: acceptanceCashAccount });
+run({ kind: 'save-category', category: acceptanceCategory });
+run({ kind: 'save-project', project: acceptanceProject });
+
+const foodAcceptance = acceptanceExample('FOOD-01');
+const printOneAcceptance = acceptanceExample('PRINT-01');
+const printTwoAcceptance = acceptanceExample('PRINT-02');
+const refundAcceptance = acceptanceExample('REFUND-01');
+const octoberCashAcceptance = acceptanceExample('OCT-01');
+const novemberCashAcceptance = acceptanceExample('NOV-01');
+if (foodAcceptance.actual - foodAcceptance.planned !== foodAcceptance.expectedDifference
+  || printOneAcceptance.sale - printOneAcceptance.productionCost !== printOneAcceptance.expectedGrossProfit
+  || printTwoAcceptance.sale - printTwoAcceptance.productionCost !== printTwoAcceptance.expectedGrossProfit
+  || refundAcceptance.purchaseMinor + refundAcceptance.refundMinor !== refundAcceptance.expectedNetMinor
+  || octoberCashAcceptance.opening + octoberCashAcceptance.inflow - octoberCashAcceptance.outflow !== octoberCashAcceptance.expectedClosing
+  || novemberCashAcceptance.opening + novemberCashAcceptance.inflow - novemberCashAcceptance.outflow !== novemberCashAcceptance.expectedClosing
+  || novemberCashAcceptance.opening !== octoberCashAcceptance.expectedClosing) {
+  throw new Error('Canonical acceptance examples contain inconsistent amounts.');
+}
+
+run({ kind: 'save-budget', budget: {
+  id: 'acceptance-food-budget', categoryId: acceptanceCategory.id, month: '2026-10',
+  amountMinor: foodAcceptance.planned, baselineMinor: foodAcceptance.planned,
+} });
+run({ kind: 'create-operation', operation: {
+  id: 'acceptance-food-actual', title: 'Despesa FOOD-01', direction: 'expense', amountMinor: foodAcceptance.actual,
+  nature: 'commitment', occurredOn: '2026-10-21', expectedOn: null, accountId: acceptanceCashAccount.id,
+  categoryId: acceptanceCategory.id, projectId: null, cardId: null, paymentMethod: 'pix', dueOn: '2026-10-21',
+  installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: foodAcceptance.actual, settledOn: '2026-10-21',
+} });
+
+for (const [fixture, id] of [[printOneAcceptance, 'PRINT-01'], [printTwoAcceptance, 'PRINT-02']]) {
+  const operationId = `acceptance-sale-${id}`;
+  run({ kind: 'create-operation', operation: {
+    id: operationId, title: `Venda ${id}`, direction: 'income', amountMinor: fixture.sale,
+    nature: 'commitment', occurredOn: '2026-10-22', expectedOn: null, accountId: acceptanceCashAccount.id,
+    categoryId: null, projectId: acceptanceProject.id, cardId: null, paymentMethod: 'pix', dueOn: '2026-10-22',
+    installmentCount: 1, shortMonthPolicy: 'last-day',
+  } });
+  run({ kind: 'save-production-cost', cost: {
+    id: `acceptance-cost-${id}`, title: `Custo ${id}`, projectId: acceptanceProject.id, saleOperationId: operationId,
+    amountMinor: fixture.productionCost, occurredOn: '2026-10-22',
+  } });
+}
+
+const refundPurchaseAmount = -refundAcceptance.purchaseMinor;
+run({ kind: 'create-operation', operation: {
+  id: 'acceptance-refund-purchase', title: 'Compra REFUND-01', direction: 'expense', amountMinor: refundPurchaseAmount,
+  nature: 'commitment', occurredOn: '2026-10-24', expectedOn: null, accountId: acceptanceCashAccount.id,
+  categoryId: null, projectId: null, cardId: null, paymentMethod: 'pix', dueOn: '2026-10-24',
+  installmentCount: 1, shortMonthPolicy: 'last-day', initialPaidMinor: refundPurchaseAmount, settledOn: '2026-10-24',
+} });
+const acceptanceRefund = {
+  id: 'acceptance-refund', operationId: 'acceptance-refund-purchase', amountMinor: refundAcceptance.refundMinor,
+  status: 'pending', plannedOn: '2026-10-25', receivedOn: null, destination: 'account',
+  accountId: acceptanceCashAccount.id, cardId: null, reason: 'Cenário sintético REFUND-01',
+};
+run({ kind: 'request-refund', refund: acceptanceRefund });
+run({ kind: 'receive-refund', refundId: acceptanceRefund.id, receivedOn: '2026-10-25' });
+
+const acceptanceProjectionCashAccount = {
+  id: 'acceptance-projection-cash', name: 'Caixa mensal de aceite', currency: 'BRL', kind: 'cash',
+  moneyType: 'digital', openingOn: '2026-10-01', openingMinor: octoberCashAcceptance.opening, eligible: true,
+};
+run({ kind: 'save-account', account: acceptanceProjectionCashAccount });
+
+function projectionMovement(id, direction, amountMinor, date) {
+  return {
+    id, title: `Movimento ${id}`, currency: 'BRL', direction, moneyType: 'digital',
+    paymentMethod: 'pix', amountMinor, nature: 'realized', cardId: null, projectId: null,
+    occurredOn: date, expectedOn: null, plannedSettlementOn: null, settledOn: date,
+    occurredTime: null, settledTime: null, flowKind: 'external', accountId: acceptanceProjectionCashAccount.id,
+    categoryId: null, recurrenceKey: null,
+  };
+}
+
+run({ kind: 'save-movement', movement: projectionMovement('acceptance-oct-income', 'income', octoberCashAcceptance.inflow, '2026-10-15') });
+run({ kind: 'save-movement', movement: projectionMovement('acceptance-oct-expense', 'expense', octoberCashAcceptance.outflow, '2026-10-20') });
+run({ kind: 'save-movement', movement: projectionMovement('acceptance-nov-income', 'income', novemberCashAcceptance.inflow, '2026-11-15') });
+run({ kind: 'save-movement', movement: projectionMovement('acceptance-nov-expense', 'expense', novemberCashAcceptance.outflow, '2026-11-20') });
+
+const linkedReserveComboCash = {
+  id: 'parity-linked-reserve-combo-cash', name: 'Caixa com reserva da combinação', currency: 'BRL', kind: 'cash',
+  moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 50000, eligible: true,
+};
+const linkedReserveComboDestination = {
+  id: 'parity-linked-reserve-combo-destination', name: 'Outro caixa da combinação', currency: 'BRL', kind: 'cash',
+  moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: true,
+};
+const linkedReserveComboInvestment = {
+  id: 'parity-linked-reserve-combo-investment', name: 'Investimento da combinação', currency: 'BRL', kind: 'investment',
+  moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: false,
+};
+run({ kind: 'save-account', account: linkedReserveComboCash });
+run({ kind: 'save-account', account: linkedReserveComboDestination });
+run({ kind: 'save-account', account: linkedReserveComboInvestment });
+run({ kind: 'save-reserve', reserve: {
+  id: 'parity-linked-reserve-combo-reserve', name: 'Reserva vinculada da combinação',
+  accountId: linkedReserveComboCash.id, amountMinor: 30000,
+} });
+run({ kind: 'transfer', transfer: {
+  id: 'parity-linked-reserve-combo-to-investment', fromAccountId: linkedReserveComboCash.id,
+  toAccountId: linkedReserveComboInvestment.id, amountMinor: 35000, occurredOn: '2026-12-31',
+} });
+run({ kind: 'transfer', transfer: {
+  id: 'parity-linked-reserve-combo-to-cash', fromAccountId: linkedReserveComboCash.id,
+  toAccountId: linkedReserveComboDestination.id, amountMinor: 20000, occurredOn: '2026-12-31',
+} });
+run({ kind: 'transfer', transfer: {
+  id: 'parity-linked-reserve-combo-one-cent', fromAccountId: linkedReserveComboCash.id,
+  toAccountId: linkedReserveComboDestination.id, amountMinor: 1, occurredOn: '2026-12-31',
 } });
 
 function operationInput(id, overrides = {}) {
@@ -434,7 +589,7 @@ reject('set-preferences-invalid-time-zone', { kind: 'set-preferences', timeZone:
 
 const commandKinds = new Set(steps.map((step) => step.command.kind));
 const rejectedKinds = new Set(negativeCases.map((entry) => entry.command.kind));
-if (steps.length !== 78 || negativeCases.length !== 44 || commandKinds.size !== 44 || rejectedKinds.size !== 44
+if (steps.length !== 107 || negativeCases.length !== 44 || commandKinds.size !== 44 || rejectedKinds.size !== 44
   || [...commandKinds].some((kind) => !rejectedKinds.has(kind))) {
   throw new Error(`Expected one negative case per command kind; received ${negativeCases.length} cases for ${rejectedKinds.size} kinds.`);
 }
@@ -446,6 +601,7 @@ const fixture = {
     seed.categories = categoriesWithDefaults(seed.categories);
     return seed;
   })(),
+  canonicalAcceptanceExamples,
   steps,
   negativeCases,
 };

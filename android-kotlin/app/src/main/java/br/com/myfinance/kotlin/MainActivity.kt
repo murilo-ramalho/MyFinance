@@ -38,6 +38,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -124,6 +126,8 @@ import br.com.myfinance.kotlin.queries.BookFinancialQueries
 import br.com.myfinance.kotlin.queries.BookInvoiceQueries
 import br.com.myfinance.kotlin.queries.BookProjectQueries
 import br.com.myfinance.kotlin.queries.ProjectCashFlowSummary
+import br.com.myfinance.kotlin.queries.BookProductionQueries
+import br.com.myfinance.kotlin.queries.ProductionSummaryRow
 import br.com.myfinance.kotlin.queries.BookBudgetQueries
 import br.com.myfinance.kotlin.queries.BookSafeSpendQueries
 import br.com.myfinance.kotlin.queries.BudgetSummaryRow
@@ -191,9 +195,9 @@ class MainActivity : FragmentActivity() {
         private set
     internal var openingMonth by mutableStateOf(currentMonth())
         private set
-    internal var movementCount by mutableStateOf(0)
+    internal var movementCount by mutableIntStateOf(0)
         private set
-    internal var accountCount by mutableStateOf(0)
+    internal var accountCount by mutableIntStateOf(0)
     internal var bookSnapshot by mutableStateOf<org.json.JSONObject?>(null)
         private set
     internal var movementMonth by mutableStateOf(currentMonth())
@@ -202,13 +206,15 @@ class MainActivity : FragmentActivity() {
         private set
     internal var projectedMonths by mutableStateOf<List<MonthSummary>>(emptyList())
         private set
-    internal var annualIncomeProjectionMinor by mutableStateOf(0L)
+    internal var annualIncomeProjectionMinor by mutableLongStateOf(0L)
         private set
     internal var cashAccounts by mutableStateOf<List<CashAccountRow>>(emptyList())
         private set
     internal var openObligations by mutableStateOf<List<OpenObligationRow>>(emptyList())
         private set
     internal var projectCashFlows by mutableStateOf<Map<String, ProjectCashFlowSummary>>(emptyMap())
+        private set
+    internal var productionSummaries by mutableStateOf<Map<String, ProductionSummaryRow>>(emptyMap())
         private set
     internal var budgetSummaries by mutableStateOf<Map<String, BudgetSummaryRow>>(emptyMap())
         private set
@@ -1836,7 +1842,7 @@ class MainActivity : FragmentActivity() {
             session = null; movementCount = 0; accountCount = 0; bookSnapshot = null
             movementRows = emptyList(); projectedMonths = emptyList(); annualIncomeProjectionMinor = 0L
             cashAccounts = emptyList(); openObligations = emptyList(); movementEditorOpen = false; selectedMovement = null
-            projectCashFlows = emptyMap(); budgetSummaries = emptyMap(); stockPositions = emptyList()
+            projectCashFlows = emptyMap(); productionSummaries = emptyMap(); budgetSummaries = emptyMap(); stockPositions = emptyList()
             toolCostRows = emptyList(); csvPreview = null
             investmentPositions = emptyList(); financialPosition = null; safeSpendEstimate = null
             selectedTab = "home"; closeManagementEditors()
@@ -1939,6 +1945,10 @@ class MainActivity : FragmentActivity() {
         projectCashFlows = (0 until projects.length()).associate { index ->
             val projectId = projects.getJSONObject(index).getString("id")
             projectId to BookProjectQueries.cashFlow(snapshot, projectId, through)
+        }
+        productionSummaries = (0 until projects.length()).associate { index ->
+            val projectId = projects.getJSONObject(index).getString("id")
+            projectId to BookProductionQueries.summary(snapshot, projectId)
         }
         budgetSummaries = BookBudgetQueries.summaries(snapshot)
         stockPositions = BookStockQueries.positions(snapshot)
@@ -3030,6 +3040,7 @@ private fun OrganizerContent(activity: MainActivity) {
         val effectiveFrom = if (project.has("effectiveFrom") && !project.isNull("effectiveFrom")) project.getString("effectiveFrom") else null
         val closedOn = if (project.has("closedOn") && !project.isNull("closedOn")) project.getString("closedOn") else null
         val flow = activity.projectCashFlows[projectId]
+        val production = activity.productionSummaries[projectId]
         Column(
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Surface).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -3048,6 +3059,16 @@ private fun OrganizerContent(activity: MainActivity) {
                     style = TextStyle(fontSize = 12.sp, color = Ink))
                 BasicText("Previsões · entradas ${Money.formatBrl(it.forecastIncomeMinor)} · saídas ${Money.formatBrl(it.forecastExpenseMinor)}",
                     style = TextStyle(fontSize = 12.sp, color = Ink))
+            }
+            production?.let {
+                BasicText("Vendas registradas ${Money.formatBrl(it.salesMinor)} · custos informados ${Money.formatBrl(it.informedCostMinor)}",
+                    style = TextStyle(fontSize = 12.sp, color = Ink))
+                if (it.refundedSalesMinor > 0) BasicText("Devoluções efetivadas ${Money.formatBrl(it.refundedSalesMinor)}",
+                    style = TextStyle(fontSize = 12.sp, color = Ink))
+                BasicText("Resultado dos valores informados ${Money.formatBrl(it.grossResultMinor)}",
+                    style = TextStyle(fontSize = 12.sp, color = Ink))
+                BasicText("Este resultado não garante dinheiro recebido nem subtrai novamente compras de material já incluídas no custo informado.",
+                    style = TextStyle(fontSize = 11.sp, color = Muted))
             }
             ActionButton("Editar projeto", !activity.busy, onClick = { activity.openProjectEditor(project) }, secondary = true)
             if (closedOn == null && (effectiveFrom == null || effectiveFrom <= today)) {
@@ -4594,7 +4615,7 @@ private fun InputField(
 }
 
 @Composable
-private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, secondary: Boolean = false, modifier: Modifier = Modifier) {
+private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, secondary: Boolean = false) {
     val background = if (secondary) Surface else Accent
     val foreground = if (secondary) Ink else Color.White
     Box(
@@ -4618,7 +4639,7 @@ private fun ActionButton(label: String, enabled: Boolean, onClick: () -> Unit, s
 private fun FilterActionButton(
     label: String,
     enabled: Boolean,
-    modifier: Modifier,
+    modifier: Modifier = Modifier,
     secondary: Boolean = false,
     onClick: () -> Unit,
 ) {

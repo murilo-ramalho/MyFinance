@@ -160,6 +160,9 @@ def main() -> int:
             "Disponível · 1 un",
             "Comprado · R$ 15,00 · consumido 1,25 · perdas 0,25 un",
             "ui-smoke-production-cost · R$ 7,00",
+            "Vendas registradas R$ 0,00 · custos informados R$ 7,00",
+            "Resultado dos valores informados -R$ 7,00",
+            "Este resultado não garante dinheiro recebido",
         )
         for _ in range(45):
             nodes, _ = smoke.nodes()

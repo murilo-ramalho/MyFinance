@@ -20,7 +20,7 @@
 - **RN-013:** Dinheiro em corretora e investimentos não vira automaticamente “livre”: considerar disponibilidade de resgate, impostos/taxas estimados apenas se modelados e prazo de liquidação.
 - **RN-014:** Patrimônio líquido = ativos avaliados − passivos; investimentos devem ter custo de aquisição e valor de mercado separados; valorização não é salário nem dinheiro recebido.
 - **RN-015:** Saldo negativo é permitido e exibido; não presumir crédito aprovado. Se `saldo bancário real` negativo for informado, conciliar com o extrato e possíveis juros.
-- **RN-016:** Proteger uma reserva exige política explícita de movimentação: normal, aviso, ou confirmação reforçada para retirar. Essas proteções são regras de produto, não autorização bancária.
+- **RN-016:** Reservas são destinações lógicas, sem bloqueio bancário. Transferir dinheiro de uma conta com reserva vinculada é permitido normalmente, sem aviso ou confirmação especial e sem alterar o valor reservado; o saldo disponível continua descontando a reserva. A transferência é somente um registro manual no app, que não consulta nem inicia operações em instituições financeiras (decisão do usuário em 18/12/2026).
 - **RN-017:** Contas de moedas diferentes não são somadas sem taxa, data e origem de câmbio explícitas; MVP BRL.
 
 ## 2.3 Compras, despesas, cartão e parcelamento

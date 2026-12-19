@@ -225,6 +225,68 @@ test('cash account consolidation preserves exact positive and negative safe limi
   assert.throws(() => historicalMonthSummary(negativeOverflow, '2026-10'), RangeError);
 });
 
+test('a transfer that overflows one account is rejected when consolidated cash remains safe', () => {
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'negative-source', name: 'Origem sintética', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: -1, eligible: true },
+    { id: 'maximum-destination', name: 'Destino sintético', currency: 'BRL', kind: 'cash', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: Number.MAX_SAFE_INTEGER, eligible: true },
+    { id: 'minimum-source', name: 'Origem negativa sintética', currency: 'BRL', kind: 'cash', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: -Number.MAX_SAFE_INTEGER, eligible: true },
+    { id: 'positive-destination', name: 'Destino positivo sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 1, eligible: true },
+  ];
+  const store = new FinanceStore(book);
+  const before = store.snapshot();
+  assert.equal(financialPosition(before, '2026-10-25').cashMinor, 0);
+  assert.equal(accountBalance(before, 'negative-source', '2026-10-25'), -1);
+  assert.equal(accountBalance(before, 'maximum-destination', '2026-10-25'), Number.MAX_SAFE_INTEGER);
+  assert.equal(accountBalance(before, 'minimum-source', '2026-10-25'), -Number.MAX_SAFE_INTEGER);
+  assert.equal(accountBalance(before, 'positive-destination', '2026-10-25'), 1);
+
+  assert.throws(() => store.execute({ kind: 'transfer', transfer: {
+    id: 'per-account-overflow-transfer', fromAccountId: 'negative-source', toAccountId: 'maximum-destination',
+    amountMinor: 2, occurredOn: '2026-10-25',
+  } }, context('per-account-overflow-transfer')), RangeError);
+  assert.deepEqual(store.snapshot(), before, 'rejected transfer must not change account balances, audit, or requests');
+  assert.throws(() => store.execute({ kind: 'transfer', transfer: {
+    id: 'per-account-underflow-transfer', fromAccountId: 'minimum-source', toAccountId: 'positive-destination',
+    amountMinor: 2, occurredOn: '2026-10-25',
+  } }, context('per-account-underflow-transfer')), RangeError);
+  assert.deepEqual(store.snapshot(), before, 'rejecting a negative account overflow must also leave the book unchanged');
+});
+
+test('cash and investment transfers reject per-account overflow while net worth remains safe', () => {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'cash-source', name: 'Origem de caixa sintética', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: -1, eligible: true },
+    { id: 'cash-destination', name: 'Destino de caixa sintético', currency: 'BRL', kind: 'cash', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: 1, eligible: true },
+    { id: 'investment-maximum', name: 'Investimento máximo sintético', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: maximum, eligible: false },
+    { id: 'investment-minimum', name: 'Investimento mínimo sintético', currency: 'BRL', kind: 'investment', moneyType: 'physical',
+      openingOn: '2026-10-01', openingMinor: -maximum, eligible: false },
+  ];
+  const store = new FinanceStore(book);
+  const before = store.snapshot();
+  assert.equal(financialPosition(before, '2026-10-25').cashMinor, 0);
+  assert.equal(financialPosition(before, '2026-10-25').investmentMinor, 0);
+
+  const cases = [
+    { id: 'investment-overflow-transfer', fromAccountId: 'cash-source', toAccountId: 'investment-maximum', requestId: 'investment-overflow-request' },
+    { id: 'investment-underflow-transfer', fromAccountId: 'investment-minimum', toAccountId: 'cash-destination', requestId: 'investment-underflow-request' },
+  ];
+  for (const { requestId, ...transfer } of cases) {
+    assert.throws(() => store.execute({ kind: 'transfer', transfer: {
+      ...transfer, amountMinor: 2, occurredOn: '2026-10-25',
+    } }, context(requestId)), RangeError);
+    assert.deepEqual(store.snapshot(), before, 'rejected cash/investment transfer must leave the book unchanged');
+  }
+});
+
 test('safe amount guard covers net position across cash, investments, and open obligations', () => {
   const maximum = Number.MAX_SAFE_INTEGER;
   const account = (id: string, kind: 'cash' | 'investment', openingMinor: number) => ({ id, name: id,
@@ -889,6 +951,84 @@ test('internal transfers conserve consolidated cash and do not inflate income an
   assert.equal(summary.inflowMinor, 0); assert.equal(summary.outflowMinor, 0); assert.equal(summary.closingBalanceMinor, 500000);
 });
 
+test('a manual transfer between cash and an investment account preserves net worth', () => {
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'cash-source', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 100000, eligible: true },
+    { id: 'investment-destination', name: 'Corretora sintética', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 50000, eligible: false },
+  ];
+  const store = new FinanceStore(book);
+  const before = store.snapshot();
+  const beforePosition = financialPosition(before, '2026-10-25');
+  store.execute({ kind: 'transfer', transfer: { id: 'cash-investment-transfer', fromAccountId: 'cash-source',
+    toAccountId: 'investment-destination', amountMinor: 25000, occurredOn: '2026-10-25' } }, context('cash-investment-transfer'));
+  const after = store.snapshot();
+
+  assert.equal(accountBalance(after, 'cash-source', '2026-10-25'), 75000);
+  assert.equal(accountBalance(after, 'investment-destination', '2026-10-25'), 75000);
+  assert.equal(financialPosition(after, '2026-10-25').cashMinor, 75000);
+  assert.equal(financialPosition(after, '2026-10-25').investmentMinor, 75000);
+  assert.equal(financialPosition(after, '2026-10-25').netMinor, beforePosition.netMinor);
+  assert.equal(after.transfers.length, 1);
+  assert.equal(after.movements.length, 0);
+});
+
+test('a manual transfer from cash with a linked reserve to investments is allowed and keeps the reserve protected', () => {
+  const book = initial();
+  book.accounts.push({ id: 'linked-investment', name: 'Corretora sintética', currency: 'BRL', kind: 'investment',
+    moneyType: 'digital', openingOn: '2026-10-01', openingMinor: 0, eligible: false });
+  const store = new FinanceStore(book);
+  store.execute({ kind: 'save-reserve', reserve: {
+    id: 'linked-investment-reserve', name: 'Reserva vinculada', accountId: 'bank', amountMinor: 300000,
+  } }, context('linked-investment-reserve'));
+  const before = financialPosition(store.snapshot(), '2026-10-25');
+  store.execute({ kind: 'transfer', transfer: { id: 'linked-cash-investment-transfer', fromAccountId: 'bank',
+    toAccountId: 'linked-investment', amountMinor: 350000, occurredOn: '2026-10-21' } }, context('linked-cash-investment-transfer'));
+  const after = store.snapshot();
+  const position = financialPosition(after, '2026-10-25');
+
+  assert.equal(accountBalance(after, 'bank', '2026-10-25'), 150000);
+  assert.equal(accountBalance(after, 'linked-investment', '2026-10-25'), 350000);
+  assert.equal(position.cashMinor, 150000);
+  assert.equal(position.investmentMinor, 350000);
+  assert.equal(position.netMinor, before.netMinor);
+  assert.equal(protectedMinor(after), 300000);
+  assert.equal(dailyCashForecast(after, '2026-10-25', '2026-10-25', true)[0]!.freeMinor, -150000);
+  assert.deepEqual(after.reserves.map(({ id, accountId, amountMinor }) => ({ id, accountId, amountMinor })), [
+    { id: 'linked-investment-reserve', accountId: 'bank', amountMinor: 300000 },
+  ]);
+  assert.equal(after.transfers.length, 1);
+  assert.equal(after.movements.length, 0);
+});
+
+test('a manual transfer from an investment account back to cash preserves net worth', () => {
+  const book = emptyBook('2026-10');
+  book.accounts = [
+    { id: 'cash-source', name: 'Banco sintético', currency: 'BRL', kind: 'cash', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 100000, eligible: true },
+    { id: 'investment-destination', name: 'Corretora sintética', currency: 'BRL', kind: 'investment', moneyType: 'digital',
+      openingOn: '2026-10-01', openingMinor: 50000, eligible: false },
+  ];
+  const store = new FinanceStore(book);
+  const beforePosition = financialPosition(store.snapshot(), '2026-10-25');
+  store.execute({ kind: 'transfer', transfer: { id: 'cash-investment-transfer', fromAccountId: 'cash-source',
+    toAccountId: 'investment-destination', amountMinor: 25000, occurredOn: '2026-10-25' } }, context('reverse-flow-prerequisite'));
+  store.execute({ kind: 'transfer', transfer: { id: 'investment-cash-transfer', fromAccountId: 'investment-destination',
+    toAccountId: 'cash-source', amountMinor: 10000, occurredOn: '2026-10-25' } }, context('investment-cash-transfer'));
+  const after = store.snapshot();
+  const position = financialPosition(after, '2026-10-25');
+
+  assert.equal(accountBalance(after, 'cash-source', '2026-10-25'), 85000);
+  assert.equal(accountBalance(after, 'investment-destination', '2026-10-25'), 65000);
+  assert.equal(position.cashMinor, 85000);
+  assert.equal(position.investmentMinor, 65000);
+  assert.equal(position.netMinor, beforePosition.netMinor);
+  assert.equal(after.transfers.length, 2);
+  assert.equal(after.movements.length, 0);
+});
+
 test('a general reserve stays protected when cash is transferred between accounts', () => {
   let book = apply(initial(), { kind: 'save-reserve', reserve: { id: 'general-emergency', name: 'Reserva geral', amountMinor: 300000 } });
   book = apply(book, { kind: 'transfer', transfer: {
@@ -904,6 +1044,76 @@ test('a general reserve stays protected when cash is transferred between account
   assert.equal(summary.outflowMinor, 0);
   assert.equal(summary.closingBalanceMinor, 500000);
   assert.equal(dailyCashForecast(book, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+});
+
+test('an account-linked reserve does not block an ordinary recorded transfer out', () => {
+  let book = apply(initial(), { kind: 'save-reserve', reserve: {
+    id: 'linked-emergency', name: 'Reserva vinculada', accountId: 'bank', amountMinor: 300000,
+  } });
+  book = apply(book, { kind: 'transfer', transfer: {
+    id: 'linked-reserve-transfer', fromAccountId: 'bank', toAccountId: 'wallet', amountMinor: 350000, occurredOn: '2026-10-21',
+  } });
+
+  assert.equal(book.transfers.length, 1);
+  assert.equal(book.movements.length, 0);
+  assert.deepEqual(book.reserves.map(({ id, accountId, amountMinor }) => ({ id, accountId, amountMinor })), [
+    { id: 'linked-emergency', accountId: 'bank', amountMinor: 300000 },
+  ]);
+  assert.equal(accountBalance(book, 'bank', '2026-10-21'), 150000);
+  assert.equal(accountBalance(book, 'wallet', '2026-10-21'), 350000);
+  assert.equal(financialPosition(book, '2026-10-21').cashMinor, 500000);
+  assert.equal(protectedMinor(book), 300000);
+  assert.equal(dailyCashForecast(book, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+});
+
+test('a manual transfer may leave its source account negative without changing consolidated cash or reserve', () => {
+  let book = apply(initial(), { kind: 'save-reserve', reserve: {
+    id: 'negative-linked-reserve', name: 'Reserva vinculada', accountId: 'bank', amountMinor: 300000,
+  } }, 'negative-linked-reserve');
+  book = apply(book, { kind: 'transfer', transfer: {
+    id: 'negative-linked-transfer', fromAccountId: 'bank', toAccountId: 'wallet', amountMinor: 500001,
+    occurredOn: '2026-10-21',
+  } }, 'negative-linked-transfer');
+
+  assert.equal(accountBalance(book, 'bank', '2026-10-21'), -1);
+  assert.equal(accountBalance(book, 'wallet', '2026-10-21'), 500001);
+  assert.equal(financialPosition(book, '2026-10-21').cashMinor, 500000);
+  assert.equal(protectedMinor(book), 300000);
+  assert.equal(dailyCashForecast(book, '2026-10-21', '2026-10-21', true)[0]!.freeMinor, 200000);
+  assert.equal(book.transfers.length, 1);
+  assert.equal(book.movements.length, 0);
+  validateBook(book);
+});
+
+test('a manual payment from the destination account follows a transfer without consuming the linked reserve', () => {
+  let book = apply(initial(), { kind: 'save-reserve', reserve: {
+    id: 'linked-payment-reserve', name: 'Reserva vinculada', accountId: 'bank', amountMinor: 300000,
+  } }, 'linked-payment-reserve');
+  book = apply(book, { kind: 'transfer', transfer: {
+    id: 'linked-payment-transfer', fromAccountId: 'bank', toAccountId: 'wallet', amountMinor: 350000,
+    occurredOn: '2026-10-21',
+  } }, 'linked-payment-transfer');
+  const operationId = 'linked-destination-expense';
+  book = apply(book, { kind: 'create-operation', operation: operation(operationId, {
+    amountMinor: 10000, accountId: 'wallet', occurredOn: '2026-10-21', dueOn: '2026-10-31',
+  }) }, 'linked-destination-expense');
+  const obligationId = book.obligations.find((entry) => entry.operationId === operationId)!.id;
+  assert.equal(financialPosition(book, '2026-10-21').cashMinor, 500000);
+
+  book = apply(book, { kind: 'settle', settlement: {
+    id: 'linked-destination-payment', obligationId, amountMinor: 10000, settledOn: '2026-10-22',
+    accountId: 'wallet', method: 'cash', creditRefundId: null, paymentMethod: 'physical-cash',
+  } }, 'linked-destination-payment');
+
+  assert.equal(accountBalance(book, 'bank', '2026-10-22'), 150000);
+  assert.equal(accountBalance(book, 'wallet', '2026-10-22'), 340000);
+  assert.equal(financialPosition(book, '2026-10-22').cashMinor, 490000);
+  assert.equal(protectedMinor(book), 300000);
+  assert.equal(dailyCashForecast(book, '2026-10-22', '2026-10-22', true)[0]!.freeMinor, 190000);
+  assert.equal(book.transfers.length, 1);
+  assert.equal(book.settlements.filter((entry) => entry.id === 'linked-destination-payment').length, 1);
+  assert.equal(bookMovements(book, '2026-10-31').filter((entry) => entry.id === 'payment:linked-destination-payment').length, 1);
+  validateBook(book);
 });
 
 test('reserves protect existing money without creating payment or wealth', () => {

@@ -164,7 +164,11 @@ class UiSmoke:
                     return node, parents
         if fallback is not None:
             return fallback, parents
-        raise SmokeFailure(f"Expected UI control was not found during {self.step}.")
+        visible = " | ".join(self.value(node) for node in nodes if self.value(node))
+        raise SmokeFailure(
+            f"Expected UI control '{needle}' was not found during {self.step}; "
+            f"visible labels: {visible[:600]}."
+        )
 
     @staticmethod
     def center(node: ET.Element) -> tuple[int, int]:
@@ -780,6 +784,9 @@ class UiSmoke:
         self.shell("input", "text", value)
 
     def hide_keyboard(self) -> None:
+        state = self.shell("dumpsys", "input_method")
+        if re.search(r"mInputShown=true", state) is None:
+            return
         self.shell("input", "keyevent", "4")
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -804,6 +811,43 @@ class UiSmoke:
             day_label = f"{value.day:02d}"
         spinner_day_selected = False
         if day_label not in labels:
+            # Compact Android DatePicker uses a NumberPicker; its selected
+            # number is the center EditText, while adjacent buttons can wrap
+            # or fail to advance reliably across larger day differences.
+            day_inputs = []
+            for node in nodes:
+                if node.attrib.get("class") != "android.widget.EditText" or node.attrib.get("resource-id") != "android:id/numberpicker_input":
+                    continue
+                left, _, right, _ = self.bounds(node)
+                if int(self.width * 0.35) <= (left + right) // 2 <= int(self.width * 0.65):
+                    day_inputs.append(node)
+            if day_inputs:
+                day_input = day_inputs[0]
+                current_day = self.value(day_input)
+                if current_day.isdigit() and int(current_day) != value.day:
+                    self.tap(day_input)
+                    self.shell("input", "keyevent", "KEYCODE_MOVE_END")
+                    for _ in current_day:
+                        self.shell("input", "keyevent", "KEYCODE_DEL")
+                    self.shell("input", "text", f"{value.day:02d}")
+                    if re.search(r"mInputShown=true", self.shell("dumpsys", "input_method")):
+                        self.hide_keyboard()
+                    time.sleep(0.15)
+                    nodes, _ = self.nodes()
+                    selected_day = next((
+                        self.value(node) for node in nodes
+                        if node.attrib.get("class") == "android.widget.EditText"
+                        and node.attrib.get("resource-id") == "android:id/numberpicker_input"
+                        and int((self.bounds(node)[0] + self.bounds(node)[2]) / 2)
+                            in range(int(self.width * 0.35), int(self.width * 0.65) + 1)
+                    ), "")
+                    if not selected_day.isdigit() or int(selected_day) != value.day:
+                        raise SmokeFailure(
+                            f"Date spinner kept day {selected_day!r}; expected {value.day:02d} during {self.step}."
+                        )
+                    spinner_day_selected = True
+
+        if day_label not in labels and not spinner_day_selected:
             # At compact widths Android exposes the NumberPicker's adjacent
             # values (for example 09 and 11) as buttons while hiding the
             # selected value (10) in the center of the wheel. Walk one day at
@@ -919,6 +963,7 @@ def main() -> int:
     safe_to_clear = False
     screen_size_changed = False
     adb = ""
+    smoke: UiSmoke | None = None
     try:
         adb = str(args.adb) if args.adb is not None else locate_adb()
         if args.adb is not None and not args.adb.is_file():
@@ -946,6 +991,7 @@ def main() -> int:
                 raise SmokeFailure("Could not set the temporary emulator screen size.")
         smoke = UiSmoke(adb, args.serial, args.timeout)
         smoke.step = "emulator verification"
+        smoke.hide_keyboard()
 
         smoke.step = "isolated package installation"
         smoke.command("install", "-r", str(args.apk))
@@ -970,6 +1016,9 @@ def main() -> int:
         smoke.step = "opening profile creation screen"
         smoke.wait_for("Criar perfil local")
         smoke.step = "safe area and input accessibility"
+        smoke.hide_keyboard()
+        smoke.scroll_to_top()
+        smoke.wait_for("myFinance")
         header, _ = smoke.find("myFinance")
         density_match = re.search(r"Physical density:\s*(\d+)", smoke.shell("wm", "density"))
         if not density_match:
@@ -1415,6 +1464,11 @@ def main() -> int:
     finally:
         if safe_to_clear:
             # The package name is fixed to the development-only isolated ID above.
+            if smoke is not None:
+                try:
+                    smoke.hide_keyboard()
+                except Exception:
+                    pass
             try:
                 subprocess.run([adb, "-s", args.serial, "shell", "am", "force-stop", PACKAGE], capture_output=True, timeout=10)
                 subprocess.run([adb, "-s", args.serial, "shell", "pm", "clear", PACKAGE], capture_output=True, timeout=20)

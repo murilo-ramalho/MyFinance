@@ -53,11 +53,11 @@ Na lista de obrigações em aberto, mostrar separadamente o vencimento original 
 
 Em 23/10/2026, ao abrir Movimentações pela primeira vez, o filtro é **outubro/2026**, todas as situações. Uma compra importada de 08/08/2026 sem hora aparece em agosto sem hora inventada. Uma despesa de novembro ainda não confirmada aparece como **prevista**, e não como gasto bancário já pago. Uma parcela vencida em 10/11 mas paga em 28/10 afeta caixa em outubro e mantém o vencimento original em seus detalhes.
 
-## Cobertura atual — 11/12/2026
+## Cobertura atual — 18/12/2026
 
 Movimentações permite navegar por mês e filtrar por mês ou intervalo de datas, busca, situação, tipo, conta, cartão, categoria, projeto, origem, classe de evento e ordem cronológica no botão «Filtrar»; as mudanças só entram na lista após «Aplicar filtros». Início conserva mês atual + próximo. Meses passados com abertura conhecida mostram somente caixa efetivo; anteriores à base mostram a lista sem saldo inventado. Correções retroativas propagam pelos períodos seguintes. Vencimento original e data do fato ficam preservados quando a liquidação aparece pela data efetiva.
 
-O mesmo formulário cria/edita lançamentos simples, sem sobrescrever campos carregados com defaults. Operações compostas abrem os detalhes de parcelas, pagamentos, reagendamento, correções e reembolsos vinculados. Essas ações registram o que o usuário informa, sem executar transações externas.
+O mesmo formulário cria/edita lançamentos simples, sem sobrescrever campos carregados com defaults. Operações compostas abrem os detalhes de parcelas, pagamentos, reagendamento, correções e reembolsos vinculados. Essas ações registram o que o usuário informa, sem executar transações externas. Transferências internas são registros manuais, sem integração bancária; sair de uma conta com reserva vinculada é permitido normalmente e mantém a destinação reservada no cálculo do disponível.
 
 Visões reúne cartão, projeto e tipos de dinheiro. Projeto organiza o mesmo fluxo, sem duplicá-lo. Organizar acrescenta faturas, contas/reservas, aquisições, séries, categorias/orçamentos, estoque, custos/resultados, investimentos, ferramentas, caixa diário e histórico. Fluxo de caixa e resultado produtivo são indicadores separados: o custo tido é informado pelo usuário e não cria outra saída bancária.
 

@@ -69,3 +69,5 @@ Espaço insuficiente, compartilhamento cancelado, senha incorreta, arquivo adult
 ## Aditivo v2 — continuidade do modelo
 
 Backups devem conter séries e versões, exceções, ocorrências materializadas, compras, obrigações, pagamentos, estornos, vínculos e revisões; após restauração não podem reaparecer parcelas previamente canceladas nem estornos duplicados. Recomputar projeções a partir da fonte restaurada e conferir checksums/constraints. Importações de planilha passam por etapa explícita de **classificação e conciliação**, com «LETREIRO» e «ZOKI» mantidos separados. Horário desconhecido continua `NULL`.
+
+O parser Kotlin do backup interoperável também limita o plaintext a 8 MiB, rejeita chaves JSON repetidas e limita a profundidade estrutural a 64 níveis antes de validar o livro. CT-273 verifica no AVD a recusa de um documento com 65 níveis; isso reduz o risco de exaustão de pilha com arquivo adulterado.

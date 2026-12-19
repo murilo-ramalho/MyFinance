@@ -742,6 +742,557 @@ class CipherProofActivity : Activity() {
         }
     }
 
+    private fun provePartiallyPaidStockRemainderRollback() {
+        proofStage = "stock-remainder-atomic-failure-setup"
+        val file = File.createTempFile("stock-remainder-atomic-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val rawKey = ("x'" + key.joinToString("") { "%02x".format(it) } + "'")
+            .toByteArray(Charsets.US_ASCII)
+        val noDelete = DatabaseErrorHandler { _, _ -> }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            noDelete, null,
+        )
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-12-05", "2026-12-05T16:50:$second.000Z",
+        )
+        val accountId = "atomic-stock-remainder-cash"
+        val operationId = "atomic-stock-remainder-operation"
+        val lotId = "atomic-stock-remainder-lot"
+        val remainderId = "atomic-stock-remainder-settlement"
+        val settlementRequest = context("request-atomic-stock-remainder", "04")
+        val payment = SettlementInput(
+            id = remainderId, obligationId = "$operationId:installment:1", amountMinor = 1200,
+            settledOn = "2026-12-05", accountId = accountId, method = SettlementMethod.CASH,
+            creditRefundId = null, paymentMethod = PaymentMethod.PIX,
+        )
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-12"), null)
+                val commands = BookCommandService(database)
+                commands.saveAccount(AccountInput(
+                    id = accountId, name = "Caixa de estoque sintético", kind = "cash",
+                    moneyType = "digital", openingOn = "2026-12-01", openingMinor = 500_000,
+                    eligible = true,
+                ), context("request-atomic-stock-remainder-account", "00"))
+                commands.saveStockItem(
+                    StockItemInput("atomic-stock-remainder-item", "Material sintético", "kg"),
+                    context("request-atomic-stock-remainder-item", "01"),
+                )
+                val operation = OperationInput(
+                    id = operationId, title = "Compra de estoque parcialmente paga", direction = Direction.EXPENSE,
+                    amountMinor = 2000, nature = Nature.COMMITMENT, occurredOn = "2026-12-05",
+                    expectedOn = null, accountId = accountId, categoryId = null, projectId = null, cardId = null,
+                    dueOn = "2026-12-05", installmentCount = 1, shortMonthPolicy = ShortMonthPolicy.LAST_DAY,
+                    paymentMethod = PaymentMethod.PIX, initialPaidMinor = 800, settledOn = "2026-12-05",
+                )
+                commands.purchaseStock(
+                    operation,
+                    StockLotInput(lotId, "atomic-stock-remainder-item", operationId, 1_000_000, 2000, "2026-12-05"),
+                    context("request-atomic-stock-remainder-purchase", "02"),
+                )
+                val before = database.loadBook() ?: error("Livro SQLCipher de estoque ausente.")
+                val beforeRevision = requireNotNull(database.currentRevision())
+                check(BookFinancialQueries.cashAccountBalance(before, accountId, "2026-12-31") == 499_200L)
+                check(before.getJSONArray("settlements").let { rows ->
+                    (0 until rows.length()).count { rows.getJSONObject(it).optString("id") == "$operationId:initial:1" } == 1
+                })
+                openRaw().use { raw ->
+                    raw.execSQL("""CREATE TRIGGER abort_stock_remainder BEFORE INSERT ON settlements
+                        WHEN NEW.id = '$remainderId'
+                        BEGIN SELECT RAISE(ABORT, 'synthetic stock remainder failure'); END""".trimIndent())
+                }
+                val beforeFailureBytes = file.readBytes()
+                proofStage = "stock-remainder-atomic-failure-attempt"
+                val rejected = try { commands.settlePayment(payment, settlementRequest); false } catch (_: IOException) { true }
+                val afterFailure = database.loadBook() ?: error("Livro SQLCipher ausente após falha no saldo de estoque.")
+                check(rejected && file.readBytes().contentEquals(beforeFailureBytes)
+                    && afterFailure.toString() == before.toString()
+                    && database.currentRevision() == beforeRevision
+                    && BookFinancialQueries.cashAccountBalance(afterFailure, accountId, "2026-12-31") == 499_200L
+                    && afterFailure.getJSONArray("stockLots").let { rows ->
+                        (0 until rows.length()).count { rows.getJSONObject(it).optString("id") == lotId } == 1
+                    }
+                    && afterFailure.getJSONArray("settlements").let { rows ->
+                        rows.length() == 1 && rows.getJSONObject(0).optString("id") == "$operationId:initial:1"
+                    }
+                    && afterFailure.getJSONArray("requests").let { rows ->
+                        (0 until rows.length()).none { rows.getJSONObject(it).optString("id") == settlementRequest.requestId }
+                    }
+                    && afterFailure.getJSONArray("audit").let { rows ->
+                        (0 until rows.length()).none { rows.getJSONObject(it).optString("requestId") == settlementRequest.requestId }
+                    })
+                openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_stock_remainder") }
+
+                proofStage = "stock-remainder-atomic-retry"
+                val committed = commands.settlePayment(payment, settlementRequest)
+                val persisted = database.loadBook() ?: error("Quitação do estoque não foi persistida.")
+                val committedRevision = requireNotNull(database.currentRevision())
+                check(committed.toString() == persisted.toString() && committedRevision == beforeRevision + 1
+                    && BookFinancialQueries.cashAccountBalance(persisted, accountId, "2026-12-31") == 498_000L
+                    && persisted.getJSONArray("stockLots").length() == 1
+                    && persisted.getJSONArray("settlements").let { rows ->
+                        (0 until rows.length()).sumOf { rows.getJSONObject(it).getLong("amountMinor") } == 2000L
+                            && (0 until rows.length()).count { rows.getJSONObject(it).optString("id") == remainderId } == 1
+                    }
+                    && persisted.getJSONArray("audit").let { rows ->
+                        (0 until rows.length()).count { rows.getJSONObject(it).optString("requestId") == settlementRequest.requestId } == 1
+                    }
+                    && persisted.getJSONArray("requests").let { rows ->
+                        (0 until rows.length()).count { rows.getJSONObject(it).optString("id") == settlementRequest.requestId } == 1
+                    })
+                val retried = commands.settlePayment(payment, settlementRequest)
+                check(retried.toString() == persisted.toString() && database.currentRevision() == committedRevision)
+            }
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val persisted = reopened.loadBook() ?: error("Livro de estoque não reabriu no SQLCipher.")
+                check(BookFinancialQueries.cashAccountBalance(persisted, accountId, "2026-12-31") == 498_000L
+                    && persisted.getJSONArray("stockLots").length() == 1
+                    && persisted.getJSONArray("settlements").length() == 2
+                    && persisted.getJSONArray("settlements").let { rows ->
+                        (0 until rows.length()).sumOf { rows.getJSONObject(it).getLong("amountMinor") } == 2000L
+                    }
+                    && reopened.currentRevision() == 4)
+            }
+        } finally {
+            key.fill(0)
+            rawKey.fill(0)
+            SQLiteDatabase.deleteDatabase(file)
+        }
+    }
+
+    private fun proveAccountReserveTransferIsRecordedNormally() {
+        proofStage = "account-reserve-transfer-setup"
+        val file = File.createTempFile("account-reserve-transfer-proof-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val rawKey = ("x'" + key.joinToString("") { "%02x".format(it) } + "'")
+            .toByteArray(Charsets.US_ASCII)
+        val noDelete = DatabaseErrorHandler { _, _ -> }
+        fun openRaw(): SQLiteDatabase = SQLiteDatabase.openDatabase(
+            file.path, rawKey, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+            noDelete, null,
+        )
+        var transferAuditTriggerCreated = false
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-10-25", "2026-10-25T16:55:$second.000Z",
+        )
+        val transferRequest = context("request-account-reserve-transfer", "04")
+        fun linkedReserve(book: JSONObject): JSONObject {
+            val rows = book.getJSONArray("reserves")
+            return (0 until rows.length()).map { rows.getJSONObject(it) }
+                .single { it.optString("id") == "account-linked-reserve" }
+        }
+        val sourceId = "account-reserve-source"
+        val destinationId = "account-reserve-destination"
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-10"), null)
+                val commands = BookCommandService(database)
+                commands.saveAccount(AccountInput(
+                    id = sourceId, name = "Banco com reserva sintético", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = 500_000, eligible = true,
+                ), context("request-account-reserve-source", "00"))
+                commands.saveAccount(AccountInput(
+                    id = destinationId, name = "Carteira sintética", kind = "cash", moneyType = "physical",
+                    openingOn = "2026-10-01", openingMinor = 0, eligible = true,
+                ), context("request-account-reserve-destination", "01"))
+                commands.setPreferences("device", "30-days", context("request-account-reserve-horizon", "02"))
+                commands.saveReserve(
+                    ReserveInput("account-linked-reserve", "Reserva vinculada", 300_000, sourceId),
+                    context("request-account-linked-reserve", "03"),
+                )
+                val transfer = TransferInput(
+                    "account-linked-reserve-transfer", sourceId, destinationId, 350_000, "2026-10-21",
+                )
+                openRaw().use { raw ->
+                    raw.execSQL("""CREATE TRIGGER abort_account_reserve_transfer_audit BEFORE INSERT ON book_audit
+                        WHEN NEW.request_id = '${transferRequest.requestId}'
+                        BEGIN SELECT RAISE(ABORT, 'synthetic linked-reserve transfer audit failure'); END""".trimIndent())
+                    transferAuditTriggerCreated = true
+                }
+                val beforeTransfer = database.loadBook() ?: error("Livro SQLCipher antes da transferência ausente.")
+                val beforeTransferRevision = requireNotNull(database.currentRevision())
+                val beforeTransferBytes = file.readBytes()
+                proofStage = "account-reserve-transfer-atomic-failure"
+                val rejectedTransfer = try { commands.recordTransfer(transfer, transferRequest); false }
+                    catch (_: IOException) { true }
+                val afterTransferFailure = database.loadBook() ?: error("Livro SQLCipher ausente após falha de transferência.")
+                check(rejectedTransfer && file.readBytes().contentEquals(beforeTransferBytes)
+                    && afterTransferFailure.toString() == beforeTransfer.toString()
+                    && database.currentRevision() == beforeTransferRevision
+                    && afterTransferFailure.getJSONArray("transfers").length() == 0
+                    && afterTransferFailure.getJSONArray("reserves").let { rows ->
+                        rows.length() == 1 && rows.getJSONObject(0).optLong("amountMinor") == 300_000L
+                    }
+                    && afterTransferFailure.getJSONArray("audit").let { rows ->
+                        (0 until rows.length()).none { rows.getJSONObject(it).optString("requestId") == transferRequest.requestId }
+                    }
+                    && afterTransferFailure.getJSONArray("requests").let { rows ->
+                        (0 until rows.length()).none { rows.getJSONObject(it).optString("id") == transferRequest.requestId }
+                    }
+                    && BookFinancialQueries.cashAccountBalance(afterTransferFailure, sourceId, "2026-10-21") == 500_000L
+                    && BookFinancialQueries.cashAccountBalance(afterTransferFailure, destinationId, "2026-10-21") == 0L)
+                openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_account_reserve_transfer_audit") }
+                transferAuditTriggerCreated = false
+
+                proofStage = "account-reserve-transfer-record"
+                val after = commands.recordTransfer(transfer, transferRequest)
+                val transferRevision = requireNotNull(database.currentRevision())
+                val transferRetry = commands.recordTransfer(transfer, transferRequest)
+                check(transferRetry.toString() == after.toString()
+                    && database.currentRevision() == transferRevision
+                    && transferRevision == beforeTransferRevision + 1)
+                val estimate = BookSafeSpendQueries.estimate(after, "2026-10-21", SafeSpendScenario.EXPECTED)
+                    ?: error("Estimativa segura sintética ausente.")
+                val reserve = linkedReserve(after)
+                check(after.getJSONArray("transfers").let { rows ->
+                    rows.length() == 1 && rows.getJSONObject(0).optString("id") == transfer.id
+                }
+                    && after.getJSONArray("movements").length() == 0
+                    && reserve.optString("accountId") == sourceId && reserve.optLong("amountMinor") == 300_000L
+                    && BookFinancialQueries.cashAccountBalance(after, sourceId, "2026-10-21") == 150_000L
+                    && BookFinancialQueries.cashAccountBalance(after, destinationId, "2026-10-21") == 350_000L
+                    && BookFinancialQueries.cashPosition(after, "2026-10-21") == 500_000L
+                    && estimate.protectedMinor == 300_000L && estimate.spendableMinor == 200_000L)
+
+                val operation = OperationInput(
+                    id = "account-reserve-destination-expense", title = "Pagamento manual após transferência",
+                    direction = Direction.EXPENSE, amountMinor = 10_000, nature = Nature.COMMITMENT,
+                    occurredOn = "2026-10-21", expectedOn = null, accountId = destinationId, categoryId = null,
+                    projectId = null, cardId = null, dueOn = "2026-10-31", installmentCount = 1,
+                    shortMonthPolicy = ShortMonthPolicy.LAST_DAY, paymentMethod = PaymentMethod.PHYSICAL_CASH,
+                )
+                proofStage = "account-reserve-destination-operation"
+                val beforePayment = commands.createOperation(operation, context("request-reserve-destination-expense", "05"))
+                val obligation = BookOperationQueries.openObligations(beforePayment)
+                    .single { it.operationId == operation.id }
+                val payment = SettlementInput(
+                    id = "account-reserve-destination-payment", obligationId = obligation.obligationId,
+                    amountMinor = 10_000, settledOn = "2026-10-22", accountId = destinationId,
+                    method = SettlementMethod.CASH, creditRefundId = null, paymentMethod = PaymentMethod.PHYSICAL_CASH,
+                )
+                proofStage = "account-reserve-destination-payment"
+                val paid = commands.settlePayment(payment, context("request-reserve-destination-payment", "06"))
+                val paidEstimate = BookSafeSpendQueries.estimate(paid, "2026-10-22", SafeSpendScenario.EXPECTED)
+                    ?: error("Estimativa após pagamento sintético ausente.")
+                val paidRevision = requireNotNull(database.currentRevision())
+                val paymentFlow = BookMovementQueries.cashFlows(paid, "2026-10-31")
+                    .single { it.movement.id == "payment:${payment.id}" }
+                check(paid.getJSONArray("transfers").length() == 1
+                    && paid.getJSONArray("settlements").let { rows ->
+                        (0 until rows.length()).count { rows.getJSONObject(it).optString("id") == payment.id } == 1
+                    }
+                    && paymentFlow.movement.direction == Direction.EXPENSE
+                    && paymentFlow.movement.settledOn == "2026-10-22"
+                    && linkedReserve(paid).optLong("amountMinor") == 300_000L
+                    && BookFinancialQueries.cashAccountBalance(paid, sourceId, "2026-10-22") == 150_000L
+                    && BookFinancialQueries.cashAccountBalance(paid, destinationId, "2026-10-22") == 340_000L
+                    && BookFinancialQueries.cashPosition(paid, "2026-10-22") == 490_000L
+                    && paidEstimate.protectedMinor == 300_000L && paidEstimate.spendableMinor == 190_000L)
+                val retried = commands.settlePayment(payment, context("request-reserve-destination-payment", "06"))
+                check(retried.toString() == paid.toString() && database.currentRevision() == paidRevision)
+            }
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val book = reopened.loadBook() ?: error("Transferência com reserva não reabriu no SQLCipher.")
+                val estimate = BookSafeSpendQueries.estimate(book, "2026-10-22", SafeSpendScenario.EXPECTED)
+                    ?: error("Estimativa segura não foi preservada após reabrir.")
+                check(book.getJSONArray("transfers").length() == 1
+                    && book.getJSONArray("movements").length() == 0
+                    && book.getJSONArray("settlements").length() == 1
+                    && book.getJSONArray("settlements").getJSONObject(0).optString("id")
+                    == "account-reserve-destination-payment"
+                    && linkedReserve(book).optLong("amountMinor") == 300_000L
+                    && BookFinancialQueries.cashAccountBalance(book, sourceId, "2026-10-22") == 150_000L
+                    && BookFinancialQueries.cashAccountBalance(book, destinationId, "2026-10-22") == 340_000L
+                    && BookFinancialQueries.cashPosition(book, "2026-10-22") == 490_000L
+                    && estimate.protectedMinor == 300_000L && estimate.spendableMinor == 190_000L
+                    && BookMovementQueries.cashFlows(book, "2026-10-31").count {
+                        it.movement.id == "payment:account-reserve-destination-payment"
+                    } == 1)
+            }
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val commands = BookCommandService(reopened)
+                val beforeNegativeTransfer = reopened.loadBook()
+                    ?: error("Livro SQLCipher ausente antes da transferência que gera saldo negativo.")
+                val beforeNegativeTransferRevision = requireNotNull(reopened.currentRevision())
+                val negativeTransfer = TransferInput(
+                    "account-negative-reserve-transfer", sourceId, destinationId, 150_001, "2026-10-23",
+                )
+                val negativeTransferContext = context("request-negative-reserve-transfer", "07")
+                proofStage = "account-reserve-negative-transfer"
+                val afterNegativeTransfer = commands.recordTransfer(negativeTransfer, negativeTransferContext)
+                val afterNegativeTransferRevision = requireNotNull(reopened.currentRevision())
+                val negativeEstimate = BookSafeSpendQueries.estimate(
+                    afterNegativeTransfer, "2026-10-23", SafeSpendScenario.EXPECTED,
+                ) ?: error("Estimativa após transferência que gera saldo negativo ausente.")
+                val transferRetry = commands.recordTransfer(negativeTransfer, negativeTransferContext)
+                check(transferRetry.toString() == afterNegativeTransfer.toString()
+                    && afterNegativeTransferRevision == beforeNegativeTransferRevision + 1
+                    && reopened.currentRevision() == afterNegativeTransferRevision
+                    && beforeNegativeTransfer.getJSONArray("transfers").length() == 1
+                    && afterNegativeTransfer.getJSONArray("transfers").length() == 2
+                    && linkedReserve(afterNegativeTransfer).optLong("amountMinor") == 300_000L
+                    && BookFinancialQueries.cashAccountBalance(afterNegativeTransfer, sourceId, "2026-10-23") == -1L
+                    && BookFinancialQueries.cashAccountBalance(afterNegativeTransfer, destinationId, "2026-10-23") == 490_001L
+                    && BookFinancialQueries.cashPosition(afterNegativeTransfer, "2026-10-23") == 490_000L
+                    && negativeEstimate.protectedMinor == 300_000L && negativeEstimate.spendableMinor == 190_000L)
+            }
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val book = reopened.loadBook() ?: error("Saldo negativo não reabriu no SQLCipher.")
+                val estimate = BookSafeSpendQueries.estimate(book, "2026-10-23", SafeSpendScenario.EXPECTED)
+                    ?: error("Estimativa após reabrir o saldo negativo ausente.")
+                check(book.getJSONArray("transfers").length() == 2
+                    && linkedReserve(book).optLong("amountMinor") == 300_000L
+                    && BookFinancialQueries.cashAccountBalance(book, sourceId, "2026-10-23") == -1L
+                    && BookFinancialQueries.cashAccountBalance(book, destinationId, "2026-10-23") == 490_001L
+                    && BookFinancialQueries.cashPosition(book, "2026-10-23") == 490_000L
+                    && estimate.protectedMinor == 300_000L && estimate.spendableMinor == 190_000L)
+            }
+        } finally {
+            if (transferAuditTriggerCreated) {
+                runCatching { openRaw().use { it.execSQL("DROP TRIGGER IF EXISTS abort_account_reserve_transfer_audit") } }
+            }
+            rawKey.fill(0)
+            key.fill(0)
+            SQLiteDatabase.deleteDatabase(file)
+        }
+    }
+
+    private fun proveLinkedReserveCashToInvestmentTransfer() {
+        proofStage = "linked-reserve-investment-transfer-setup"
+        val file = File.createTempFile("cipher-linked-reserve-investment-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-10-25", "2026-10-25T18:30:$second.000Z",
+        )
+        val cashId = "linked-investment-cash"
+        val investmentId = "linked-investment-account"
+        val transfer = TransferInput(
+            "linked-cash-to-investment", cashId, investmentId, 350_000, "2026-10-21",
+        )
+        val transferContext = context("request-linked-cash-to-investment", "04")
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-10"), null)
+                val commands = BookCommandService(database)
+                commands.saveAccount(AccountInput(
+                    id = cashId, name = "Banco sintético com reserva", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = 500_000, eligible = true,
+                ), context("request-linked-investment-cash", "00"))
+                commands.saveAccount(AccountInput(
+                    id = investmentId, name = "Corretora sintética", kind = "investment", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = 0, eligible = false,
+                ), context("request-linked-investment-account", "01"))
+                commands.setPreferences("device", "30-days", context("request-linked-investment-horizon", "02"))
+                commands.saveReserve(
+                    ReserveInput("linked-investment-reserve", "Reserva vinculada", 300_000, cashId),
+                    context("request-linked-investment-reserve", "03"),
+                )
+                val before = database.loadBook() ?: error("Livro SQLCipher antes da transferência ausente.")
+                val beforeNetWorth = BookFinancialQueries.financialPosition(before, "2026-10-25").netMinor
+                val beforeRevision = requireNotNull(database.currentRevision())
+                proofStage = "linked-reserve-investment-transfer-record"
+                val after = commands.recordTransfer(transfer, transferContext)
+                val committedRevision = requireNotNull(database.currentRevision())
+                val retry = commands.recordTransfer(transfer, transferContext)
+                val estimate = BookSafeSpendQueries.estimate(after, "2026-10-25", SafeSpendScenario.EXPECTED)
+                    ?: error("Estimativa de disponível ausente após transferir para investimento.")
+                val reserve = after.getJSONArray("reserves").getJSONObject(0)
+                val position = BookFinancialQueries.financialPosition(after, "2026-10-25")
+                check(retry.toString() == after.toString()
+                    && database.currentRevision() == committedRevision
+                    && committedRevision == beforeRevision + 1
+                    && after.getJSONArray("transfers").let { rows ->
+                        rows.length() == 1 && rows.getJSONObject(0).optString("id") == transfer.id
+                    }
+                    && after.getJSONArray("movements").length() == 0
+                    && reserve.optString("accountId") == cashId && reserve.optLong("amountMinor") == 300_000L
+                    && BookFinancialQueries.cashAccountBalance(after, cashId, "2026-10-25") == 150_000L
+                    && BookFinancialQueries.investmentAccountBalance(after, investmentId, "2026-10-25") == 350_000L
+                    && position.cashMinor == 150_000L && position.investmentMinor == 350_000L
+                    && position.netMinor == beforeNetWorth
+                    && estimate.protectedMinor == 300_000L && estimate.spendableMinor == -150_000L)
+            }
+            proofStage = "linked-reserve-investment-transfer-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val book = reopened.loadBook() ?: error("Transferência para investimento não reabriu no SQLCipher.")
+                val estimate = BookSafeSpendQueries.estimate(book, "2026-10-25", SafeSpendScenario.EXPECTED)
+                    ?: error("Estimativa não foi preservada após reabrir SQLCipher.")
+                val position = BookFinancialQueries.financialPosition(book, "2026-10-25")
+                check(book.getJSONArray("transfers").length() == 1
+                    && book.getJSONArray("movements").length() == 0
+                    && book.getJSONArray("reserves").let { rows ->
+                        rows.length() == 1 && rows.getJSONObject(0).optString("accountId") == cashId
+                            && rows.getJSONObject(0).optLong("amountMinor") == 300_000L
+                    }
+                    && BookFinancialQueries.cashAccountBalance(book, cashId, "2026-10-25") == 150_000L
+                    && BookFinancialQueries.investmentAccountBalance(book, investmentId, "2026-10-25") == 350_000L
+                    && position.cashMinor == 150_000L && position.investmentMinor == 350_000L
+                    && position.netMinor == 500_000L
+                    && estimate.protectedMinor == 300_000L && estimate.spendableMinor == -150_000L)
+            }
+        } finally {
+            key.fill(0)
+            SQLiteDatabase.deleteDatabase(file)
+        }
+    }
+
+    private fun proveTransferRejectsPerAccountSafeIntegerOverflow() {
+        proofStage = "account-transfer-overflow-setup"
+        val file = File.createTempFile("cipher-account-transfer-overflow-", ".db", cacheDir)
+        check(file.delete()) { "Não foi possível preparar o banco SQLCipher sintético." }
+        val key = ByteArray(32).also(SecureRandom()::nextBytes)
+        val maximum = Exact.MAX_SAFE_INTEGER
+        fun context(requestId: String, second: String) = CommandContext(
+            requestId, "2026-10-25", "2026-10-25T18:20:$second.000Z",
+        )
+        try {
+            SqlCipherBookDatabase.open(file, key).use { database ->
+                database.restoreBook(EmptyBookFactory.create("2026-10"), null)
+                val commands = BookCommandService(database)
+                commands.saveAccount(AccountInput(
+                    id = "overflow-source", name = "Origem sintética", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = -1, eligible = true,
+                ), context("request-overflow-source", "00"))
+                commands.saveAccount(AccountInput(
+                    id = "overflow-destination", name = "Destino sintético", kind = "cash", moneyType = "physical",
+                    openingOn = "2026-10-01", openingMinor = maximum, eligible = true,
+                ), context("request-overflow-destination", "01"))
+                commands.saveAccount(AccountInput(
+                    id = "underflow-source", name = "Origem negativa sintética", kind = "cash", moneyType = "physical",
+                    openingOn = "2026-10-01", openingMinor = -maximum, eligible = true,
+                ), context("request-underflow-source", "02"))
+                commands.saveAccount(AccountInput(
+                    id = "underflow-destination", name = "Destino positivo sintético", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = 1, eligible = true,
+                ), context("request-underflow-destination", "03"))
+                commands.saveAccount(AccountInput(
+                    id = "investment-maximum", name = "Investimento máximo sintético", kind = "investment", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = maximum, eligible = false,
+                ), context("request-investment-maximum", "04"))
+                commands.saveAccount(AccountInput(
+                    id = "investment-minimum", name = "Investimento mínimo sintético", kind = "investment", moneyType = "physical",
+                    openingOn = "2026-10-01", openingMinor = -maximum, eligible = false,
+                ), context("request-investment-minimum", "05"))
+                commands.saveAccount(AccountInput(
+                    id = "cash-recording", name = "Banco de registro sintético", kind = "cash", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = 100_000, eligible = true,
+                ), context("request-cash-recording", "06"))
+                commands.saveAccount(AccountInput(
+                    id = "investment-recording", name = "Corretora de registro sintética", kind = "investment", moneyType = "digital",
+                    openingOn = "2026-10-01", openingMinor = 50_000, eligible = false,
+                ), context("request-investment-recording", "07"))
+                val before = database.loadBook() ?: error("Livro de limite não foi carregado.")
+                val beforeRevision = requireNotNull(database.currentRevision())
+                val beforeBytes = file.readBytes()
+                val beforePosition = BookFinancialQueries.financialPosition(before, "2026-10-25")
+                check(BookFinancialQueries.cashPosition(before, "2026-10-25") == 100_000L)
+                check(beforePosition.investmentMinor == 50_000L && beforePosition.netMinor == 150_000L)
+                check(BookFinancialQueries.investmentAccountBalance(before, "investment-maximum", "2026-10-25") == maximum)
+                check(BookFinancialQueries.investmentAccountBalance(before, "investment-minimum", "2026-10-25") == -maximum)
+                check(BookFinancialQueries.cashAccountBalance(before, "overflow-source", "2026-10-25") == -1L)
+                check(BookFinancialQueries.cashAccountBalance(before, "overflow-destination", "2026-10-25") == maximum)
+                check(BookFinancialQueries.cashAccountBalance(before, "underflow-source", "2026-10-25") == -maximum)
+                check(BookFinancialQueries.cashAccountBalance(before, "underflow-destination", "2026-10-25") == 1L)
+
+                val transferCases = listOf(
+                    Triple("overflow-transfer", "overflow-source", "overflow-destination"),
+                    Triple("underflow-transfer", "underflow-source", "underflow-destination"),
+                    Triple("investment-overflow-transfer", "overflow-source", "investment-maximum"),
+                    Triple("investment-underflow-transfer", "investment-minimum", "underflow-destination"),
+                )
+                for ((index, case) in transferCases.withIndex()) {
+                    proofStage = when (index) {
+                        0 -> "account-transfer-overflow-rejected-atomically"
+                        1 -> "account-transfer-underflow-rejected-atomically"
+                        2 -> "investment-transfer-overflow-rejected-atomically"
+                        else -> "investment-transfer-underflow-rejected-atomically"
+                    }
+                    val request = context("request-${case.first}", (8 + index).toString().padStart(2, '0'))
+                    val rejected = try {
+                        commands.recordTransfer(TransferInput(case.first, case.second, case.third, 2, "2026-10-25"), request)
+                        false
+                    } catch (_: IllegalArgumentException) { true }
+                    val after = database.loadBook() ?: error("Livro SQLCipher ausente após a rejeição.")
+                    check(rejected && after.toString() == before.toString()
+                        && database.currentRevision() == beforeRevision
+                        && file.readBytes().contentEquals(beforeBytes)
+                        && after.getJSONArray("transfers").length() == 0
+                        && (0 until after.getJSONArray("audit").length()).none {
+                            after.getJSONArray("audit").getJSONObject(it).optString("requestId") == request.requestId
+                        }
+                        && (0 until after.getJSONArray("requests").length()).none {
+                            after.getJSONArray("requests").getJSONObject(it).optString("id") == request.requestId
+                        })
+                }
+
+                proofStage = "cash-investment-transfer-record"
+                val transfer = TransferInput(
+                    "cash-investment-recorded", "cash-recording", "investment-recording", 25_000, "2026-10-25",
+                )
+                val request = context("request-cash-investment-recorded", "12")
+                val after = commands.recordTransfer(transfer, request)
+                val afterRevision = requireNotNull(database.currentRevision())
+                val retried = commands.recordTransfer(transfer, request)
+                val afterPosition = BookFinancialQueries.financialPosition(after, "2026-10-25")
+                check(afterRevision == beforeRevision + 1
+                    && database.currentRevision() == afterRevision
+                    && retried.toString() == after.toString()
+                    && after.getJSONArray("transfers").length() == 1
+                    && after.getJSONArray("movements").length() == 0
+                    && BookFinancialQueries.cashAccountBalance(after, "cash-recording", "2026-10-25") == 75_000L
+                    && BookFinancialQueries.investmentAccountBalance(after, "investment-recording", "2026-10-25") == 75_000L
+                    && BookFinancialQueries.cashPosition(after, "2026-10-25") == 75_000L
+                    && afterPosition.investmentMinor == 75_000L && afterPosition.netMinor == beforePosition.netMinor)
+
+                proofStage = "investment-cash-transfer-record"
+                val returnTransfer = TransferInput(
+                    "investment-cash-recorded", "investment-recording", "cash-recording", 10_000, "2026-10-25",
+                )
+                val returnRequest = context("request-investment-cash-recorded", "13")
+                val returned = commands.recordTransfer(returnTransfer, returnRequest)
+                val returnedRevision = requireNotNull(database.currentRevision())
+                val returnRetry = commands.recordTransfer(returnTransfer, returnRequest)
+                val returnedPosition = BookFinancialQueries.financialPosition(returned, "2026-10-25")
+                check(returnedRevision == beforeRevision + 2
+                    && database.currentRevision() == returnedRevision
+                    && returnRetry.toString() == returned.toString()
+                    && returned.getJSONArray("transfers").length() == 2
+                    && returned.getJSONArray("movements").length() == 0
+                    && BookFinancialQueries.cashAccountBalance(returned, "cash-recording", "2026-10-25") == 85_000L
+                    && BookFinancialQueries.investmentAccountBalance(returned, "investment-recording", "2026-10-25") == 65_000L
+                    && BookFinancialQueries.cashPosition(returned, "2026-10-25") == 85_000L
+                    && returnedPosition.investmentMinor == 65_000L
+                    && returnedPosition.netMinor == beforePosition.netMinor)
+            }
+            proofStage = "account-cross-kind-transfer-reopen"
+            SqlCipherBookDatabase.open(file, key).use { reopened ->
+                val book = reopened.loadBook() ?: error("Livro de limite não reabriu no SQLCipher.")
+                check(reopened.currentRevision() == 10
+                    && book.getJSONArray("transfers").length() == 2
+                    && BookFinancialQueries.cashAccountBalance(book, "overflow-source", "2026-10-25") == -1L
+                    && BookFinancialQueries.cashAccountBalance(book, "overflow-destination", "2026-10-25") == maximum
+                    && BookFinancialQueries.cashAccountBalance(book, "underflow-source", "2026-10-25") == -maximum
+                    && BookFinancialQueries.cashAccountBalance(book, "underflow-destination", "2026-10-25") == 1L
+                    && BookFinancialQueries.investmentAccountBalance(book, "investment-maximum", "2026-10-25") == maximum
+                    && BookFinancialQueries.investmentAccountBalance(book, "investment-minimum", "2026-10-25") == -maximum
+                    && BookFinancialQueries.cashAccountBalance(book, "cash-recording", "2026-10-25") == 85_000L
+                    && BookFinancialQueries.investmentAccountBalance(book, "investment-recording", "2026-10-25") == 65_000L
+                    && BookFinancialQueries.cashPosition(book, "2026-10-25") == 85_000L
+                    && BookFinancialQueries.financialPosition(book, "2026-10-25").investmentMinor == 65_000L
+                    && BookFinancialQueries.financialPosition(book, "2026-10-25").netMinor == 150_000L)
+            }
+        } finally {
+            key.fill(0)
+            SQLiteDatabase.deleteDatabase(file)
+        }
+    }
+
     private fun proveBiometricEnvelopeParsing() {
         proofStage = "biometric-envelope-parser"
         val valid = """{"version":1,"iv":"AAAAAAAAAAAAAAAA","ciphertext":"AAAAAAAAAAAAAAAAAAAAAA=="}"""
@@ -3206,7 +3757,12 @@ class CipherProofActivity : Activity() {
             val unknownVersionRejected = try { LegacyBookBackup.decrypt(envelope.replaceFirst("\"version\":1", "\"version\":99"), freshPassword()); false } catch (_: Exception) { true }
             val truncatedRejected = try { LegacyBookBackup.decrypt(envelope.dropLast(1), freshPassword()); false } catch (_: Exception) { true }
             val duplicateKeyRejected = try { LegacyBookBackup.decrypt(envelope.replaceFirst("{", "{\"format\":\"myfinance\","), freshPassword()); false } catch (_: Exception) { true }
-            check(unknownVersionRejected && truncatedRejected && duplicateKeyRejected)
+            val deeplyNestedJson = "[".repeat(65) + "0" + "]".repeat(65)
+            val excessiveNestingRejected = try {
+                LegacyBookBackup.decode(deeplyNestedJson.toByteArray(Charsets.UTF_8))
+                false
+            } catch (_: IllegalArgumentException) { true }
+            check(unknownVersionRejected && truncatedRejected && duplicateKeyRejected && excessiveNestingRejected)
 
             proofStage = "backup-restore-rollback"
             val store = SqlCipherBookDatabase.open(file, random)
@@ -3237,6 +3793,10 @@ class CipherProofActivity : Activity() {
                 proveMaterializedRecurrenceOverrideRollback(operationDb, file, key)
             }
             proveInvestmentDividendAtomicRollback()
+            provePartiallyPaidStockRemainderRollback()
+            proveAccountReserveTransferIsRecordedNormally()
+            proveLinkedReserveCashToInvestmentTransfer()
+            proveTransferRejectsPerAccountSafeIntegerOverflow()
             proveCustomerSaleReturn()
             proveUnreceivedSaleCancellation()
             provePartiallyReceivedSaleCancellation()

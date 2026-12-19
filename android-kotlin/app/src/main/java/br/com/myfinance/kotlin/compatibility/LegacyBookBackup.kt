@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets
 /** Validated JSON book boundary for importing and exporting the legacy authenticated backup format. */
 object LegacyBookBackup {
     private const val MAX_BOOK_BYTES = 8 * 1024 * 1024
+    private const val MAX_JSON_NESTING = 64
 
     /** The password array is one-use and is cleared by the envelope codec. */
     fun encrypt(book: JSONObject, password: CharArray): String {
@@ -45,31 +46,29 @@ object LegacyBookBackup {
     private fun rejectDuplicateKeys(text: String) {
         JsonReader(StringReader(text)).use { reader ->
             reader.strictness = Strictness.STRICT
-            consumeValue(reader)
+            consumeValue(reader, 0)
             require(reader.peek() == JsonToken.END_DOCUMENT)
         }
     }
 
-    private fun consumeValue(reader: JsonReader) {
+    private fun consumeValue(reader: JsonReader, nesting: Int) {
+        require(nesting <= MAX_JSON_NESTING) { "Conteúdo JSON excede a profundidade suportada." }
         when (reader.peek()) {
             JsonToken.BEGIN_OBJECT -> {
                 reader.beginObject()
                 val names = mutableSetOf<String>()
                 while (reader.hasNext()) {
                     require(names.add(reader.nextName()))
-                    consumeValue(reader)
+                    consumeValue(reader, nesting + 1)
                 }
                 reader.endObject()
             }
             JsonToken.BEGIN_ARRAY -> {
                 reader.beginArray()
-                while (reader.hasNext()) consumeValue(reader)
+                while (reader.hasNext()) consumeValue(reader, nesting + 1)
                 reader.endArray()
             }
-            JsonToken.STRING -> reader.nextString()
-            JsonToken.NUMBER -> reader.nextString()
-            JsonToken.BOOLEAN -> reader.nextBoolean()
-            JsonToken.NULL -> reader.nextNull()
+            JsonToken.STRING, JsonToken.NUMBER, JsonToken.BOOLEAN, JsonToken.NULL -> reader.skipValue()
             else -> throw IllegalArgumentException("Conteúdo JSON inválido.")
         }
     }

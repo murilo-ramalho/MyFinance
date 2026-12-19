@@ -42,6 +42,8 @@ import br.com.myfinance.kotlin.commands.ToolInput
 import br.com.myfinance.kotlin.commands.TransferInput
 import br.com.myfinance.kotlin.persistence.SqlCipherBookDatabase
 import br.com.myfinance.kotlin.queries.BookFinancialQueries
+import br.com.myfinance.kotlin.queries.BookBudgetQueries
+import br.com.myfinance.kotlin.queries.BookProductionQueries
 import br.com.myfinance.kotlin.queries.BookSafeSpendQueries
 import br.com.myfinance.kotlin.commands.InvestmentAssetInput
 import net.zetetic.database.DatabaseErrorHandler
@@ -70,7 +72,7 @@ internal object CommandParityProof {
             db.restoreBook(fixture.getJSONObject("seedBook"), null)
             val service = BookCommandService(db)
             val steps = fixture.getJSONArray("steps")
-            require(steps.length() == 78) { "Expected 78 persisted positive command transitions." }
+            require(steps.length() == 107) { "Expected 107 persisted positive command transitions." }
             verifySeriesWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
             verifyOperationWriteRollbacks(service, db, file, sqlCipherKey, steps, onStage)
             verifyPlanConversionWriteRollback(service, db, file, sqlCipherKey, steps, onStage)
@@ -111,9 +113,28 @@ internal object CommandParityProof {
                     "Kotlin/TypeScript command result diverged at step ${index + 1} ($label): $difference",
                 )
                 verifyGeneralReserveTransferState(persisted, step.getJSONObject("command"))
+                verifyCrossKindTransferState(before, persisted, step.getJSONObject("command"))
                 verifyStockCashSemantics(before, persisted, step.getJSONObject("command"))
                 verifyChangedRequestForStep(service, db, step, index, onStage)
             }
+
+            verifyLinkedReserveInvestmentCashSequence(
+                db.loadBook() ?: throw IllegalStateException("SQLCipher book disappeared after the linked-reserve transfer sequence."),
+                steps,
+                onStage,
+            )
+            verifyCanonicalAcceptanceExamples(
+                db.loadBook() ?: throw IllegalStateException("SQLCipher book disappeared after command replay."),
+                fixture.getJSONArray("canonicalAcceptanceExamples"),
+            )
+            verifyCanonicalMonthlyCashSummary(
+                activity = activity,
+                sqlCipherKey = sqlCipherKey,
+                seedBook = fixture.getJSONObject("seedBook"),
+                steps = steps,
+                examples = fixture.getJSONArray("canonicalAcceptanceExamples"),
+                onStage = onStage,
+            )
 
             verifyDelayedExactRetries(service, db, steps, onStage)
             verifyChangedRequestPayloads(service, db, steps, onStage)
@@ -146,6 +167,154 @@ internal object CommandParityProof {
         }
     }
 
+    private fun verifyCanonicalAcceptanceExamples(book: JSONObject, examples: JSONArray) {
+        fun example(id: String): JSONObject = (0 until examples.length()).map { examples.getJSONObject(it) }
+            .firstOrNull { it.optString("id") == id } ?: throw IllegalStateException("Missing canonical acceptance example $id.")
+
+        val food = example("FOOD-01")
+        val budget = BookBudgetQueries.summary(book, "acceptance-food-budget")
+        check(budget.plannedMinor == food.getLong("planned")
+            && budget.spentMinor == food.getLong("actual")
+            && budget.deviationMinor == food.getLong("expectedDifference")) {
+            "FOOD-01 diverged in Kotlin budget aggregation: $budget"
+        }
+
+        val firstPrint = example("PRINT-01")
+        val secondPrint = example("PRINT-02")
+        val production = BookProductionQueries.summary(book, "acceptance-print")
+        val expectedSales = firstPrint.getLong("sale") + secondPrint.getLong("sale")
+        val expectedCosts = firstPrint.getLong("productionCost") + secondPrint.getLong("productionCost")
+        val expectedGross = firstPrint.getLong("expectedGrossProfit") + secondPrint.getLong("expectedGrossProfit")
+        check(production.salesMinor == expectedSales && production.informedCostMinor == expectedCosts
+            && production.grossResultMinor == expectedGross && production.refundedSalesMinor == 0L) {
+            "PRINT-01/02 diverged in Kotlin production summary: $production"
+        }
+        check((0 until book.getJSONArray("operations").length()).count { index ->
+            book.getJSONArray("operations").getJSONObject(index).optString("id").startsWith("acceptance-sale-")
+        } == 2) { "The two production sales must remain separate operation records." }
+
+        val refundExample = example("REFUND-01")
+        val purchase = findById(book.getJSONArray("operations"), "acceptance-refund-purchase")
+            ?: throw IllegalStateException("REFUND-01 purchase is missing.")
+        val refund = findById(book.getJSONArray("refunds"), "acceptance-refund")
+            ?: throw IllegalStateException("REFUND-01 refund is missing.")
+        val expectedNet = refundExample.getLong("purchaseMinor") + refundExample.getLong("refundMinor")
+        check(expectedNet == refundExample.getLong("expectedNetMinor")
+            && purchase.optString("direction") == "expense"
+            && purchase.getLong("amountMinor") == -refundExample.getLong("purchaseMinor")
+            && refund.getLong("amountMinor") == refundExample.getLong("refundMinor")
+            && refund.optString("status") == "received") { "REFUND-01 amounts or persisted status diverged." }
+        val account = findById(book.getJSONArray("accounts"), "acceptance-cash")
+            ?: throw IllegalStateException("Canonical acceptance cash account is missing.")
+        val expectedCash = account.getLong("openingMinor") - food.getLong("actual") + expectedNet
+        check(BookFinancialQueries.cashAccountBalance(book, "acceptance-cash", "2026-10-25") == expectedCash) {
+            "REFUND-01 changed cash by a different net amount than its fixture."
+        }
+
+        val october = example("OCT-01")
+        val november = example("NOV-01")
+        val monthlyCashAccount = findById(book.getJSONArray("accounts"), "acceptance-projection-cash")
+            ?: throw IllegalStateException("Canonical OCT-01/NOV-01 cash account is missing.")
+        check(monthlyCashAccount.getLong("openingMinor") == october.getLong("opening")) {
+            "OCT-01 opening balance diverged from its canonical example."
+        }
+        val octoberClosing = BookFinancialQueries.cashAccountBalance(book, "acceptance-projection-cash", "2026-10-31")
+        val novemberClosing = BookFinancialQueries.cashAccountBalance(book, "acceptance-projection-cash", "2026-11-30")
+        check(octoberClosing == october.getLong("expectedClosing")
+            && november.getLong("opening") == octoberClosing
+            && novemberClosing == november.getLong("expectedClosing")) {
+            "OCT-01/NOV-01 monthly cash balances diverged: October=$octoberClosing, November=$novemberClosing."
+        }
+    }
+
+    private fun verifyCanonicalMonthlyCashSummary(
+        activity: Activity,
+        sqlCipherKey: ByteArray,
+        seedBook: JSONObject,
+        steps: JSONArray,
+        examples: JSONArray,
+        onStage: (String) -> Unit,
+    ) {
+        fun example(id: String): JSONObject = (0 until examples.length()).map { examples.getJSONObject(it) }
+            .firstOrNull { it.optString("id") == id } ?: throw IllegalStateException("Missing canonical acceptance example $id.")
+
+        val monthlyMovementIds = setOf(
+            "acceptance-oct-income", "acceptance-oct-expense", "acceptance-nov-income", "acceptance-nov-expense",
+        )
+        val monthlySteps = (0 until steps.length()).map { steps.getJSONObject(it) }.filter { step ->
+            val command = step.getJSONObject("command")
+            when (command.getString("kind")) {
+                "save-account" -> command.getJSONObject("account").optString("id") == "acceptance-projection-cash"
+                "save-movement" -> command.getJSONObject("movement").optString("id") in monthlyMovementIds
+                else -> false
+            }
+        }
+        require(monthlySteps.size == 5) { "Expected one synthetic account and four monthly cash commands." }
+
+        val file = File.createTempFile("command-monthly-cash-proof-", ".db", activity.cacheDir)
+        var database: SqlCipherBookDatabase? = null
+        try {
+            check(file.delete())
+            var monthlyDatabase = SqlCipherBookDatabase.open(file, sqlCipherKey)
+            database = monthlyDatabase
+            monthlyDatabase.restoreBook(seedBook, null)
+            val service = BookCommandService(monthlyDatabase)
+            for (step in monthlySteps) {
+                val command = step.getJSONObject("command")
+                val context = step.getJSONObject("context")
+                onStage("canonical-month-cash-${context.getString("requestId")}")
+                execute(service, monthlyDatabase, command, commandContext(context))
+            }
+
+            fun verifyMonthlySummaries(book: JSONObject) {
+                val october = example("OCT-01")
+                val octoberSummary = BookFinancialQueries.historicalMonthSummary(book, "2026-10")
+                    ?: throw IllegalStateException("OCT-01 SQLCipher month summary is missing.")
+                check(octoberSummary.openingBalanceMinor == october.getLong("opening")
+                    && octoberSummary.inflowMinor == october.getLong("inflow")
+                    && octoberSummary.outflowMinor == october.getLong("outflow")
+                    && octoberSummary.realizedInflowMinor == october.getLong("inflow")
+                    && octoberSummary.realizedOutflowMinor == october.getLong("outflow")
+                    && octoberSummary.closingBalanceMinor == october.getLong("expectedClosing")) {
+                    "OCT-01 diverged in Kotlin monthly cash summary: $octoberSummary"
+                }
+
+                val november = example("NOV-01")
+                val novemberSummary = BookFinancialQueries.historicalMonthSummary(book, "2026-11")
+                    ?: throw IllegalStateException("NOV-01 SQLCipher month summary is missing.")
+                check(novemberSummary.openingBalanceMinor == november.getLong("opening")
+                    && novemberSummary.inflowMinor == november.getLong("inflow")
+                    && novemberSummary.outflowMinor == november.getLong("outflow")
+                    && novemberSummary.realizedInflowMinor == november.getLong("inflow")
+                    && novemberSummary.realizedOutflowMinor == november.getLong("outflow")
+                    && novemberSummary.closingBalanceMinor == november.getLong("expectedClosing")
+                    && novemberSummary.openingBalanceMinor == octoberSummary.closingBalanceMinor) {
+                    "NOV-01 diverged in Kotlin monthly cash summary: $novemberSummary"
+                }
+            }
+
+            val beforeReopen = monthlyDatabase.loadBook()
+                ?: throw IllegalStateException("Isolated monthly SQLCipher book disappeared before reopen.")
+            verifyMonthlySummaries(beforeReopen)
+            val normalizedBeforeReopen = normalizeRequestContents(beforeReopen)
+            monthlyDatabase.close()
+            database = null
+
+            onStage("canonical-month-cash-reopen")
+            monthlyDatabase = SqlCipherBookDatabase.open(file, sqlCipherKey)
+            database = monthlyDatabase
+            val afterReopen = monthlyDatabase.loadBook()
+                ?: throw IllegalStateException("Isolated monthly SQLCipher book disappeared after reopen.")
+            val difference = firstDifference(
+                normalizeRequestContents(afterReopen), normalizedBeforeReopen, "canonical-month-cash-reopen",
+            )
+            check(difference == null) { "OCT-01/NOV-01 SQLCipher state changed after reopen: $difference" }
+            verifyMonthlySummaries(afterReopen)
+        } finally {
+            try { database?.close() } finally { SQLiteDatabase.deleteDatabase(file) }
+        }
+    }
+
     private fun verifyGeneralReserveTransferState(book: JSONObject, command: JSONObject) {
         val kind = command.getString("kind")
         val asOf = "2026-10-21"
@@ -169,16 +338,105 @@ internal object CommandParityProof {
         }
     }
 
+    private fun verifyLinkedReserveInvestmentCashSequence(book: JSONObject, steps: JSONArray, onStage: (String) -> Unit) {
+        val sourceId = "parity-linked-reserve-combo-cash"
+        val destinationId = "parity-linked-reserve-combo-destination"
+        val investmentId = "parity-linked-reserve-combo-investment"
+        val startIndex = (0 until steps.length()).firstOrNull { index ->
+            val command = steps.getJSONObject(index).getJSONObject("command")
+            command.optString("kind") == "save-account"
+                && command.getJSONObject("account").optString("id") == sourceId
+        } ?: throw IllegalStateException("Missing linked-reserve investment/cash parity sequence.")
+        check(startIndex > 0) { "The linked-reserve sequence must have an earlier baseline snapshot." }
+        val before = steps.getJSONObject(startIndex - 1).getJSONObject("expectedBook")
+        val asOf = "2026-12-31"
+        val beforePosition = BookFinancialQueries.financialPosition(before, asOf)
+        val afterPosition = BookFinancialQueries.financialPosition(book, asOf)
+        val beforeSafe = BookSafeSpendQueries.estimate(before, asOf, SafeSpendScenario.EXPECTED)
+            ?: throw IllegalStateException("Baseline parity book has no safe-spend horizon.")
+        val afterSafe = BookSafeSpendQueries.estimate(book, asOf, SafeSpendScenario.EXPECTED)
+            ?: throw IllegalStateException("Final parity book has no safe-spend horizon.")
+        val reserve = findById(book.getJSONArray("reserves"), "parity-linked-reserve-combo-reserve")
+            ?: throw IllegalStateException("The linked reserve was not persisted.")
+        val beforeReserveCount = before.getJSONArray("reserves").length()
+        val beforeTransferCount = before.getJSONArray("transfers").length()
+        val beforeMovementCount = before.getJSONArray("movements").length()
+
+        onStage("linked-reserve-investment-negative-cash-invariants")
+        check(BookFinancialQueries.cashAccountBalance(book, sourceId, asOf) == -5_001L
+            && BookFinancialQueries.cashAccountBalance(book, destinationId, asOf) == 20_001L
+            && BookFinancialQueries.investmentAccountBalance(book, investmentId, asOf) == 35_000L) {
+            "Linked-reserve transfer sequence produced unexpected per-account balances."
+        }
+        check(reserve.getLong("amountMinor") == 30_000L && reserve.optString("accountId") == sourceId
+            && afterSafe.protectedMinor == beforeSafe.protectedMinor + 30_000L) {
+            "The linked reserve changed or was not included in the protected amount."
+        }
+        check(afterPosition.cashMinor == beforePosition.cashMinor + 15_000L
+            && afterPosition.investmentMinor == beforePosition.investmentMinor + 35_000L
+            && afterPosition.netMinor == beforePosition.netMinor + 50_000L) {
+            "Investment and cash transfers changed their expected aggregate financial position."
+        }
+        check(afterSafe.spendableMinor == beforeSafe.spendableMinor - 15_000L) {
+            "The safe-spend amount did not reflect the linked reserve and excluded investment cash."
+        }
+        check(reserve.getLong("amountMinor") > maxOf(0L, BookFinancialQueries.cashAccountBalance(book, sourceId, asOf))
+            && book.getJSONArray("transfers").length() == beforeTransferCount + 3
+            && book.getJSONArray("movements").length() == beforeMovementCount
+            && book.getJSONArray("reserves").length() == beforeReserveCount + 1) {
+            "Negative source balance, reserve retention, or transfer-only persistence diverged."
+        }
+    }
+
+    private fun verifyCrossKindTransferState(before: JSONObject, after: JSONObject, command: JSONObject) {
+        if (command.getString("kind") != "transfer") return
+        val transfer = command.getJSONObject("transfer")
+        val id = transfer.optString("id")
+        if (id != "parity-cash-investment-transfer" && id != "parity-investment-cash-transfer") return
+
+        val date = "2026-12-31"
+        val amount = transfer.getLong("amountMinor")
+        val beforePosition = BookFinancialQueries.financialPosition(before, date)
+        val afterPosition = BookFinancialQueries.financialPosition(after, date)
+        val transferCountBefore = before.getJSONArray("transfers").length()
+        val transferCountAfter = after.getJSONArray("transfers").length()
+        check(afterPosition.netMinor == beforePosition.netMinor
+            && transferCountAfter == transferCountBefore + 1
+            && after.getJSONArray("movements").length() == before.getJSONArray("movements").length()) {
+            "Cross-kind transfer changed net worth, duplicated a record, or created a movement."
+        }
+
+        if (id == "parity-cash-investment-transfer") {
+            check(afterPosition.cashMinor == beforePosition.cashMinor - amount
+                && afterPosition.investmentMinor == beforePosition.investmentMinor + amount
+                && BookFinancialQueries.cashAccountBalance(after, "parity-digital", date)
+                    == BookFinancialQueries.cashAccountBalance(before, "parity-digital", date) - amount
+                && BookFinancialQueries.investmentAccountBalance(after, "parity-investment", date)
+                    == BookFinancialQueries.investmentAccountBalance(before, "parity-investment", date) + amount) {
+                "Cash-to-investment transfer did not move the exact amount between account kinds."
+            }
+        } else {
+            check(afterPosition.cashMinor == beforePosition.cashMinor + amount
+                && afterPosition.investmentMinor == beforePosition.investmentMinor - amount
+                && BookFinancialQueries.cashAccountBalance(after, "parity-digital", date)
+                    == BookFinancialQueries.cashAccountBalance(before, "parity-digital", date) + amount
+                && BookFinancialQueries.investmentAccountBalance(after, "parity-investment", date)
+                    == BookFinancialQueries.investmentAccountBalance(before, "parity-investment", date) - amount) {
+                "Investment-to-cash transfer did not move the exact amount between account kinds."
+            }
+        }
+    }
+
     private fun verifyStockCashSemantics(before: JSONObject, after: JSONObject, command: JSONObject) {
         val kind = command.getString("kind")
         val cashBefore = BookFinancialQueries.cashPosition(before, "2026-12-31")
         val cashAfter = BookFinancialQueries.cashPosition(after, "2026-12-31")
         when (kind) {
             "purchase-stock" -> if (command.getJSONObject("operation").optString("id") == "parity-stock-operation") {
-                check(cashAfter == cashBefore) { "An unpaid stock purchase changed settled cash." }
+                check(cashAfter == cashBefore - 800L) { "The initial stock purchase payment must reduce cash exactly once." }
             }
             "settle" -> if (command.getJSONObject("settlement").optString("id") == "parity-stock-settlement") {
-                check(cashAfter == cashBefore - 2_000L) { "The paid stock purchase must reduce cash exactly once." }
+                check(cashAfter == cashBefore - 1_200L) { "The remaining stock purchase payment must reduce cash by its exact amount." }
             }
             "consume-stock" -> if (command.optString("id") == "parity-stock-use") {
                 check(cashAfter == cashBefore) { "Stock consumption created a second cash movement." }
@@ -606,8 +864,14 @@ internal object CommandParityProof {
         steps: JSONArray,
         onStage: (String) -> Unit,
     ) {
-        val sourceIndex = (0 until steps.length()).firstOrNull {
-            steps.getJSONObject(it).getJSONObject("command").optString("kind") == "create-operation"
+        val sourceIndex = (0 until steps.length()).firstOrNull { index ->
+            val command = steps.getJSONObject(index).getJSONObject("command")
+            val operation = command.optJSONObject("operation")
+            command.optString("kind") == "create-operation"
+                && operation != null
+                && operation.optInt("installmentCount") >= 2
+                && operation.optLong("initialPaidMinor") > 0
+                && operation.optString("settledOn").isNotBlank()
         } ?: error("Missing create-operation fixture.")
         val source = steps.getJSONObject(sourceIndex)
         val seed = database.loadBook() ?: error("SQLCipher seed book is missing before the installment rollback proof.")
@@ -621,11 +885,9 @@ internal object CommandParityProof {
         command.getJSONObject("operation").put("id", operationId)
         val operationInput = command.getJSONObject("operation")
         val installmentCount = operationInput.getInt("installmentCount")
-        check(installmentCount >= 2) {
-            "The create-operation rollback fixture must contain multiple installments."
-        }
-        check(operationInput.optLong("initialPaidMinor") > 0 && operationInput.optString("settledOn").isNotBlank()) {
-            "The create-operation rollback fixture must include an initial settlement."
+        check(installmentCount >= 2 && operationInput.optLong("initialPaidMinor") > 0
+            && operationInput.optString("settledOn").isNotBlank()) {
+            "The create-operation rollback fixture must include multiple installments and an initial settlement."
         }
         val before = database.loadBook() ?: error("SQLCipher book is missing before the installment rollback attempt.")
         val beforeRevision = database.currentRevision()
